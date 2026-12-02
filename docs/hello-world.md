@@ -243,6 +243,15 @@ the runtime can't tell which substrate launched it. Note `durable` advertises
 **ticket** instead of a live token, which the runtime redeems before working — the
 same runtime code, no change.
 
+When AEI auto-provisions a durable actor, it reads the app image's entrypoint
+from a registry over direct HTTPS egress. Internal/private registries (including
+kind's localhost registry) require an administrator-set `AEI_REGISTRY_REWRITE`;
+the controller does not use HTTP proxy environment variables for these reads,
+because a proxy would bypass its destination checks. Registry auth realms and
+redirects cannot reach internal or metadata addresses, except the same explicit
+rewrite origin. Public HTTPS registries and separate public HTTPS token services
+continue to work without configuration.
+
 ### agentgateway — the model egress (optional)
 
 Neither substrate lets the runtime hold a *standing* model key; how it reaches the

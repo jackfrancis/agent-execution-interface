@@ -5,7 +5,9 @@ import (
 	"encoding/json"
 	"fmt"
 	"io"
+	"net"
 	"net/http"
+	"net/netip"
 	"net/url"
 	"runtime"
 	"strings"
@@ -47,12 +49,122 @@ type registryEndpoint struct {
 // a Bearer-token challenge when the registry issues one (anonymous pulls from public
 // registries) and an image index down to this platform's manifest.
 type registryResolver struct {
-	hc       *http.Client
-	rewrites map[string]registryEndpoint
+	hc             *http.Client
+	rewrites       map[string]registryEndpoint
+	trustedOrigins map[string]struct{} // exact administrator-configured rewrite destinations
+	trustedDials   map[string]struct{} // host:port pairs allowed to resolve internally
 }
 
 func newRegistryResolver(rewrites map[string]registryEndpoint) *registryResolver {
-	return &registryResolver{hc: &http.Client{Timeout: 30 * time.Second}, rewrites: rewrites}
+	r := &registryResolver{
+		rewrites: rewrites, trustedOrigins: map[string]struct{}{}, trustedDials: map[string]struct{}{},
+	}
+	for _, ep := range rewrites {
+		scheme := "https"
+		if ep.insecure {
+			scheme = "http"
+		}
+		u := &url.URL{Scheme: scheme, Host: ep.host}
+		r.trustedOrigins[registryOrigin(u)] = struct{}{}
+		r.trustedDials[registryAddress(u)] = struct{}{}
+	}
+	transport := http.DefaultTransport.(*http.Transport).Clone()
+	transport.Proxy = nil // a proxy would resolve the destination after our address check
+	transport.DialContext = r.dialContext
+	transport.ForceAttemptHTTP2 = false // avoid reusing a connection for another origin without a checked dial
+	r.hc = &http.Client{Timeout: 30 * time.Second, Transport: transport, CheckRedirect: r.checkRedirect}
+	return r
+}
+
+func registryAddress(u *url.URL) string {
+	port := u.Port()
+	if port == "" {
+		if u.Scheme == "https" {
+			port = "443"
+		} else {
+			port = "80"
+		}
+	}
+	return net.JoinHostPort(strings.ToLower(u.Hostname()), port)
+}
+
+func registryOrigin(u *url.URL) string {
+	return strings.ToLower(u.Scheme) + "://" + registryAddress(u)
+}
+
+func (r *registryResolver) trustedOrigin(u *url.URL) bool {
+	_, ok := r.trustedOrigins[registryOrigin(u)]
+	return ok
+}
+
+func (r *registryResolver) validateDestination(u *url.URL) error {
+	if u.User != nil || u.Hostname() == "" || (u.Scheme != "https" && (u.Scheme != "http" || !r.trustedOrigin(u))) {
+		return fmt.Errorf("registry destination %q requires HTTPS or an administrator rewrite", u.Redacted())
+	}
+	if _, trustedDial := r.trustedDials[registryAddress(u)]; trustedDial && !r.trustedOrigin(u) {
+		return fmt.Errorf("registry destination %q is not an approved rewrite origin", u.Redacted())
+	}
+	if addr, err := netip.ParseAddr(u.Hostname()); err == nil && !publicRegistryIP(addr) && !r.trustedOrigin(u) {
+		return fmt.Errorf("registry destination %q is not publicly routable", u.Redacted())
+	}
+	return nil
+}
+
+func publicRegistryIP(addr netip.Addr) bool {
+	addr = addr.Unmap()
+	return addr.IsGlobalUnicast() && !addr.IsPrivate() && !addr.IsLoopback() &&
+		!addr.IsLinkLocalUnicast() && !netip.MustParsePrefix("100.64.0.0/10").Contains(addr) &&
+		!netip.MustParsePrefix("198.18.0.0/15").Contains(addr)
+}
+
+// dialContext dials the vetted IP itself; resolving a hostname separately and
+// then letting net.Dial resolve it again would permit a DNS-rebinding bypass.
+func (r *registryResolver) dialContext(ctx context.Context, network, address string) (net.Conn, error) {
+	host, port, err := net.SplitHostPort(address)
+	if err != nil {
+		return nil, err
+	}
+	if _, ok := r.trustedDials[net.JoinHostPort(strings.ToLower(host), port)]; ok {
+		return (&net.Dialer{}).DialContext(ctx, network, address)
+	}
+	addrs, err := net.DefaultResolver.LookupIPAddr(ctx, host)
+	if err != nil {
+		return nil, fmt.Errorf("resolve registry host %q: %w", host, err)
+	}
+	if len(addrs) == 0 {
+		return nil, fmt.Errorf("registry host %q has no addresses", host)
+	}
+	for _, addr := range addrs {
+		ip, ok := netip.AddrFromSlice(addr.IP)
+		if !ok || !publicRegistryIP(ip) {
+			return nil, fmt.Errorf("registry host %q resolves to a non-public address", host)
+		}
+	}
+	var dialErr error
+	for _, addr := range addrs {
+		conn, err := (&net.Dialer{}).DialContext(ctx, network, net.JoinHostPort(addr.IP.String(), port))
+		if err == nil {
+			return conn, nil
+		}
+		dialErr = err
+	}
+	return nil, fmt.Errorf("dial registry host %q: %w", host, dialErr)
+}
+
+func (r *registryResolver) checkRedirect(req *http.Request, via []*http.Request) error {
+	if len(via) >= 10 {
+		return fmt.Errorf("registry redirected more than 10 times")
+	}
+	if err := r.validateDestination(req.URL); err != nil {
+		return err
+	}
+	if r.trustedOrigin(req.URL) && registryOrigin(req.URL) != registryOrigin(via[0].URL) {
+		return fmt.Errorf("registry redirected to a different administrator-approved internal origin")
+	}
+	if !strings.EqualFold(req.URL.Host, via[0].URL.Host) {
+		req.Header.Del("Authorization")
+	}
+	return nil
 }
 
 // resolve returns the image's Entrypoint ++ Cmd (the OCI process args), erroring if
@@ -94,18 +206,15 @@ func (r *registryResolver) resolve(ctx context.Context, imageRef string) ([]stri
 	return cmd, nil
 }
 
-// endpoint resolves where to dial a registry: a configured rewrite wins (with its
-// http/https), a bare localhost/127.0.0.1 registry is plain HTTP, everything else is
-// HTTPS (the prod default — the image ref's own registry, reachable from the pod).
+// endpoint resolves where to dial a registry: an administrator rewrite may use
+// HTTP for an internal dev registry; unconfigured registries use HTTPS and must
+// resolve to public addresses.
 func (r *registryResolver) endpoint(registry string) (host, scheme string) {
 	if ep, ok := r.rewrites[registry]; ok {
 		if ep.insecure {
 			return ep.host, "http"
 		}
 		return ep.host, "https"
-	}
-	if registry == "localhost" || strings.HasPrefix(registry, "localhost:") || strings.HasPrefix(registry, "127.0.0.1") {
-		return registry, "http"
 	}
 	return registry, "https"
 }
@@ -134,6 +243,9 @@ func (s *regSession) get(ctx context.Context, path, accept string, out any) erro
 func (s *regSession) do(ctx context.Context, u, accept string, mayAuth bool) (io.ReadCloser, error) {
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, u, nil)
 	if err != nil {
+		return nil, err
+	}
+	if err := s.r.validateDestination(req.URL); err != nil {
 		return nil, err
 	}
 	req.Header.Set("Accept", accept)
@@ -172,6 +284,12 @@ func (s *regSession) authenticate(ctx context.Context, challenge string) error {
 	u, err := url.Parse(realm)
 	if err != nil {
 		return fmt.Errorf("parse token realm: %w", err)
+	}
+	if err := s.r.validateDestination(u); err != nil {
+		return err
+	}
+	if s.r.trustedOrigin(u) && registryOrigin(u) != registryOrigin(&url.URL{Scheme: s.scheme, Host: s.host}) {
+		return fmt.Errorf("token realm must not target another administrator-approved internal origin")
 	}
 	q := u.Query()
 	if v := params["service"]; v != "" {
