@@ -1,14 +1,16 @@
 package substrate
 
 import (
+	"strings"
 	"testing"
+
+	"k8s.io/apimachinery/pkg/util/validation"
 
 	"github.com/jackfrancis/agent-execution-interface/aei"
 )
 
-// TestResolveActorHost covers the per-app actor identity: a {app} template targets
-// each app's own actor, an app-less run pools into the shared default, and a literal
-// actor (or actorHost override) stays shared.
+// TestResolveActorHost covers namespace-free direct runs, which keep the original
+// per-app, app-less, and literal-actor routing behavior.
 func TestResolveActorHost(t *testing.T) {
 	const suffix = "aei.actors.resources.substrate.ate.dev" // defaultAtespace.defaultDNSSuffix
 
@@ -165,5 +167,54 @@ func TestCheckIsolation(t *testing.T) {
 	}
 	if err := (Options{SandboxClass: "microvm"}).checkIsolation("microvm"); err != nil {
 		t.Errorf("a class configured for microvm should satisfy microvm: %v", err)
+	}
+}
+
+func TestNamespacedActorIdentity(t *testing.T) {
+	perApp := optionsFromConfig(aei.Config{Params: map[string]string{"actor": "{app}"}})
+	first := aei.RunSpec{App: "gofer", AppNamespace: "team-a"}
+	otherTenant := aei.RunSpec{App: "gofer", AppNamespace: "team-b"}
+	firstHost := perApp.resolveActorHost(first)
+	if firstHost == perApp.resolveActorHost(otherTenant) || firstHost != perApp.resolveActorHost(first) {
+		t.Fatalf("same-named apps must have distinct, stable actor hosts: %q, %q", firstHost, perApp.resolveActorHost(otherTenant))
+	}
+	actor, _ := perApp.resolveActor(first)
+	if errs := validation.IsDNS1123Label(actor); len(errs) != 0 {
+		t.Fatalf("actor %q is not a DNS label: %v", actor, errs)
+	}
+	if firstHost != actor+"."+defaultAtespace+"."+defaultDNSSuffix {
+		t.Fatalf("host %q does not route to actor %q", firstHost, actor)
+	}
+	if legacy := perApp.resolveActorHost(aei.RunSpec{App: first.App}); legacy != "gofer."+defaultAtespace+"."+defaultDNSSuffix {
+		t.Fatalf("app without a namespace changed host: %q", legacy)
+	}
+
+	longA := aei.RunSpec{AppNamespace: "team-a", App: strings.Repeat("a", 62) + "x"}
+	longB := aei.RunSpec{AppNamespace: "team-a", App: strings.Repeat("a", 62) + "y"}
+	if perApp.resolveActorHost(longA) == perApp.resolveActorHost(longB) {
+		t.Fatal("truncation merged two app identities")
+	}
+
+	perSession := optionsFromConfig(aei.Config{Params: map[string]string{"actor": "{app}-{session}"}})
+	sessionA := aei.RunSpec{AppNamespace: "team-a", App: "gofer", Session: "Thread #7"}
+	sessionB := aei.RunSpec{AppNamespace: "team-a", App: "gofer", Session: "Thread 7"}
+	if perSession.resolveActorHost(sessionA) == perSession.resolveActorHost(sessionB) {
+		t.Fatal("normalized sessions merged into one actor")
+	}
+
+	shared := optionsFromConfig(aei.Config{Params: map[string]string{"actor": "aei-runtime"}})
+	if shared.resolveActorHost(first) != shared.resolveActorHost(aei.RunSpec{AppNamespace: "team-a", App: "other"}) {
+		t.Fatal("literal actor must still pool apps within its namespace")
+	}
+	if shared.resolveActorHost(first) == shared.resolveActorHost(otherTenant) {
+		t.Fatal("literal actor must not pool apps across namespaces")
+	}
+	if shared.resolveActorHost(aei.RunSpec{AppNamespace: "team-a"}) == shared.resolveActorHost(aei.RunSpec{AppNamespace: "team-b"}) {
+		t.Fatal("app-less AgentRuns must not share an actor across namespaces")
+	}
+
+	override := optionsFromConfig(aei.Config{Params: map[string]string{"actorHost": "{app}.pool.example.com"}})
+	if hostA, hostB := override.resolveActorHost(first), override.resolveActorHost(otherTenant); hostA == hostB || !strings.HasSuffix(hostA, ".pool.example.com") {
+		t.Fatalf("actorHost override lost namespace isolation or suffix: %q, %q", hostA, hostB)
 	}
 }

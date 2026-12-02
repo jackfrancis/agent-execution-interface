@@ -228,7 +228,7 @@ spec:
   provider: agent-substrate
   parameters:
     routerURL: http://atenet-router.ate-system.svc.cluster.local
-    actor: aei-runtime            # the standing actor (provisioned out-of-band: `kubectl ate`)
+    actor: aei-runtime            # standing actor, scoped to the run's namespace
     atespace: aei
     controlURL: http://aei-controller.aei-system.svc:8080/aei/v1alpha1
   capabilities: [ASYNC, PULL_CREDENTIAL, DURABLE]
@@ -242,6 +242,22 @@ the runtime can't tell which substrate launched it. Note `durable` advertises
 `PULL_CREDENTIAL`: because an actor's RAM is snapshotted, AEI mints a single-use
 **ticket** instead of a live token, which the runtime redeems before working — the
 same runtime code, no change.
+
+**Durable actor-name migration.** Namespaced runs now route to a namespace-scoped
+actor, template and snapshot path, even when the class names a literal actor.
+This prevents two tenants with the same app name from sharing a standing runtime.
+With AEI-managed provisioning, give the app a digest-pinned image and configure
+`snapshotLocation`; the controller creates the new actor and snapshot on warm-up
+or first dispatch. A previously warm actor starts cold under its new name; retire
+the old actor only after its runs finish. If you provision actors out of band,
+create the new names before upgrading: the first DNS label is the DNS-1123-safe
+`<namespace>-<expanded actor>` truncated to 38 characters, followed by `-` and
+the first 24 hex characters of SHA-256 of `namespace + NUL + actor template`,
+plus the raw app/session values preceded by NUL only when their `{app}` / `{session}`
+tokens appear. An `actorHost` override scopes its first label the same way and
+preserves the rest of the host. Runs with no namespace (direct `control.Plane`
+callers) retain their old actor names; namespaced `AgentRun`s and `AgentApp`s do
+not silently fall back to a cross-tenant legacy actor.
 
 ### agentgateway — the model egress (optional)
 

@@ -4,6 +4,7 @@ import (
 	"context"
 	"fmt"
 	"log/slog"
+	"slices"
 	"strings"
 
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
@@ -32,9 +33,11 @@ const (
 	// the dispatch error "no free workers available". The key is AEI's own choice: it
 	// reuses the ate.dev/worker-pool key the ate controller puts on the pods, but since
 	// eligibility reads the WorkerPool metadata, any consistent key would work.
-	workerPoolLabel = "ate.dev/worker-pool"
-	managedByKey    = "app.kubernetes.io/managed-by" // marks AEI-created ate objects
-	managedByVal    = "aei"
+	workerPoolLabel   = "ate.dev/worker-pool"
+	managedByKey      = "app.kubernetes.io/managed-by" // marks AEI-created ate objects
+	managedByVal      = "aei"
+	ownerNamespaceKey = "agents.x-k8s.io/app-namespace"
+	ownerAppKey       = "agents.x-k8s.io/app-name"
 )
 
 // actorEnsurer creates the ate-api objects an actor needs — its atespace and the
@@ -60,7 +63,10 @@ func (l *Launcher) ensure(ctx context.Context, spec aei.RunSpec) error {
 	}
 	actor, atespace := l.opts.resolveActor(spec)
 	key := atespace + "/" + actor
-	if _, done := l.ensured.Load(key); done {
+	if image, done := l.ensured.Load(key); done {
+		if spec.Image != "" && image != spec.Image {
+			return fmt.Errorf("actor %q is already bound to a different image", key)
+		}
 		return nil
 	}
 
@@ -84,6 +90,14 @@ func (l *Launcher) ensure(ctx context.Context, spec aei.RunSpec) error {
 	if err != nil {
 		return err
 	}
+	labels := tmpl.GetLabels()
+	if spec.AppNamespace != "" {
+		labels[ownerNamespaceKey] = spec.AppNamespace
+	}
+	if spec.App != "" {
+		labels[ownerAppKey] = spec.App
+	}
+	tmpl.SetLabels(labels)
 	if l.opts.AteomImage != "" {
 		if err := ensureUnstructured(ctx, l.dyn, workerPoolGVR, l.opts.workerPool()); err != nil {
 			return fmt.Errorf("ensure worker pool: %w", err)
@@ -101,7 +115,7 @@ func (l *Launcher) ensure(ctx context.Context, spec aei.RunSpec) error {
 		}
 	}
 
-	l.ensured.Store(key, struct{}{})
+	l.ensured.Store(key, spec.Image)
 	return nil
 }
 
@@ -251,18 +265,57 @@ func (o Options) workerPool() *unstructured.Unstructured {
 	}}
 }
 
-// ensureUnstructured idempotently creates obj: it leaves an existing object as-is
-// (an ate ActorTemplate spec is immutable once created) and treats a create race as
-// success.
+// ensureUnstructured idempotently creates obj. An existing ActorTemplate must
+// belong to this app and match the immutable runtime and isolation settings.
 func ensureUnstructured(ctx context.Context, dyn dynamic.Interface, gvr schema.GroupVersionResource, obj *unstructured.Unstructured) error {
 	ri := dyn.Resource(gvr).Namespace(obj.GetNamespace())
-	if _, err := ri.Get(ctx, obj.GetName(), metav1.GetOptions{}); err == nil {
-		return nil // already exists; immutable, leave as-is
+	if existing, err := ri.Get(ctx, obj.GetName(), metav1.GetOptions{}); err == nil {
+		return verifyExistingTemplate(gvr, existing, obj)
 	} else if !apierrors.IsNotFound(err) {
 		return err
 	}
-	if _, err := ri.Create(ctx, obj, metav1.CreateOptions{}); err != nil && !apierrors.IsAlreadyExists(err) {
+	if _, err := ri.Create(ctx, obj, metav1.CreateOptions{}); apierrors.IsAlreadyExists(err) {
+		existing, getErr := ri.Get(ctx, obj.GetName(), metav1.GetOptions{})
+		if getErr != nil {
+			return getErr
+		}
+		return verifyExistingTemplate(gvr, existing, obj)
+	} else if err != nil {
 		return err
+	}
+	return nil
+}
+
+func verifyExistingTemplate(gvr schema.GroupVersionResource, existing, desired *unstructured.Unstructured) error {
+	if gvr != actorTemplateGVR {
+		return nil
+	}
+	for _, key := range []string{managedByKey, ownerNamespaceKey, ownerAppKey} {
+		if existing.GetLabels()[key] != desired.GetLabels()[key] {
+			return fmt.Errorf("ActorTemplate %s/%s has a different owner (%s)", desired.GetNamespace(), desired.GetName(), key)
+		}
+	}
+	for _, path := range [][]string{{"spec", "snapshotsConfig", "location"}, {"spec", "sandboxClass"}, {"spec", "pauseImage"}} {
+		want, _, wantErr := unstructured.NestedString(desired.Object, path...)
+		got, found, gotErr := unstructured.NestedString(existing.Object, path...)
+		if wantErr != nil || gotErr != nil || !found || got != want {
+			return fmt.Errorf("ActorTemplate %s/%s has different %s", desired.GetNamespace(), desired.GetName(), strings.Join(path[1:], "."))
+		}
+	}
+	wantContainers, _, wantErr := unstructured.NestedSlice(desired.Object, "spec", "containers")
+	gotContainers, found, gotErr := unstructured.NestedSlice(existing.Object, "spec", "containers")
+	if wantErr != nil || gotErr != nil || !found || len(wantContainers) != 1 || len(gotContainers) != 1 {
+		return fmt.Errorf("ActorTemplate %s/%s has different containers", desired.GetNamespace(), desired.GetName())
+	}
+	want := wantContainers[0].(map[string]any)
+	got, ok := gotContainers[0].(map[string]any)
+	if !ok || got["image"] != want["image"] {
+		return fmt.Errorf("ActorTemplate %s/%s has a different image", desired.GetNamespace(), desired.GetName())
+	}
+	wantCommand, _, wantErr := unstructured.NestedStringSlice(want, "command")
+	gotCommand, _, gotErr := unstructured.NestedStringSlice(got, "command")
+	if wantErr != nil || gotErr != nil || !slices.Equal(gotCommand, wantCommand) {
+		return fmt.Errorf("ActorTemplate %s/%s has a different command", desired.GetNamespace(), desired.GetName())
 	}
 	return nil
 }

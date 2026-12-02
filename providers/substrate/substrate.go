@@ -13,6 +13,8 @@ package substrate
 
 import (
 	"context"
+	"crypto/sha256"
+	"encoding/hex"
 	"fmt"
 	"log/slog"
 	"net/http"
@@ -42,9 +44,8 @@ const (
 	// on :80. The actor host is "<actor>.<atespace>.<dnsSuffix>" unless overridden.
 	defaultRouterURL = "http://atenet-router.ate-system.svc.cluster.local"
 	defaultAtespace  = "aei"
-	// defaultActor is both the default "actor" label and the app-less fallback: a
-	// run with no origin app (the declarative AgentRun path) pools into this shared
-	// actor, matching the runtime-namespace helper's app-less "aei-runtime" pool.
+	// defaultActor is the default "actor" label and the app-less fallback. A
+	// namespaced AgentRun pools only with runs from its own namespace.
 	defaultActor     = "aei-runtime"
 	defaultDNSSuffix = "actors.resources.substrate.ate.dev"
 
@@ -171,31 +172,61 @@ func optionsFromConfig(cfg aei.Config) Options {
 	}
 }
 
-// resolveActorHost builds the A2A actor host for one run. Resolving per run makes
-// the actor identity per-app: an "actorHost"/"actor" value containing {app} expands
-// to the run's origin app (sanitized to a DNS-1123 label); an app-less run falls
-// back to the shared defaultActor. A literal actorHost overrides the composed
-// "<actor>.<atespace>.<dnsSuffix>" form; a literal actor is shared by all apps.
+// resolveActorHost builds the A2A actor host for one run. Namespaced runs get a
+// tenant-scoped first label even for a literal actorHost; namespace-free direct
+// runs keep the original host. A literal actor is shared only within one namespace.
 func (o Options) resolveActorHost(spec aei.RunSpec) string {
 	if o.ActorHost != "" {
-		return expandTokens(o.ActorHost, spec)
+		host := expandTokens(o.ActorHost, spec)
+		if spec.AppNamespace == "" {
+			return host
+		}
+		label, suffix, hasSuffix := strings.Cut(host, ".")
+		label = scopedActorLabel(o.ActorHost, label, spec)
+		if !hasSuffix {
+			return label
+		}
+		return label + "." + suffix
 	}
 	actor, atespace := o.resolveActor(spec)
 	return strings.Join([]string{actor, atespace, o.DNSSuffix}, ".")
 }
 
-// resolveActor returns the run's actor name and atespace — the ate-api identity AEI
-// provisions and the router routes to — applying the same {app}/{session} expansion as
-// resolveActorHost (an app-less or session-less run falls back to the shared
-// defaultActor). Because ensure() keys provisioning by the resolved actor, a
-// {session} template yields a distinct actor — and thus a distinct golden snapshot —
-// per conversation.
+// resolveActor returns the ate-api identity AEI provisions and the router routes
+// to. The namespace is part of every namespaced actor identity; {app}/{session}
+// still select per-app/per-session actors within that namespace.
 func (o Options) resolveActor(spec aei.RunSpec) (actor, atespace string) {
 	actor = expandTokens(o.Actor, spec)
 	if actor == "" {
 		actor = defaultActor
 	}
+	if spec.AppNamespace != "" {
+		actor = scopedActorLabel(o.Actor, actor, spec)
+	}
 	return actor, o.Atespace
+}
+
+// scopedActorLabel gives namespaced runs distinct actors even when their app or
+// session values normalize to the same DNS label. Literal actor names still pool
+// apps within one namespace, but never across namespaces.
+func scopedActorLabel(template, expanded string, spec aei.RunSpec) string {
+	key := spec.AppNamespace + "\x00" + template
+	if strings.Contains(template, appToken) {
+		key += "\x00" + spec.App
+	}
+	if strings.Contains(template, sessionToken) {
+		key += "\x00" + spec.Session
+	}
+	sum := sha256.Sum256([]byte(key))
+	const suffixLen = 24 // 96-bit suffix; leave room for the readable DNS label
+	name := sanitizeLabel(spec.AppNamespace + "-" + expanded)
+	if name == "" {
+		name = defaultActor
+	}
+	if len(name) > 63-1-suffixLen {
+		name = strings.Trim(name[:63-1-suffixLen], "-")
+	}
+	return name + "-" + hex.EncodeToString(sum[:suffixLen/2])
 }
 
 // checkIsolation resolves a run's isolation class against what this provider can

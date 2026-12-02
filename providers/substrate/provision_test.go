@@ -259,6 +259,95 @@ func TestEnsureCreatesTemplatePoolAndActor(t *testing.T) {
 	}
 }
 
+func TestEnsureIsolatesSameNamedApps(t *testing.T) {
+	opts := optionsFromConfig(aei.Config{Params: map[string]string{
+		"actor": "{app}", "snapshotLocation": "gs://bucket/aei/",
+	}})
+	l := New(&http.Client{}, opts)
+	dyn := fakeDyn()
+	l.dyn = dyn
+	ens := &fakeEnsurer{}
+	l.actors = ens
+	l.entry = &fakeResolver{cmd: []string{"/runtime"}}
+	first := aei.RunSpec{App: "gofer", AppNamespace: "team-a", Image: "reg/gofer-a@sha256:abc"}
+	second := aei.RunSpec{App: "gofer", AppNamespace: "team-b", Image: "reg/gofer-b@sha256:def"}
+	for _, spec := range []aei.RunSpec{first, second} {
+		if err := l.ensure(context.Background(), spec); err != nil {
+			t.Fatalf("ensure %s: %v", spec.AppNamespace, err)
+		}
+		actor, _ := opts.resolveActor(spec)
+		tmpl, err := dyn.Resource(actorTemplateGVR).Namespace(defaultTemplateNamespace).Get(context.Background(), actor, metav1.GetOptions{})
+		if err != nil {
+			t.Fatalf("ActorTemplate for %s: %v", spec.AppNamespace, err)
+		}
+		if tmpl.GetLabels()[ownerNamespaceKey] != spec.AppNamespace || tmpl.GetLabels()[ownerAppKey] != spec.App {
+			t.Fatalf("template owner for %s = %v", spec.AppNamespace, tmpl.GetLabels())
+		}
+		containers, _, _ := unstructured.NestedSlice(tmpl.Object, "spec", "containers")
+		if containers[0].(map[string]any)["image"] != spec.Image {
+			t.Fatalf("template image for %s = %v", spec.AppNamespace, containers[0])
+		}
+	}
+	if len(ens.actors) != 2 || ens.actors[0] == ens.actors[1] {
+		t.Fatalf("two tenants resolved to the same actor: %v", ens.actors)
+	}
+	if err := l.ensure(context.Background(), first); err != nil || len(ens.actors) != 2 {
+		t.Fatalf("re-ensure changed an existing actor: err=%v, actors=%v", err, ens.actors)
+	}
+	fresh := New(&http.Client{}, opts)
+	fresh.dyn, fresh.actors, fresh.entry = dyn, ens, &fakeResolver{cmd: []string{"/runtime"}}
+	if err := fresh.ensure(context.Background(), first); err != nil {
+		t.Fatalf("existing template for the same tenant must be reusable after a restart: %v", err)
+	}
+	changedImage := first
+	changedImage.Image = "reg/new@sha256:123"
+	if err := l.ensure(context.Background(), changedImage); err == nil {
+		t.Fatal("cached actor accepted a different runtime image")
+	}
+}
+
+func TestEnsureRejectsConflictingActorTemplate(t *testing.T) {
+	opts := optionsFromConfig(aei.Config{Params: map[string]string{"actor": "{app}", "snapshotLocation": "gs://bucket/aei/"}})
+	spec := aei.RunSpec{App: "gofer", AppNamespace: "team-a", Image: "reg/gofer@sha256:abc"}
+	for _, tc := range []struct {
+		name string
+		edit func(*unstructured.Unstructured)
+	}{
+		{"wrong owner", func(tmpl *unstructured.Unstructured) {
+			labels := tmpl.GetLabels()
+			labels[ownerNamespaceKey] = "team-b"
+			tmpl.SetLabels(labels)
+		}},
+		{"wrong image", func(tmpl *unstructured.Unstructured) {
+			containers, _, _ := unstructured.NestedSlice(tmpl.Object, "spec", "containers")
+			containers[0].(map[string]any)["image"] = "reg/other@sha256:def"
+			_ = unstructured.SetNestedSlice(tmpl.Object, containers, "spec", "containers")
+		}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			actor, _ := opts.resolveActor(spec)
+			tmpl, err := opts.actorTemplate(actor, spec.Image, []string{"/runtime"})
+			if err != nil {
+				t.Fatal(err)
+			}
+			labels := tmpl.GetLabels()
+			labels[ownerNamespaceKey], labels[ownerAppKey] = spec.AppNamespace, spec.App
+			tmpl.SetLabels(labels)
+			tc.edit(tmpl)
+			dyn := fakeDyn()
+			if _, err := dyn.Resource(actorTemplateGVR).Namespace(defaultTemplateNamespace).Create(context.Background(), tmpl, metav1.CreateOptions{}); err != nil {
+				t.Fatal(err)
+			}
+			ens := &fakeEnsurer{}
+			l := New(&http.Client{}, opts)
+			l.dyn, l.actors, l.entry = dyn, ens, &fakeResolver{cmd: []string{"/runtime"}}
+			if err := l.ensure(context.Background(), spec); err == nil || len(ens.actors) != 0 {
+				t.Fatalf("conflicting template admitted: err=%v, actors=%v", err, ens.actors)
+			}
+		})
+	}
+}
+
 // TestEnsureSkippedWithoutSnapshotLocation: with no snapshotLocation AEI cannot
 // create the ActorTemplate, so it must NOT create the atespace/actor either (which
 // would reference a missing template) — it provisions the whole chain or nothing.
