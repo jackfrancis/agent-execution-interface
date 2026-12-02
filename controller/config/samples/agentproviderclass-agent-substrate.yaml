@@ -49,6 +49,11 @@ spec:
     # ateApiEndpoint: api.ate-system.svc:443
     # ateApiTokenServiceAccount: ate-client
     # ateApiTokenNamespace: ate-system
+    # ate-api TLS is verified against ate's live service-DNS ClusterTrustBundles
+    # (requires the optional agent-substrate RBAC to list them). A custom ate-api
+    # can use an administrator-mounted PEM CA file and its certificate DNS name:
+    # ateApiCAFile: /etc/aei/ate-api/ca.pem
+    # ateApiServerName: api.ate-system.svc
   # A durable, snapshotted actor: AEI mints a single-use pull ticket instead of a
   # live token, which the runtime redeems before working.
   #

@@ -3,10 +3,14 @@ package substrate
 import (
 	"context"
 	"crypto/tls"
+	"crypto/x509"
 	"fmt"
+	"net"
+	"os"
 	"sync"
 
 	authv1 "k8s.io/api/authentication/v1"
+	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/client-go/kubernetes"
 
@@ -16,6 +20,11 @@ import (
 	"google.golang.org/grpc/status"
 
 	ateapipb "github.com/jackfrancis/agent-execution-interface/providers/substrate/internal/ateapipb"
+)
+
+const (
+	serviceDNSSignerName = "servicedns.podcert.ate.dev/identity"
+	liveBundleSelector   = "podcert.ate.dev/canarying=live"
 )
 
 // ateClient creates atespaces and actors through the ate-api-server gRPC control
@@ -39,16 +48,19 @@ func newAteClient(opts Options, kube kubernetes.Interface) actorEnsurer {
 	return &ateClient{opts: opts, kube: kube}
 }
 
-// control lazily dials the ate-api-server. ate-api serves TLS with pod certificates
-// reached by in-cluster Service DNS (not a publicly trusted name), so verification
-// is skipped; authentication is a per-RPC ServiceAccount bearer token.
-func (a *ateClient) control() (ateapipb.ControlClient, error) {
+// control lazily dials ate-api, verifying its service certificate before any
+// per-RPC ServiceAccount bearer is sent.
+func (a *ateClient) control(ctx context.Context) (ateapipb.ControlClient, error) {
 	a.mu.Lock()
 	defer a.mu.Unlock()
 	if a.ctrl != nil {
 		return a.ctrl, nil
 	}
-	creds := credentials.NewTLS(&tls.Config{InsecureSkipVerify: true}) // #nosec G402 -- pod-cert server; authn is the SA bearer token
+	config, err := a.serverTLSConfig(ctx)
+	if err != nil {
+		return nil, fmt.Errorf("ate-api TLS trust: %w", err)
+	}
+	creds := credentials.NewTLS(config)
 	conn, err := grpc.NewClient(a.opts.APIEndpoint,
 		grpc.WithTransportCredentials(creds),
 		grpc.WithPerRPCCredentials(&saTokenCreds{kube: a.kube, ns: a.opts.APITokenNS, sa: a.opts.APITokenSA, audience: a.opts.APIAudience}),
@@ -61,9 +73,74 @@ func (a *ateClient) control() (ateapipb.ControlClient, error) {
 	return a.ctrl, nil
 }
 
+// serverTLSConfig trusts ate's live service-DNS signer by default. A class may
+// instead name an administrator-mounted PEM bundle for a custom ate-api server.
+func (a *ateClient) serverTLSConfig(ctx context.Context) (*tls.Config, error) {
+	serverName := a.opts.APIServerName
+	if serverName == "" {
+		serverName = a.opts.APIAudience
+	}
+	if serverName == "" {
+		var err error
+		serverName, _, err = net.SplitHostPort(a.opts.APIEndpoint)
+		if err != nil {
+			return nil, fmt.Errorf("ate-api endpoint: %w", err)
+		}
+	}
+	roots := x509.NewCertPool()
+	if a.opts.APICAFile != "" {
+		pem, err := os.ReadFile(a.opts.APICAFile)
+		if err != nil {
+			return nil, fmt.Errorf("read ate-api CA file: %w", err)
+		}
+		if !roots.AppendCertsFromPEM(pem) {
+			return nil, fmt.Errorf("ate-api CA file contains no valid certificates")
+		}
+	} else if err := a.addServiceDNSRoots(ctx, roots); err != nil {
+		return nil, err
+	}
+	return &tls.Config{MinVersion: tls.VersionTLS12, RootCAs: roots, ServerName: serverName}, nil
+}
+
+func (a *ateClient) addServiceDNSRoots(ctx context.Context, roots *x509.CertPool) error {
+	opts := metav1.ListOptions{LabelSelector: liveBundleSelector}
+	list, err := a.kube.CertificatesV1().ClusterTrustBundles().List(ctx, opts)
+	type bundle struct{ name, signer, pem string }
+	var bundles []bundle
+	if apierrors.IsNotFound(err) {
+		beta, betaErr := a.kube.CertificatesV1beta1().ClusterTrustBundles().List(ctx, opts)
+		if betaErr != nil {
+			return fmt.Errorf("list service-DNS ClusterTrustBundles: %w", betaErr)
+		}
+		for _, b := range beta.Items {
+			bundles = append(bundles, bundle{b.Name, b.Spec.SignerName, b.Spec.TrustBundle})
+		}
+	} else if err != nil {
+		return fmt.Errorf("list service-DNS ClusterTrustBundles: %w", err)
+	} else {
+		for _, b := range list.Items {
+			bundles = append(bundles, bundle{b.Name, b.Spec.SignerName, b.Spec.TrustBundle})
+		}
+	}
+	found := false
+	for _, b := range bundles {
+		if b.signer != serviceDNSSignerName {
+			continue
+		}
+		if !roots.AppendCertsFromPEM([]byte(b.pem)) {
+			return fmt.Errorf("service-DNS ClusterTrustBundle %q contains no valid certificates", b.name)
+		}
+		found = true
+	}
+	if !found {
+		return fmt.Errorf("no live ClusterTrustBundle for signer %q", serviceDNSSignerName)
+	}
+	return nil
+}
+
 // EnsureAtespace creates the atespace, tolerating an existing one (idempotent).
 func (a *ateClient) EnsureAtespace(ctx context.Context, name string) error {
-	ctrl, err := a.control()
+	ctrl, err := a.control(ctx)
 	if err != nil {
 		return err
 	}
@@ -75,7 +152,7 @@ func (a *ateClient) EnsureAtespace(ctx context.Context, name string) error {
 
 // EnsureActor creates the actor from its template, tolerating an existing one.
 func (a *ateClient) EnsureActor(ctx context.Context, atespace, name, templateNamespace, templateName string) error {
-	ctrl, err := a.control()
+	ctrl, err := a.control(ctx)
 	if err != nil {
 		return err
 	}

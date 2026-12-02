@@ -127,10 +127,12 @@ type Options struct {
 	ActorCPULimit     string
 	ActorMemoryLimit  string
 
-	APIEndpoint string // ate-api gRPC address (default api.ate-system.svc:443)
-	APIAudience string // bearer-token audience (default api.ate-system.svc)
-	APITokenSA  string // ServiceAccount to mint the bearer for (default ate-client)
-	APITokenNS  string // that ServiceAccount's namespace (default ate-system)
+	APIEndpoint   string // ate-api gRPC address (default api.ate-system.svc:443)
+	APIAudience   string // bearer-token audience (default api.ate-system.svc)
+	APITokenSA    string // ServiceAccount to mint the bearer for (default ate-client)
+	APITokenNS    string // that ServiceAccount's namespace (default ate-system)
+	APICAFile     string // optional PEM trust bundle; empty uses the live service-DNS ClusterTrustBundles
+	APIServerName string // expected TLS DNS name; empty uses APIAudience
 }
 
 // optionsFromConfig keeps the actor identity as its parts (Actor/Atespace/DNSSuffix
@@ -164,10 +166,12 @@ func optionsFromConfig(cfg aei.Config) Options {
 		ActorCPULimit:     cfg.Param("actorCPU"),
 		ActorMemoryLimit:  cfg.Param("actorMemory"),
 
-		APIEndpoint: orParam(cfg.Param("ateApiEndpoint"), defaultAPIEndpoint),
-		APIAudience: orParam(cfg.Param("ateApiAudience"), defaultAPIAudience),
-		APITokenSA:  orParam(cfg.Param("ateApiTokenServiceAccount"), defaultAPITokenSA),
-		APITokenNS:  orParam(cfg.Param("ateApiTokenNamespace"), defaultAPITokenNS),
+		APIEndpoint:   orParam(cfg.Param("ateApiEndpoint"), defaultAPIEndpoint),
+		APIAudience:   orParam(cfg.Param("ateApiAudience"), defaultAPIAudience),
+		APITokenSA:    orParam(cfg.Param("ateApiTokenServiceAccount"), defaultAPITokenSA),
+		APITokenNS:    orParam(cfg.Param("ateApiTokenNamespace"), defaultAPITokenNS),
+		APICAFile:     cfg.Param("ateApiCAFile"),
+		APIServerName: cfg.Param("ateApiServerName"),
 	}
 }
 
