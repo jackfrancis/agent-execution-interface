@@ -155,7 +155,7 @@ type Result struct {
 
 // IdentityRequest is what the platform mints for a run: a per-run,
 // capability-scoped, short-TTL, audience-bound credential whose authority is
-// platform authority ∩ delegated consent ∩ provider-class policy
+// platform authority intersected with administrator grants and app policy
 // (docs/design.md, Contract 3).
 type IdentityRequest struct {
 	Subject  string   // the acting principal (e.g. a user) — delegated authorization

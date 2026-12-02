@@ -123,6 +123,54 @@ func TestAgentRunReconcilesToSucceeded(t *testing.T) {
 	}
 }
 
+func TestAgentRunIdentityGrant(t *testing.T) {
+	ctx := context.Background()
+	class := &aeiv1.AgentProviderClass{
+		ObjectMeta: metav1.ObjectMeta{Name: "identity-class"},
+		Spec: aeiv1.AgentProviderClassSpec{
+			Provider: "envtest-stub",
+			IdentityGrants: []aeiv1.IdentityGrant{{
+				Namespace: "default", Audiences: []string{"hello-agent"},
+				MaxScopes: []string{"model:invoke"}, Subjects: []string{"user:1"},
+			}},
+		},
+	}
+	if err := k8sClient.Create(ctx, class); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = k8sClient.Delete(ctx, class) })
+	for _, tc := range []struct {
+		name, audience string
+		wantPhase      aeiv1.AgentRunPhase
+	}{
+		{"run-denied-identity", "victim-agent", aeiv1.PhaseFailed},
+		{"run-approved-identity", "hello-agent", aeiv1.PhaseSucceeded},
+	} {
+		run := &aeiv1.AgentRun{
+			ObjectMeta: metav1.ObjectMeta{Name: tc.name, Namespace: "default"},
+			Spec: aeiv1.AgentRunSpec{
+				ProviderClassName: class.Name,
+				Identity: aeiv1.IdentitySpec{
+					Subject: "user:1", Scopes: []string{"model:invoke"}, Audience: tc.audience,
+				},
+			},
+		}
+		if err := k8sClient.Create(ctx, run); err != nil {
+			t.Fatal(err)
+		}
+		got := waitForPhase(t, run.Name, 20*time.Second)
+		if got.Status.Phase != tc.wantPhase {
+			t.Fatalf("%s phase = %q, want %q", run.Name, got.Status.Phase, tc.wantPhase)
+		}
+		if tc.wantPhase == aeiv1.PhaseFailed {
+			cond := apimeta.FindStatusCondition(got.Status.Conditions, "Finished")
+			if cond == nil || cond.Reason != "IdentityNotAuthorized" {
+				t.Fatalf("%s condition = %+v, want IdentityNotAuthorized", run.Name, cond)
+			}
+		}
+	}
+}
+
 // TestAgentRunFailsOnUnknownClass exercises the failure path: an AgentRun pointing
 // at a missing class is marked Failed rather than hanging.
 func TestAgentRunFailsOnUnknownClass(t *testing.T) {

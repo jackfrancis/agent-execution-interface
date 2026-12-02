@@ -1315,11 +1315,13 @@ func (p *Plane) fire(runID string, r aei.Result) {
 // Claims are the run credential's payload: the run it is bound to, the acting
 // principal, the scopes it may exercise, and its expiry.
 type Claims struct {
-	RunID    string   `json:"run"`
-	Subject  string   `json:"sub"`
-	Scopes   []string `json:"scp,omitempty"`
-	Audience string   `json:"aud,omitempty"`
-	Exp      int64    `json:"exp"` // unix seconds
+	RunID     string   `json:"run"`
+	Subject   string   `json:"sub"`
+	Scopes    []string `json:"scp,omitempty"`
+	Audience  string   `json:"aud,omitempty"`
+	Namespace string   `json:"namespace,omitempty"`
+	App       string   `json:"app,omitempty"`
+	Exp       int64    `json:"exp"` // unix seconds
 }
 
 // mint produces the credential handed to the provider: a pushed token, or (for a
@@ -1340,11 +1342,13 @@ func (p *Plane) mint(launcher aei.Launcher, spec aei.RunSpec) (aei.Credential, e
 // claims are the run credential's payload for spec.
 func (p *Plane) claims(spec aei.RunSpec) Claims {
 	return Claims{
-		RunID:    spec.ID,
-		Subject:  spec.Identity.Subject,
-		Scopes:   spec.Identity.Scopes,
-		Audience: spec.Identity.Audience,
-		Exp:      p.now().Add(p.tokenTTL).Unix(),
+		RunID:     spec.ID,
+		Subject:   spec.Identity.Subject,
+		Scopes:    spec.Identity.Scopes,
+		Audience:  spec.Identity.Audience,
+		Namespace: spec.AppNamespace,
+		App:       spec.App,
+		Exp:       p.now().Add(p.tokenTTL).Unix(),
 	}
 }
 

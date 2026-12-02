@@ -28,6 +28,12 @@ type AgentProviderClassSpec struct {
 	// +optional
 	IdentityIssuer string `json:"identityIssuer,omitempty"`
 
+	// IdentityGrants are administrator-approved identity ceilings for each
+	// namespace/app using this class. A grant with no app applies only to
+	// declarative AgentRuns in that namespace, not to AgentApps.
+	// +optional
+	IdentityGrants []IdentityGrant `json:"identityGrants,omitempty"`
+
 	// QueueName defers admission/quota to Kueue (docs/design.md, composition).
 	// +optional
 	QueueName string `json:"queueName,omitempty"`
@@ -36,6 +42,37 @@ type AgentProviderClassSpec struct {
 	// DURABLE, …), verified by conformance and matched against AgentRun requirements.
 	// +optional
 	Capabilities []string `json:"capabilities,omitempty"`
+}
+
+// IdentityGrant bounds the identity a tenant run may request. The class is
+// cluster-scoped and must be writable only by administrators; an AgentApp's
+// tenant-editable ceiling can narrow this grant but cannot widen it.
+type IdentityGrant struct {
+	// Namespace is the run's Kubernetes namespace (required).
+	// +kubebuilder:validation:MinLength=1
+	Namespace string `json:"namespace"`
+
+	// App is the AgentApp name. Empty selects declarative AgentRuns only.
+	// +optional
+	App string `json:"app,omitempty"`
+
+	// Audiences are exact permitted run-credential audiences.
+	// +optional
+	Audiences []string `json:"audiences,omitempty"`
+
+	// MaxScopes is the maximum set of scopes the run may request.
+	// +optional
+	MaxScopes []string `json:"maxScopes,omitempty"`
+
+	// Subjects are exact delegated principals this app may assert. An explicit
+	// empty string authorizes a workload-only token with no subject.
+	// +optional
+	Subjects []string `json:"subjects,omitempty"`
+
+	// SubjectPrefixes are approved prefixes for dynamic delegated principals.
+	// The administrator must trust the app to validate delegation within them.
+	// +optional
+	SubjectPrefixes []string `json:"subjectPrefixes,omitempty"`
 }
 
 // +kubebuilder:object:root=true

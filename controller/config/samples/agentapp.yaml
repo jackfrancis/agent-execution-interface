@@ -22,7 +22,8 @@ spec:
   # app pod actually runs as.
   dispatchers: ["default"]
   identity:
-    # The audience minted run credentials are bound to; a dispatch cannot widen it.
+    # The audience minted run credentials are bound to; a dispatch cannot widen
+    # it. An admin must also grant it for this namespace/app on the class.
     audience: hello-agent
     # The ceiling on scopes any run may request (least privilege, enforced at mint).
     maxScopes: ["model:invoke"]

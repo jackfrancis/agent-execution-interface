@@ -81,6 +81,26 @@ func TestTokenRoundTripTamperExpire(t *testing.T) {
 	}
 }
 
+func TestRunCredentialCarriesOrigin(t *testing.T) {
+	p := New(Config{Secret: []byte("k")})
+	for _, tc := range []struct{ app, namespace string }{
+		{"pyfer", "team"},
+		{"", "team"}, // declarative AgentRun
+	} {
+		tok, err := p.mintToken(p.claims(aei.RunSpec{
+			ID: "run-1", App: tc.app, AppNamespace: tc.namespace,
+			Identity: aei.IdentityRequest{Audience: "pyfer-agent"},
+		}))
+		if err != nil {
+			t.Fatal(err)
+		}
+		claims, ok := p.verifyToken(tok)
+		if !ok || claims.Namespace != tc.namespace || claims.App != tc.app {
+			t.Fatalf("credential origin = %+v, want namespace=%q app=%q", claims, tc.namespace, tc.app)
+		}
+	}
+}
+
 // The asymmetric authority: the plane mints with the private key, and a
 // verify-only tier holding ONLY the public key verifies the same wire format
 // (base64url(json).base64url(ed25519-sig)) without the plane and without a shared

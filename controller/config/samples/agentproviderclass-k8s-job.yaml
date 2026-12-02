@@ -18,3 +18,6 @@ spec:
     # the class is a generic substrate binding, the app supplies its own image.
     controlURL: http://aei-controller.aei-system.svc:8080/aei/v1alpha1
   capabilities: [ASYNC]
+  # No identityGrants by default: the smoke run needs only its lifecycle token.
+  # Before a tenant AgentApp or AgentRun requests an audience, scopes or subject,
+  # an admin adds an exact namespace/app grant here (see docs/dispatch-plane.md).

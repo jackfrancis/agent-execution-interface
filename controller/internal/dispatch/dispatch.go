@@ -31,6 +31,7 @@ import (
 	"github.com/jackfrancis/agent-execution-interface/aei"
 	"github.com/jackfrancis/agent-execution-interface/control"
 	aeiv1 "github.com/jackfrancis/agent-execution-interface/controller/api/v1alpha1"
+	"github.com/jackfrancis/agent-execution-interface/controller/internal/identity"
 )
 
 // Caller is the authenticated workload identity of a dispatch request.
@@ -158,6 +159,13 @@ func (h *Handler) dispatch(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, "provider class unavailable", http.StatusBadGateway)
 		return
 	}
+	requestedIdentity := aei.IdentityRequest{
+		Subject: req.Identity.Subject, Scopes: scopes, Audience: app.Spec.Identity.Audience,
+	}
+	if err := identity.Authorize(class, caller.Namespace, req.App, requestedIdentity); err != nil {
+		http.Error(w, err.Error(), http.StatusForbidden)
+		return
+	}
 	// Isolation is the admin's policy on the class, so it applies to every run the
 	// app dispatches — resolve and admit it here, or the app silently runs under the
 	// default runtime while its class advertises isolation.
@@ -180,12 +188,8 @@ func (h *Handler) dispatch(w http.ResponseWriter, r *http.Request) {
 		AppNamespace: caller.Namespace,
 		Session:      req.Session,
 		Isolation:    isolation,
-		Identity: aei.IdentityRequest{
-			Subject:  req.Identity.Subject,
-			Scopes:   scopes,
-			Audience: app.Spec.Identity.Audience, // the app fixes the audience
-		},
-		Deadline: control.DeadlineFromSeconds(req.TimeoutSeconds),
+		Identity:     requestedIdentity, // the app fixes the audience; the admin grant bounds it
+		Deadline:     control.DeadlineFromSeconds(req.TimeoutSeconds),
 	}
 	// The 202 and its run id must reach the caller, or the caller's retry launches
 	// a second run. If the lookups above used up the request's deadline (the

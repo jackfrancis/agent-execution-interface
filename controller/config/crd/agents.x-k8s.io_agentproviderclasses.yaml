@@ -62,6 +62,54 @@ spec:
                 description: DefaultIsolationClass is applied when an AgentRun omits
                   an isolationClass.
                 type: string
+              identityGrants:
+                description: |-
+                  IdentityGrants are administrator-approved identity ceilings for each
+                  namespace/app using this class. A grant with no app applies only to
+                  declarative AgentRuns in that namespace, not to AgentApps.
+                items:
+                  description: |-
+                    IdentityGrant bounds the identity a tenant run may request. The class is
+                    cluster-scoped and must be writable only by administrators; an AgentApp's
+                    tenant-editable ceiling can narrow this grant but cannot widen it.
+                  properties:
+                    app:
+                      description: App is the AgentApp name. Empty selects declarative
+                        AgentRuns only.
+                      type: string
+                    audiences:
+                      description: Audiences are exact permitted run-credential audiences.
+                      items:
+                        type: string
+                      type: array
+                    maxScopes:
+                      description: MaxScopes is the maximum set of scopes the run
+                        may request.
+                      items:
+                        type: string
+                      type: array
+                    namespace:
+                      description: Namespace is the run's Kubernetes namespace (required).
+                      minLength: 1
+                      type: string
+                    subjectPrefixes:
+                      description: |-
+                        SubjectPrefixes are approved prefixes for dynamic delegated principals.
+                        The administrator must trust the app to validate delegation within them.
+                      items:
+                        type: string
+                      type: array
+                    subjects:
+                      description: |-
+                        Subjects are exact delegated principals this app may assert. An explicit
+                        empty string authorizes a workload-only token with no subject.
+                      items:
+                        type: string
+                      type: array
+                  required:
+                  - namespace
+                  type: object
+                type: array
               identityIssuer:
                 description: |-
                   IdentityIssuer names where per-run credentials are minted (e.g. an HMAC key
