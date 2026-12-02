@@ -130,10 +130,13 @@ func (o Options) actorTemplate(name, image string, command []string) (*unstructu
 	if !strings.Contains(image, "@") {
 		return nil, fmt.Errorf("app image %q must be digest-pinned (contain '@') for a durable ActorTemplate: a tag invalidates the golden snapshot", image)
 	}
+	if o.ControlURL == "" {
+		return nil, fmt.Errorf("controlURL is required to authenticate durable actor tasks")
+	}
 	container := map[string]any{
 		"name":  "runtime",
 		"image": image,
-		"env":   o.actorEnv(),
+		"env":   o.actorEnv(name),
 		"readyz": map[string]any{
 			"httpGet": map[string]any{"path": readyzPath, "port": servePort},
 		},
@@ -186,14 +189,16 @@ func toAnySlice(ss []string) []any {
 	return a
 }
 
-// actorEnv builds the ActorTemplate container's environment: always AEI_SERVE_ADDR
-// (its presence selects the runtime's serve loop over one-shot), plus an optional
-// AEI_MAX_CONCURRENT_RUNS concurrency cap the serve loop enforces (admin-set). These
-// are standing-actor config keys, not per-run values (rule R1): they are frozen into
-// the golden snapshot, not injected per dispatch.
-func (o Options) actorEnv() []any {
+// actorEnv pins the actor's identity and trusted control/broker endpoints in its
+// standing configuration; per-run values still ride the dispatch metadata.
+func (o Options) actorEnv(name string) []any {
 	env := []any{
 		map[string]any{"name": "AEI_SERVE_ADDR", "value": serveAddr},
+		map[string]any{"name": aei.EnvActorHost, "value": strings.Join([]string{name, o.Atespace, o.DNSSuffix}, ".")},
+		map[string]any{"name": aei.EnvControlURL, "value": o.ControlURL},
+	}
+	if o.BrokerURL != "" {
+		env = append(env, map[string]any{"name": aei.EnvBrokerURL, "value": o.BrokerURL})
 	}
 	if o.MaxConcurrentRuns != "" {
 		env = append(env, map[string]any{"name": "AEI_MAX_CONCURRENT_RUNS", "value": o.MaxConcurrentRuns})
@@ -251,20 +256,85 @@ func (o Options) workerPool() *unstructured.Unstructured {
 	}}
 }
 
-// ensureUnstructured idempotently creates obj: it leaves an existing object as-is
-// (an ate ActorTemplate spec is immutable once created) and treats a create race as
-// success.
+// ensureUnstructured idempotently creates obj. An existing ActorTemplate must
+// have this actor's trusted config and image: its immutable spec cannot be
+// upgraded in place from a legacy, unauthenticated actor.
 func ensureUnstructured(ctx context.Context, dyn dynamic.Interface, gvr schema.GroupVersionResource, obj *unstructured.Unstructured) error {
 	ri := dyn.Resource(gvr).Namespace(obj.GetNamespace())
-	if _, err := ri.Get(ctx, obj.GetName(), metav1.GetOptions{}); err == nil {
-		return nil // already exists; immutable, leave as-is
+	if existing, err := ri.Get(ctx, obj.GetName(), metav1.GetOptions{}); err == nil {
+		return verifyActorTemplateAuth(gvr, existing, obj)
 	} else if !apierrors.IsNotFound(err) {
 		return err
 	}
-	if _, err := ri.Create(ctx, obj, metav1.CreateOptions{}); err != nil && !apierrors.IsAlreadyExists(err) {
+	if _, err := ri.Create(ctx, obj, metav1.CreateOptions{}); apierrors.IsAlreadyExists(err) {
+		existing, getErr := ri.Get(ctx, obj.GetName(), metav1.GetOptions{})
+		if getErr != nil {
+			return getErr
+		}
+		return verifyActorTemplateAuth(gvr, existing, obj)
+	} else if err != nil {
 		return err
 	}
 	return nil
+}
+
+func verifyActorTemplateAuth(gvr schema.GroupVersionResource, existing, desired *unstructured.Unstructured) error {
+	if gvr != actorTemplateGVR {
+		return nil
+	}
+	wantImage, wantEnv, err := templateRuntimeConfig(desired)
+	if err != nil {
+		return err
+	}
+	gotImage, gotEnv, err := templateRuntimeConfig(existing)
+	if err != nil {
+		return err
+	}
+	if gotImage != wantImage {
+		return fmt.Errorf("ActorTemplate %s/%s uses a different runtime image", desired.GetNamespace(), desired.GetName())
+	}
+	for _, key := range []string{"AEI_SERVE_ADDR", aei.EnvActorHost, aei.EnvControlURL, aei.EnvBrokerURL} {
+		if gotEnv[key] != wantEnv[key] {
+			return fmt.Errorf("ActorTemplate %s/%s has stale %s; rebuild it before dispatch", desired.GetNamespace(), desired.GetName(), key)
+		}
+	}
+	return nil
+}
+
+func templateRuntimeConfig(obj *unstructured.Unstructured) (string, map[string]string, error) {
+	containers, found, err := unstructured.NestedSlice(obj.Object, "spec", "containers")
+	if err != nil || !found || len(containers) != 1 {
+		return "", nil, fmt.Errorf("ActorTemplate %s/%s has an invalid runtime container", obj.GetNamespace(), obj.GetName())
+	}
+	container, ok := containers[0].(map[string]any)
+	if !ok {
+		return "", nil, fmt.Errorf("ActorTemplate %s/%s has an invalid runtime container", obj.GetNamespace(), obj.GetName())
+	}
+	image, ok := container["image"].(string)
+	if !ok || image == "" {
+		return "", nil, fmt.Errorf("ActorTemplate %s/%s has no runtime image", obj.GetNamespace(), obj.GetName())
+	}
+	rawEnv, ok := container["env"].([]any)
+	if !ok {
+		return "", nil, fmt.Errorf("ActorTemplate %s/%s has no runtime environment", obj.GetNamespace(), obj.GetName())
+	}
+	env := make(map[string]string, len(rawEnv))
+	for _, entry := range rawEnv {
+		m, ok := entry.(map[string]any)
+		if !ok {
+			return "", nil, fmt.Errorf("ActorTemplate %s/%s has an invalid runtime environment", obj.GetNamespace(), obj.GetName())
+		}
+		name, nameOK := m["name"].(string)
+		value, valueOK := m["value"].(string)
+		if !nameOK || name == "" || !valueOK {
+			return "", nil, fmt.Errorf("ActorTemplate %s/%s has an invalid runtime environment", obj.GetNamespace(), obj.GetName())
+		}
+		if _, duplicate := env[name]; duplicate {
+			return "", nil, fmt.Errorf("ActorTemplate %s/%s has duplicate %s environment entries", obj.GetNamespace(), obj.GetName(), name)
+		}
+		env[name] = value
+	}
+	return image, env, nil
 }
 
 // warn logs at Warn with the provider tag, falling back to the default logger.

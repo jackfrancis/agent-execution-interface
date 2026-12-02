@@ -123,6 +123,15 @@ func TestWarmsSession(t *testing.T) {
 	}
 }
 
+func TestTicketTargetsResolvedActor(t *testing.T) {
+	opts := optionsFromConfig(aei.Config{Params: map[string]string{"actor": "{app}"}})
+	launcher := New(nil, opts)
+	spec := aei.RunSpec{App: "gofer", AppNamespace: "team-a"}
+	if got, want := launcher.TicketActorHost(spec), opts.resolveActorHost(spec); got != want || got == "" {
+		t.Fatalf("ticket target %q does not match dispatch host %q", got, want)
+	}
+}
+
 // TestOptionsFromConfigDefaults: an empty config yields the actor parts (not a
 // pre-composed host), so resolveActorHost can expand a template per run.
 func TestOptionsFromConfigDefaults(t *testing.T) {

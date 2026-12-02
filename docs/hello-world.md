@@ -243,6 +243,18 @@ the runtime can't tell which substrate launched it. Note `durable` advertises
 **ticket** instead of a live token, which the runtime redeems before working — the
 same runtime code, no change.
 
+**Durable actor-authentication rollout.** The actor's trusted `AEI_ACTOR_HOST`,
+`AEI_CONTROL_URL` and optional `AEI_BROKER_URL` are fixed in its ActorTemplate
+environment; incoming metadata cannot redirect redemption or completion. New
+actors require a runtime image built with the updated aeiruntime SDK. Existing
+ActorTemplates are immutable: after in-flight runs finish, rebuild/recreate old
+actors and their snapshots with that image and trusted configuration before
+upgrading their controller dispatch. The provider rejects stale managed templates
+instead of silently reusing them. For out-of-band actors, set those three config
+keys yourself and rebuild the actor; restrict router ingress while retiring any
+older actors. One-shot runtime injection and the existing `/redeem` request remain
+unchanged; the response adds the run and actor attestation fields.
+
 ### agentgateway — the model egress (optional)
 
 Neither substrate lets the runtime hold a *standing* model key; how it reaches the

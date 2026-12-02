@@ -52,6 +52,14 @@ type fakePull struct{ fakeWatch }
 
 func (fakePull) PullsCredential() bool { return true }
 
+type boundPullAsync struct {
+	*fakeAsync
+	target string
+}
+
+func (*boundPullAsync) PullsCredential() bool                { return true }
+func (b *boundPullAsync) TicketActorHost(aei.RunSpec) string { return b.target }
+
 func post(t *testing.T, url, bearer string, body any) *http.Response {
 	t.Helper()
 	b, _ := json.Marshal(body)
@@ -271,6 +279,53 @@ func TestPullProviderIssuesTicketAndRedeems(t *testing.T) {
 	resp2 := post(t, srv.URL+"/aei/v1alpha1/redeem", "", map[string]string{"ticket": cred.Value})
 	if resp2.StatusCode != http.StatusUnauthorized {
 		t.Errorf("second redeem status = %d, want 401 (single-use)", resp2.StatusCode)
+	}
+}
+
+func TestActorBoundTicketAttestsRunAndActor(t *testing.T) {
+	launcher := &boundPullAsync{
+		fakeAsync: &fakeAsync{dispatched: make(chan aei.Credential, 1)}, target: "gofer.aei.actors.example",
+	}
+	p := New(Config{Secret: []byte("k")})
+	if _, err := p.Submit(context.Background(), launcher, aei.RunSpec{ID: "run-bound", Deadline: 2 * time.Second}); err != nil {
+		t.Fatal(err)
+	}
+	var ticket aei.Credential
+	select {
+	case ticket = <-launcher.dispatched:
+	case <-time.After(time.Second):
+		t.Fatal("actor-bound ticket was not dispatched")
+	}
+	if ticket.Kind != aei.Ticket || ticket.Value == "" {
+		t.Fatalf("dispatch credential = %+v, want a ticket", ticket)
+	}
+	srv := httptest.NewServer(p.Handler())
+	defer srv.Close()
+	resp := post(t, srv.URL+"/aei/v1alpha1/redeem", "", map[string]string{"ticket": ticket.Value})
+	defer resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("redeem status = %d", resp.StatusCode)
+	}
+	var out struct {
+		Credential string `json:"credential"`
+		RunID      string `json:"run_id"`
+		ActorHost  string `json:"actor_host"`
+	}
+	if err := json.NewDecoder(resp.Body).Decode(&out); err != nil {
+		t.Fatal(err)
+	}
+	claims, ok := p.verifyToken(out.Credential)
+	if !ok || out.RunID != "run-bound" || out.ActorHost != launcher.target ||
+		claims.RunID != out.RunID || claims.ActorHost != out.ActorHost {
+		t.Fatalf("ticket attestation = %+v, claims = %+v, verified = %v", out, claims, ok)
+	}
+}
+
+func TestActorBoundTicketNeedsTarget(t *testing.T) {
+	p := New(Config{Secret: []byte("k")})
+	launcher := &boundPullAsync{fakeAsync: &fakeAsync{dispatched: make(chan aei.Credential, 1)}}
+	if _, err := p.mintWithin(context.Background(), launcher, aei.RunSpec{ID: "run-bound"}, "bound"); err == nil {
+		t.Fatal("actor-bound launcher issued a ticket with no target")
 	}
 }
 

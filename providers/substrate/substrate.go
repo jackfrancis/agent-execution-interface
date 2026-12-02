@@ -279,11 +279,12 @@ type Launcher struct {
 }
 
 var (
-	_ aei.Launcher               = (*Launcher)(nil)
-	_ aei.AsyncLauncher          = (*Launcher)(nil)
-	_ aei.PullCredentialLauncher = (*Launcher)(nil)
-	_ aei.Warmer                 = (*Launcher)(nil)
-	_ aei.SessionWarmable        = (*Launcher)(nil)
+	_ aei.Launcher                         = (*Launcher)(nil)
+	_ aei.AsyncLauncher                    = (*Launcher)(nil)
+	_ aei.PullCredentialLauncher           = (*Launcher)(nil)
+	_ aei.ActorBoundPullCredentialLauncher = (*Launcher)(nil)
+	_ aei.Warmer                           = (*Launcher)(nil)
+	_ aei.SessionWarmable                  = (*Launcher)(nil)
 )
 
 // warmupBackoffStart/Max bound the dispatch retry when the router reports the actor
@@ -334,6 +335,9 @@ func build(cfg aei.Config) (aei.Launcher, error) {
 // must never ride the dispatch. The platform mints a single-use ticket instead,
 // which the runtime redeems for the token before working (rule R2).
 func (l *Launcher) PullsCredential() bool { return true }
+
+// TicketActorHost is the router target bound into the single-use pull ticket.
+func (l *Launcher) TicketActorHost(spec aei.RunSpec) string { return l.opts.resolveActorHost(spec) }
 
 // WarmsSession is true: agent-substrate is a durable serve-loop actor, so the runtime
 // SDK's per-session working-set cache survives across a session's turns (warm). A

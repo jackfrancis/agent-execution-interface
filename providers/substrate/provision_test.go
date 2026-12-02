@@ -44,7 +44,7 @@ func fakeDyn() *dynamicfake.FakeDynamicClient {
 // running the serve loop on :80 with a /readyz probe, plus the CRD-required
 // pauseImage + snapshotsConfig.location, and it selects its WorkerPool by label.
 func TestActorTemplateComposition(t *testing.T) {
-	opts := optionsFromConfig(aei.Config{Params: map[string]string{"snapshotLocation": "gs://bucket/aei/"}})
+	opts := optionsFromConfig(aei.Config{Params: map[string]string{"snapshotLocation": "gs://bucket/aei/", "controlURL": "http://control"}})
 
 	u, err := opts.actorTemplate("gofer", "reg/gofer@sha256:abc", []string{"/runtime"})
 	if err != nil {
@@ -85,6 +85,12 @@ func TestActorTemplateComposition(t *testing.T) {
 	if env["name"] != "AEI_SERVE_ADDR" || env["value"] != ":80" {
 		t.Errorf("env = %v", env)
 	}
+	if got := actorEnvValue(c, aei.EnvActorHost); got != "gofer."+defaultAtespace+"."+defaultDNSSuffix {
+		t.Errorf("trusted actor host = %q", got)
+	}
+	if got := actorEnvValue(c, aei.EnvControlURL); got != "http://control" {
+		t.Errorf("trusted control URL = %q", got)
+	}
 	port, _, _ := unstructured.NestedInt64(c, "readyz", "httpGet", "port")
 	if port != 80 {
 		t.Errorf("readyz port = %d, want 80", port)
@@ -94,7 +100,7 @@ func TestActorTemplateComposition(t *testing.T) {
 // TestActorTemplateRequiresDigest: a tag image is rejected (a tag invalidates the
 // golden snapshot; the ate CRD requires a pinned image).
 func TestActorTemplateRequiresDigest(t *testing.T) {
-	opts := optionsFromConfig(aei.Config{Params: map[string]string{"snapshotLocation": "gs://b/"}})
+	opts := optionsFromConfig(aei.Config{Params: map[string]string{"snapshotLocation": "gs://b/", "controlURL": "http://control"}})
 	if _, err := opts.actorTemplate("gofer", "reg/gofer:dev", []string{"/runtime"}); err == nil {
 		t.Fatal("want error for a non-digest image, got nil")
 	}
@@ -107,7 +113,7 @@ func TestActorTemplateRequiresDigest(t *testing.T) {
 // and the pool's label drifted apart.
 func TestWorkerPoolMatchesSelector(t *testing.T) {
 	opts := optionsFromConfig(aei.Config{Params: map[string]string{
-		"snapshotLocation": "gs://b/", "ateomImage": "ko://ateom@sha256:d",
+		"snapshotLocation": "gs://b/", "ateomImage": "ko://ateom@sha256:d", "controlURL": "http://control",
 	}})
 	at, err := opts.actorTemplate("gofer", "reg/gofer@sha256:abc", []string{"/runtime"})
 	if err != nil {
@@ -130,15 +136,15 @@ func TestWorkerPoolMatchesSelector(t *testing.T) {
 // resource ceiling on the WorkerPool pod template (ate has no ActorTemplate container
 // resources field) — and are absent by default.
 func TestActorTemplateOverloadControls(t *testing.T) {
-	// Default: no cap env beyond AEI_SERVE_ADDR, no container resources, no pool template.
-	defOpts := optionsFromConfig(aei.Config{Params: map[string]string{"snapshotLocation": "gs://b/"}})
+	// Default: trusted actor config, no cap env, no container resources or pool template.
+	defOpts := optionsFromConfig(aei.Config{Params: map[string]string{"snapshotLocation": "gs://b/", "controlURL": "http://control"}})
 	def, err := defOpts.actorTemplate("gofer", "reg/gofer@sha256:abc", []string{"/runtime"})
 	if err != nil {
 		t.Fatalf("actorTemplate: %v", err)
 	}
 	dc := mustContainer(t, def)
-	if env := dc["env"].([]any); len(env) != 1 {
-		t.Errorf("default env = %d entries, want 1 (AEI_SERVE_ADDR only)", len(env))
+	if env := dc["env"].([]any); len(env) != 3 {
+		t.Errorf("default env = %d entries, want 3 (serve address, actor host, control URL)", len(env))
 	}
 	if _, ok := dc["resources"]; ok {
 		t.Error("default container must not set resources")
@@ -150,6 +156,8 @@ func TestActorTemplateOverloadControls(t *testing.T) {
 	// Configured: the cap rides the actor env; the limits ride the WorkerPool pod template.
 	opts := optionsFromConfig(aei.Config{Params: map[string]string{
 		"snapshotLocation":  "gs://b/",
+		"controlURL":        "http://control",
+		"brokerURL":         "http://broker",
 		"maxConcurrentRuns": "8",
 		"actorCPU":          "500m",
 		"actorMemory":       "512Mi",
@@ -161,6 +169,9 @@ func TestActorTemplateOverloadControls(t *testing.T) {
 	c := mustContainer(t, at)
 	if got := actorEnvValue(c, "AEI_MAX_CONCURRENT_RUNS"); got != "8" {
 		t.Errorf("AEI_MAX_CONCURRENT_RUNS = %q, want 8", got)
+	}
+	if got := actorEnvValue(c, aei.EnvBrokerURL); got != "http://broker" {
+		t.Errorf("trusted broker URL = %q", got)
 	}
 	if _, ok := c["resources"]; ok {
 		t.Error("resources must not be on the ActorTemplate container (ate has no such field)")
@@ -213,6 +224,7 @@ func TestEnsureCreatesTemplatePoolAndActor(t *testing.T) {
 	opts := optionsFromConfig(aei.Config{Params: map[string]string{
 		"actor":            "{app}",
 		"snapshotLocation": "gs://bucket/aei/",
+		"controlURL":       "http://control",
 		"ateomImage":       "ko://ateom@sha256:deadbeef",
 	}})
 	l := New(&http.Client{}, opts)
@@ -256,6 +268,36 @@ func TestEnsureCreatesTemplatePoolAndActor(t *testing.T) {
 	}
 	if len(ens.atespaces) != 0 || len(ens.actors) != 0 {
 		t.Errorf("2nd ensure re-provisioned: atespaces=%v actors=%v", ens.atespaces, ens.actors)
+	}
+	fresh := New(&http.Client{}, opts)
+	fresh.dyn, fresh.actors, fresh.entry = dyn, ens, &fakeResolver{cmd: []string{"/runtime"}}
+	if err := fresh.ensure(context.Background(), spec); err != nil {
+		t.Fatalf("existing authenticated template must remain usable after a restart: %v", err)
+	}
+}
+
+func TestEnsureRejectsLegacyActorTemplate(t *testing.T) {
+	opts := optionsFromConfig(aei.Config{Params: map[string]string{
+		"actor": "{app}", "snapshotLocation": "gs://bucket/aei/", "controlURL": "http://control",
+	}})
+	spec := aei.RunSpec{App: "gofer", Image: "reg/gofer@sha256:abc"}
+	tmpl, err := opts.actorTemplate("gofer", spec.Image, []string{"/runtime"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	containers, _, _ := unstructured.NestedSlice(tmpl.Object, "spec", "containers")
+	containers[0].(map[string]any)["env"] = []any{map[string]any{"name": "AEI_SERVE_ADDR", "value": serveAddr}}
+	if err := unstructured.SetNestedSlice(tmpl.Object, containers, "spec", "containers"); err != nil {
+		t.Fatal(err)
+	}
+	dyn := fakeDyn()
+	if _, err := dyn.Resource(actorTemplateGVR).Namespace(defaultTemplateNamespace).Create(context.Background(), tmpl, metav1.CreateOptions{}); err != nil {
+		t.Fatal(err)
+	}
+	l := New(&http.Client{}, opts)
+	l.dyn, l.actors, l.entry = dyn, &fakeEnsurer{}, &fakeResolver{cmd: []string{"/runtime"}}
+	if err := l.ensure(context.Background(), spec); err == nil {
+		t.Fatal("legacy template without a trusted actor host and broker was reused")
 	}
 }
 

@@ -8,6 +8,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 )
@@ -17,26 +18,52 @@ import (
 // awaited. It is a white-box helper (the durable serve loop is unexported), so it
 // is deliberately separate from the black-box fakeCP in aeiruntime_test.go.
 type fakeControl struct {
-	srv      *httptest.Server
-	mu       sync.Mutex
-	redeemed bool
-	redeems  int
-	complete chan map[string]any
+	srv                      *httptest.Server
+	mu                       sync.Mutex
+	redeemed                 bool
+	redeems                  int
+	complete                 chan map[string]any
+	ticket, runID, actorHost string
 }
 
-func newFakeControl(t *testing.T) *fakeControl {
+const testActorHost = "gofer.aei.actors.example"
+
+func actorGetenv(controlURL, brokerURL string) func(string) string {
+	return func(key string) string {
+		switch key {
+		case EnvActorHost:
+			return testActorHost
+		case EnvControlURL:
+			return controlURL
+		case EnvBrokerURL:
+			return brokerURL
+		}
+		return ""
+	}
+}
+
+func newFakeControl(t *testing.T, ticket, runID, actorHost string) *fakeControl {
 	t.Helper()
-	f := &fakeControl{complete: make(chan map[string]any, 1)}
+	f := &fakeControl{complete: make(chan map[string]any, 1), ticket: ticket, runID: runID, actorHost: actorHost}
 	f.srv = httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		var body map[string]any
 		_ = json.NewDecoder(r.Body).Decode(&body)
 		switch r.URL.Path {
 		case "/redeem":
 			f.mu.Lock()
-			f.redeemed = true
 			f.redeems++
+			valid := body["ticket"] == f.ticket && !f.redeemed
+			if valid {
+				f.redeemed = true
+			}
 			f.mu.Unlock()
-			writeTestJSON(w, map[string]any{"credential": "redeemed-tok", "expires_in": 600})
+			if !valid {
+				w.WriteHeader(http.StatusUnauthorized)
+				return
+			}
+			writeTestJSON(w, map[string]any{
+				"credential": "redeemed-tok", "expires_in": 600, "run_id": f.runID, "actor_host": f.actorHost,
+			})
 		case "/complete":
 			f.complete <- body
 			w.WriteHeader(http.StatusAccepted)
@@ -93,13 +120,13 @@ func postSendTask(t *testing.T, url string, metadata map[string]string) rpcRespo
 // path is acked as accepted, the ticket is redeemed, fn runs with the decoded spec,
 // and completion is reported out-of-band — the durable mirror of the one-shot Main.
 func TestServeAcceptsTaskRedeemsAndCompletes(t *testing.T) {
-	cp := newFakeControl(t)
+	cp := newFakeControl(t, "ticket-xyz", "run-durable-1", testActorHost)
 	ran := make(chan RunSpec, 1)
 	fn := func(_ context.Context, r *Runtime) error {
 		ran <- r.Spec()
 		return nil
 	}
-	srv := httptest.NewServer(actorMux(func(string) string { return "" }, fn, nil))
+	srv := httptest.NewServer(actorMux(actorGetenv(cp.srv.URL, ""), fn, nil))
 	defer srv.Close()
 
 	resp := postSendTask(t, srv.URL, map[string]string{
@@ -141,16 +168,42 @@ func TestServeAcceptsTaskRedeemsAndCompletes(t *testing.T) {
 	}
 }
 
-// TestServeRejectsMalformedTask: a request whose metadata cannot Load (here, no
-// control URL) is rejected synchronously with stateFailed and a message, and fn
+func TestServeUsesTrustedSplitBroker(t *testing.T) {
+	control := newFakeControl(t, "unused", "unused", testActorHost)
+	broker := newFakeControl(t, "ticket-split", "run-split", testActorHost)
+	actor := httptest.NewServer(actorMux(actorGetenv(control.srv.URL, broker.srv.URL), func(context.Context, *Runtime) error {
+		return nil
+	}, nil))
+	defer actor.Close()
+	resp := postSendTask(t, actor.URL, map[string]string{
+		EnvRunID: "run-split", EnvTicket: "ticket-split",
+		EnvControlURL: control.srv.URL, EnvBrokerURL: broker.srv.URL,
+	})
+	if resp.Result == nil || resp.Result.Status.State != stateSubmitted {
+		t.Fatalf("split broker dispatch = %+v", resp.Result)
+	}
+	select {
+	case <-control.complete:
+	case <-time.After(2 * time.Second):
+		t.Fatal("completion was not sent to the trusted control endpoint")
+	}
+	broker.mu.Lock()
+	defer broker.mu.Unlock()
+	if !broker.redeemed || len(broker.complete) != 0 {
+		t.Fatal("ticket must be redeemed at the broker and completion reported to control")
+	}
+}
+
+// TestServeRejectsMalformedTask: a request missing its ticket is rejected
+// synchronously with stateFailed and a message, and fn
 // never runs — so no late/duplicate completion for a task we never accepted.
 func TestServeRejectsMalformedTask(t *testing.T) {
 	var ran bool
 	fn := func(context.Context, *Runtime) error { ran = true; return nil }
-	srv := httptest.NewServer(actorMux(func(string) string { return "" }, fn, nil))
+	srv := httptest.NewServer(actorMux(actorGetenv("http://control", ""), fn, nil))
 	defer srv.Close()
 
-	resp := postSendTask(t, srv.URL, map[string]string{EnvRunID: "run-x"}) // missing AEI_CONTROL_URL
+	resp := postSendTask(t, srv.URL, map[string]string{EnvRunID: "run-x"}) // missing ticket
 	if resp.Result == nil || resp.Result.Status.State != stateFailed {
 		t.Fatalf("ack = %+v, want state %q", resp.Result, stateFailed)
 	}
@@ -159,6 +212,92 @@ func TestServeRejectsMalformedTask(t *testing.T) {
 	}
 	if ran {
 		t.Fatal("fn must not run for a rejected task")
+	}
+}
+
+func TestServeRejectsUnauthenticatedOrMisdirectedTickets(t *testing.T) {
+	var untrustedRequests atomic.Int32
+	untrusted := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		untrustedRequests.Add(1)
+		writeTestJSON(w, map[string]any{"credential": "forged", "run_id": "run-good", "actor_host": testActorHost})
+	}))
+	defer untrusted.Close()
+
+	for _, tc := range []struct {
+		name, ticket, brokerRunID, brokerActorHost string
+		extra                                      map[string]string
+		wantRedeems                                int
+	}{
+		{"forged ticket", "forged", "run-good", testActorHost, nil, 1},
+		{"wrong run", "ticket-good", "run-other", testActorHost, nil, 1},
+		{"wrong actor", "ticket-good", "run-good", "other.aei.actors.example", nil, 1},
+		{"pushed credential", "ticket-good", "run-good", testActorHost, map[string]string{EnvCredential: "push-tok"}, 0},
+		{"forged control URL", "ticket-good", "run-good", testActorHost, map[string]string{EnvControlURL: untrusted.URL}, 0},
+		{"forged broker URL", "ticket-good", "run-good", testActorHost, map[string]string{EnvBrokerURL: untrusted.URL}, 0},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			cp := newFakeControl(t, "ticket-good", tc.brokerRunID, tc.brokerActorHost)
+			var ran atomic.Int32
+			actor := httptest.NewServer(actorMux(actorGetenv(cp.srv.URL, ""), func(context.Context, *Runtime) error {
+				ran.Add(1)
+				return nil
+			}, nil))
+			defer actor.Close()
+			metadata := map[string]string{EnvRunID: "run-good", EnvTicket: tc.ticket, EnvControlURL: cp.srv.URL}
+			for k, v := range tc.extra {
+				metadata[k] = v
+			}
+			resp := postSendTask(t, actor.URL, metadata)
+			if resp.Result == nil || resp.Result.Status.State != stateFailed || ran.Load() != 0 {
+				t.Fatalf("unauthorized task accepted: ack=%+v, runs=%d", resp.Result, ran.Load())
+			}
+			cp.mu.Lock()
+			defer cp.mu.Unlock()
+			if cp.redeems != tc.wantRedeems || untrustedRequests.Load() != 0 {
+				t.Fatalf("untrusted redemption: broker redeems=%d, untrusted requests=%d", cp.redeems, untrustedRequests.Load())
+			}
+		})
+	}
+}
+
+func TestServeRejectsEmptyRedeemedCredential(t *testing.T) {
+	broker := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		writeTestJSON(w, map[string]any{"credential": "", "run_id": "run-good", "actor_host": testActorHost})
+	}))
+	defer broker.Close()
+	var ran atomic.Int32
+	actor := httptest.NewServer(actorMux(actorGetenv(broker.URL, ""), func(context.Context, *Runtime) error {
+		ran.Add(1)
+		return nil
+	}, nil))
+	defer actor.Close()
+	resp := postSendTask(t, actor.URL, map[string]string{
+		EnvRunID: "run-good", EnvTicket: "ticket-good", EnvControlURL: broker.URL,
+	})
+	if resp.Result == nil || resp.Result.Status.State != stateFailed || ran.Load() != 0 {
+		t.Fatalf("empty credential admitted: ack=%+v, runs=%d", resp.Result, ran.Load())
+	}
+}
+
+func TestServeRejectsSpentTicket(t *testing.T) {
+	cp := newFakeControl(t, "ticket-once", "run-once", testActorHost)
+	var ran atomic.Int32
+	actor := httptest.NewServer(actorMux(actorGetenv(cp.srv.URL, ""), func(context.Context, *Runtime) error {
+		ran.Add(1)
+		return nil
+	}, nil))
+	defer actor.Close()
+	metadata := map[string]string{EnvRunID: "run-once", EnvTicket: "ticket-once", EnvControlURL: cp.srv.URL}
+	if resp := postSendTask(t, actor.URL, metadata); resp.Result == nil || resp.Result.Status.State != stateSubmitted {
+		t.Fatalf("first dispatch rejected: %+v", resp.Result)
+	}
+	select {
+	case <-cp.complete:
+	case <-time.After(2 * time.Second):
+		t.Fatal("first run did not finish")
+	}
+	if resp := postSendTask(t, actor.URL, metadata); resp.Result == nil || resp.Result.Status.State != stateFailed || ran.Load() != 1 {
+		t.Fatalf("spent ticket reused: ack=%+v, runs=%d", resp.Result, ran.Load())
 	}
 }
 
@@ -203,7 +342,7 @@ func TestServeHealthProbe(t *testing.T) {
 // and blocks; a second task is shed with a retryable 503 and — crucially — its
 // single-use ticket is never redeemed, so the provider's retry can still redeem it.
 func TestServeShedsAtCapacity(t *testing.T) {
-	cp := newFakeControl(t)
+	cp := newFakeControl(t, "ticket-1", "run-1", testActorHost)
 	started := make(chan struct{}, 1)
 	release := make(chan struct{})
 	fn := func(_ context.Context, _ *Runtime) error {
@@ -211,7 +350,7 @@ func TestServeShedsAtCapacity(t *testing.T) {
 		<-release // hold the only slot until released
 		return nil
 	}
-	srv := httptest.NewServer(actorMux(func(string) string { return "" }, fn, newSemaphore(1)))
+	srv := httptest.NewServer(actorMux(actorGetenv(cp.srv.URL, ""), fn, newSemaphore(1)))
 	defer srv.Close()
 
 	// First task takes the only slot and blocks in fn.

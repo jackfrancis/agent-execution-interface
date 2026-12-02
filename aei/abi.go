@@ -23,6 +23,7 @@ const (
 	EnvBrokerURL    = "AEI_BROKER_URL"     // base URL for /redeem + /vend; absent ⇒ control
 	EnvAudience     = "AEI_AUDIENCE"       // audience the run credential is bound to
 	EnvSession      = "AEI_SESSION"        // durable session/conversation key (optional; enables warm session affinity)
+	EnvActorHost    = "AEI_ACTOR_HOST"     // trusted actor host, set on a standing actor by its launcher
 )
 
 // Injection builds the substrate-neutral AEI_* map a provider delivers to a run

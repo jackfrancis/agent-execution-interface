@@ -223,6 +223,13 @@ type PullCredentialLauncher interface {
 	PullsCredential() bool
 }
 
+// ActorBoundPullCredentialLauncher binds a pull ticket to the actor that will
+// redeem it. A standing actor checks this binding before invoking the app.
+type ActorBoundPullCredentialLauncher interface {
+	PullCredentialLauncher
+	TicketActorHost(spec RunSpec) string
+}
+
 // Warmer is the optional capability of a provider that materializes long-lived,
 // per-app infrastructure (a durable actor and its golden snapshot) rather than a
 // per-run workload. The platform calls Warm when an app binds the provider's class,

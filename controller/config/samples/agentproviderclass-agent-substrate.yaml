@@ -21,6 +21,9 @@ spec:
     # actor is provisioned out of band (e.g. `kubectl ate`) under this same name.
     actor: "{app}"
     atespace: aei
+    # AEI pins this URL, the optional brokerURL, and the actor host in the
+    # ActorTemplate's environment. Upgrade/rebuild old immutable templates and
+    # snapshots before dispatching with actor-bound tickets.
     controlURL: http://aei-controller.aei-system.svc:8080/aei/v1alpha1
     # --- Actor auto-provisioning (AEI materializes the WorkerPool + ActorTemplate +
     # actor from the AgentApp image, so the app ships no ate artifacts). On kind,
