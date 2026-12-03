@@ -72,11 +72,12 @@ runtime freezes its env in a golden image.
 | `AEI_RUN_CREDENTIAL` | the run credential (bearer) — **push** path | per-run | present **xor** `AEI_RUN_TICKET` |
 | `AEI_RUN_TICKET` | single-use redemption ticket — **pull** path | per-run | present **xor** `AEI_RUN_CREDENTIAL` |
 | `AEI_DEADLINE` | run wall-clock budget end, unix millis | per-run | optional; runtime MAY self-bound |
-| `AEI_CONTROL_URL` | base URL for `/complete` (and the broker routes when `AEI_BROKER_URL` is unset) | config | typically stable; MUST be per-run-injectable for durable substrates |
-| `AEI_BROKER_URL` | base URL for the identity broker — `/redeem` + `/vend` | config | optional; **absent ⇒ `AEI_CONTROL_URL`** |
+| `AEI_CONTROL_URL` | base URL for `/complete` (and the broker routes when `AEI_BROKER_URL` is unset) | config | durable dispatches may carry it, but it MUST match the actor's trusted environment |
+| `AEI_BROKER_URL` | base URL for the identity broker — `/redeem` + `/vend` | config | optional; **absent ⇒ `AEI_CONTROL_URL`**; durable metadata MUST match the actor's trusted environment |
 | `AEI_AUDIENCE` | audience the run credential is bound to | config | optional |
 | `AEI_ABI_VERSION` | ABI version the launcher speaks | config | optional; default `v1alpha1` |
 | `AEI_SERVE_ADDR` | durable serve-loop bind address (e.g. `:8000`) | config | **durable only**; its presence selects the serve loop (§1.4); set by the actor template, never per-run |
+| `AEI_ACTOR_HOST` | router host this standing actor serves | config | **durable only**; set by its trusted actor template, never per-run |
 | `AEI_MAX_CONCURRENT_RUNS` | serve-loop concurrency cap | config | **durable only**; optional; at capacity the actor sheds new tasks with a retryable `503`; unset/`<=0` ⇒ unbounded |
 
 **Exactly one** of `AEI_RUN_CREDENTIAL` / `AEI_RUN_TICKET` is present, and which
@@ -117,6 +118,9 @@ and static config from its frozen env. The *run's* decoded view is therefore
 identical on either substrate — the portability invariant. The one substrate-
 visible signal is the lifecycle selector `AEI_SERVE_ADDR` (§1.4), which the SDK
 entrypoint reads so the **application handler never branches** on the substrate.
+Before decoding a durable task, the serve loop pins the control and broker URLs
+to its trusted environment and rejects conflicting metadata. It does not accept
+a pushed credential or an unauthenticated task as a substitute for a pull ticket.
 
 ### 1.4 Runtime lifecycle: one-shot vs serve
 
@@ -129,7 +133,7 @@ operational decision, not conditional application code:
   `/complete`, and exits. The provider creates one workload per run.
 - **Serve** (durable substrate): the provider sets `AEI_SERVE_ADDR`, so the same
   entrypoint runs a long-lived A2A server instead. It serves one `message/send`
-  per run: decode that task's metadata (redeeming its ticket), acknowledge
+  per run: validate and redeem that task's actor-bound ticket, acknowledge
   acceptance, then run the **same handler** detached and report on `/complete`.
   The process persists across runs; the substrate suspends/resumes it.
 
@@ -166,15 +170,27 @@ Content-Type: application/json
 
 ```jsonc
 // 200 OK
-{ "credential": "<bearer>", "expires_in": 600 }
+{ "credential": "<bearer>", "expires_in": 600,
+  "run_id": "<AEI_RUN_ID>", "actor_host": "<AEI_ACTOR_HOST or empty>" }
 ```
 
 - The ticket rides the **body**, never a header, and is **consumed on first
   use**. A second presentation fails.
+- `/redeem` authenticates possession of the ticket, not the calling actor.
+  Keep the ticket confidential throughout dispatch and restrict router ingress:
+  another holder can redeem it first, even though an honest actor rejects a
+  misrouted task before running its handler.
 - Failure is a **coarse `401`**: unknown, spent, and expired are indistinguishable
   and reveal nothing.
 - The minted credential's authority is bound to `AEI_RUN_ID` (so completion still
   correlates) and is short-TTL. The runtime holds it **in memory only** (**R2**).
+- A durable actor MUST compare the broker-attested `run_id` and `actor_host` with
+  its task and trusted actor host before running the handler. These response
+  fields are additive: one-shot runtimes may ignore them, and `actor_host` is
+  empty for non-actor pull providers.
+- This attestation binds only `AEI_RUN_ID` and `AEI_ACTOR_HOST`, not `AEI_TASK_REF`,
+  `AEI_PARAMS`, `AEI_SESSION`, or `AEI_DEADLINE`. The dispatch path must also
+  protect task metadata against modification.
 
 ### 2.2 `POST {control}/complete` — terminal outcome (seam 3)
 

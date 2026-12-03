@@ -309,6 +309,22 @@ origin; separate rewrites do not authorize cross-origin internal requests.
 The resolver rejects manifest/config JSON above 16 MiB and token JSON above
 1 MiB; check unusually large registry responses before upgrading.
 
+**Durable actor-authentication rollout.** The actor's trusted `AEI_ACTOR_HOST`,
+`AEI_CONTROL_URL` and optional `AEI_BROKER_URL` are fixed in its ActorTemplate
+environment; incoming metadata cannot redirect redemption or completion. New
+actors require a runtime image built with the updated aeiruntime SDK. Existing
+ActorTemplates are immutable: after in-flight runs finish, rebuild/recreate old
+actors and their snapshots with that image and trusted configuration before
+upgrading their controller dispatch. The provider rejects stale managed templates
+instead of silently reusing them. For out-of-band actors, set those three config
+keys yourself and rebuild the actor; task metadata endpoint URLs must match the
+configured strings exactly after trimming trailing slashes. Equivalent DNS names
+do not match. Allow the controller's ate-api identity to read Actors (GetActor)
+as well as create them; it verifies their actual template before dispatch.
+Restrict router ingress while retiring older actors. One-shot
+runtime injection and the existing `/redeem` request remain unchanged; the
+response adds the run and actor attestation fields.
+
 For AEI-managed durable actors, the controller verifies ate-api's TLS certificate
 before sending its ServiceAccount bearer. The default trusts ate's live
 `servicedns.podcert.ate.dev/identity` ClusterTrustBundles (including the

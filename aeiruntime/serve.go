@@ -3,9 +3,12 @@ package aeiruntime
 import (
 	"context"
 	"encoding/json"
+	"fmt"
 	"io"
+	"maps"
 	"net/http"
 	"strconv"
+	"strings"
 	"time"
 )
 
@@ -34,6 +37,18 @@ const (
 // launcher sets AEI_SERVE_ADDR, so one substrate-agnostic main() serves both the
 // workload and durable substrates without conditional application code.
 func serve(ctx context.Context, addr string, getenv func(string) string, fn func(context.Context, *Runtime) error) error {
+	if getenv(EnvActorHost) == "" {
+		return fmt.Errorf("%s is required for a durable actor", EnvActorHost)
+	}
+	for _, key := range []string{EnvControlURL, EnvBrokerURL} {
+		u := strings.TrimRight(getenv(key), "/")
+		if key == EnvBrokerURL && u == "" {
+			continue // the broker defaults to the control endpoint
+		}
+		if err := checkEndpoint(u); err != nil {
+			return fmt.Errorf("%s: %w", key, err)
+		}
+	}
 	srv := &http.Server{
 		Addr:              addr,
 		Handler:           actorMux(getenv, fn, newSemaphore(maxConcurrentRuns(getenv))),
@@ -110,6 +125,11 @@ func handleTask(w http.ResponseWriter, r *http.Request, getenv func(string) stri
 		writeRPCError(w, req.ID, -32601, "method not found: "+req.Method)
 		return
 	}
+	metadata, actorHost, err := actorTaskMetadata(getenv, req.Params.Message.Metadata)
+	if err != nil {
+		writeTask(w, req.ID, req.Params.Message.Metadata[EnvRunID], stateFailed, err.Error())
+		return
+	}
 
 	// Admission control: acquire a run slot before redeeming the ticket. On refusal
 	// the ticket is untouched, so the 503 is safe to retry.
@@ -120,10 +140,15 @@ func handleTask(w http.ResponseWriter, r *http.Request, getenv func(string) stri
 
 	// Decode the task (metadata-first) and redeem its ticket now, so a bad request
 	// is rejected synchronously — we never accept a task we cannot run.
-	run, err := Load(r.Context(), getenv, req.Params.Message.Metadata)
+	run, err := Load(r.Context(), func(string) string { return "" }, metadata)
 	if err != nil {
 		sem.release() // never ran; hand the slot back
-		writeTask(w, req.ID, req.Params.Message.Metadata[EnvRunID], stateFailed, err.Error())
+		writeTask(w, req.ID, metadata[EnvRunID], stateFailed, err.Error())
+		return
+	}
+	if run.cred == "" || run.ticketRunID != run.spec.RunID || run.ticketActorHost != actorHost {
+		sem.release()
+		writeTask(w, req.ID, run.spec.RunID, stateFailed, "ticket does not authorize this run and actor")
 		return
 	}
 
@@ -139,6 +164,33 @@ func handleTask(w http.ResponseWriter, r *http.Request, getenv func(string) stri
 		reportCompletion(run, runErr, timing, completionBudget)
 	}()
 	writeTask(w, req.ID, run.spec.RunID, stateSubmitted, "")
+}
+
+// actorTaskMetadata pins the broker and callback to the actor's trusted
+// configuration. Untrusted message metadata may describe a run, but it cannot
+// choose where its ticket is redeemed or where completion is reported.
+func actorTaskMetadata(getenv func(string) string, metadata map[string]string) (map[string]string, string, error) {
+	actorHost := getenv(EnvActorHost)
+	controlURL := strings.TrimRight(getenv(EnvControlURL), "/")
+	brokerURL := strings.TrimRight(getenv(EnvBrokerURL), "/")
+	if actorHost == "" || controlURL == "" {
+		return nil, "", fmt.Errorf("durable actor requires trusted %s and %s", EnvActorHost, EnvControlURL)
+	}
+	if brokerURL == "" {
+		brokerURL = controlURL
+	}
+	if metadata[EnvRunID] == "" || metadata[EnvTicket] == "" || metadata[EnvCredential] != "" {
+		return nil, "", fmt.Errorf("durable actor requires a run id and ticket, not a pushed credential")
+	}
+	if u := metadata[EnvControlURL]; u != "" && strings.TrimRight(u, "/") != controlURL {
+		return nil, "", fmt.Errorf("task control URL differs from the actor's trusted endpoint")
+	}
+	if u := metadata[EnvBrokerURL]; u != "" && strings.TrimRight(u, "/") != brokerURL {
+		return nil, "", fmt.Errorf("task broker URL differs from the actor's trusted endpoint")
+	}
+	pinned := maps.Clone(metadata)
+	pinned[EnvControlURL], pinned[EnvBrokerURL] = controlURL, brokerURL
+	return pinned, actorHost, nil
 }
 
 // rpcResponse is the JSON-RPC 2.0 envelope the actor returns. Per JSON-RPC, both

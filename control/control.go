@@ -1122,15 +1122,30 @@ func resultOf(st RunState) aei.Result {
 // its permit, so waiting for capacity does not shorten the credential's life.
 func (p *Plane) mintWithin(ctx context.Context, launcher aei.Launcher, spec aei.RunSpec, provKey any) (aei.Credential, error) {
 	pulls := false
+	var actorHost string
 	if pl, ok := launcher.(aei.PullCredentialLauncher); ok {
 		permits, done := p.providerPermits("PullsCredential", provKey)
-		if err := p.bounded(ctx, permits, done, spec.ID, "PullsCredential", func() { pulls = pl.PullsCredential() }); err != nil {
+		if err := p.bounded(ctx, permits, done, spec.ID, "PullsCredential", func() {
+			pulls = pl.PullsCredential()
+			if pulls {
+				if bound, ok := launcher.(aei.ActorBoundPullCredentialLauncher); ok {
+					actorHost = bound.TicketActorHost(spec)
+				}
+			}
+		}); err != nil {
 			return aei.Credential{}, err
 		}
 	}
 	if pulls {
+		if _, bound := launcher.(aei.ActorBoundPullCredentialLauncher); bound && actorHost == "" {
+			return aei.Credential{}, errors.New("control: actor-bound ticket has no target host")
+		}
 		var id string
-		if err := p.bounded(ctx, p.ticketCalls, nil, spec.ID, "redemption ticket", func() { id = p.issueTicket(p.claims(spec)) }); err != nil {
+		if err := p.bounded(ctx, p.ticketCalls, nil, spec.ID, "redemption ticket", func() {
+			claims := p.claims(spec)
+			claims.ActorHost = actorHost
+			id = p.issueTicket(claims)
+		}); err != nil {
 			return aei.Credential{}, err
 		}
 		return aei.Credential{Value: id, Kind: aei.Ticket}, nil
@@ -1315,11 +1330,12 @@ func (p *Plane) fire(runID string, r aei.Result) {
 // Claims are the run credential's payload: the run it is bound to, the acting
 // principal, the scopes it may exercise, and its expiry.
 type Claims struct {
-	RunID    string   `json:"run"`
-	Subject  string   `json:"sub"`
-	Scopes   []string `json:"scp,omitempty"`
-	Audience string   `json:"aud,omitempty"`
-	Exp      int64    `json:"exp"` // unix seconds
+	RunID     string   `json:"run"`
+	Subject   string   `json:"sub"`
+	Scopes    []string `json:"scp,omitempty"`
+	Audience  string   `json:"aud,omitempty"`
+	ActorHost string   `json:"actor_host,omitempty"`
+	Exp       int64    `json:"exp"` // unix seconds
 }
 
 // mint produces the credential handed to the provider: a pushed token, or (for a
@@ -1328,6 +1344,12 @@ type Claims struct {
 func (p *Plane) mint(launcher aei.Launcher, spec aei.RunSpec) (aei.Credential, error) {
 	claims := p.claims(spec)
 	if pl, ok := launcher.(aei.PullCredentialLauncher); ok && pl.PullsCredential() {
+		if bound, ok := launcher.(aei.ActorBoundPullCredentialLauncher); ok {
+			claims.ActorHost = bound.TicketActorHost(spec)
+			if claims.ActorHost == "" {
+				return aei.Credential{}, errors.New("control: actor-bound ticket has no target host")
+			}
+		}
 		return aei.Credential{Value: p.issueTicket(claims), Kind: aei.Ticket}, nil
 	}
 	tok, err := p.mintToken(claims)
@@ -1360,9 +1382,14 @@ func (p *Plane) issueTicket(c Claims) string {
 // ctx is the runtime's request: redeem stops waiting for the failure's Store
 // write when it ends.
 func (p *Plane) redeem(ctx context.Context, id string) (string, int, bool, error) {
+	tok, ttl, _, ok, err := p.redeemWithClaims(ctx, id)
+	return tok, ttl, ok, err
+}
+
+func (p *Plane) redeemWithClaims(ctx context.Context, id string) (string, int, Claims, bool, error) {
 	c, ok := p.store.RedeemTicket(id, p.now())
 	if !ok {
-		return "", 0, false, nil
+		return "", 0, Claims{}, false, nil
 	}
 	tok, err := p.mintToken(c)
 	if err != nil {
@@ -1381,10 +1408,10 @@ func (p *Plane) redeem(ctx context.Context, id string) (string, int, bool, error
 		case <-p.record(c.RunID, res):
 		case <-ctx.Done():
 		}
-		return "", 0, true, err
+		return "", 0, Claims{}, true, err
 	}
 	ttl := int(time.Unix(c.Exp, 0).Sub(p.now()).Seconds())
-	return tok, ttl, true, nil
+	return tok, ttl, c, true, nil
 }
 
 // mintToken produces a run credential via the configured TokenAuthority. It fails
@@ -1634,7 +1661,7 @@ func (p *Plane) handleRedeem(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, "bad request", http.StatusBadRequest)
 		return
 	}
-	tok, ttl, ok, err := p.redeem(r.Context(), body.Ticket)
+	tok, ttl, claims, ok, err := p.redeemWithClaims(r.Context(), body.Ticket)
 	if !ok {
 		http.Error(w, "invalid ticket", http.StatusUnauthorized) // coarse: unknown/spent/expired alike
 		return
@@ -1643,7 +1670,7 @@ func (p *Plane) handleRedeem(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, "credential unavailable", http.StatusInternalServerError)
 		return
 	}
-	writeJSON(w, map[string]any{"credential": tok, "expires_in": ttl})
+	writeJSON(w, map[string]any{"credential": tok, "expires_in": ttl, "run_id": claims.RunID, "actor_host": claims.ActorHost})
 }
 
 func (p *Plane) handleVend(w http.ResponseWriter, r *http.Request) {

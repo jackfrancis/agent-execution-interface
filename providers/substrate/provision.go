@@ -44,10 +44,12 @@ const (
 // actorEnsurer creates the ate-api objects an actor needs — its atespace and the
 // actor itself — which are not Kubernetes CRDs. It is an interface so the gRPC
 // client is an isolated, swappable dependency the provider fakes in tests. Both
-// calls must be idempotent (a re-dispatch re-ensures).
+// calls must be idempotent (a re-dispatch re-ensures). VerifyActor checks the
+// actual template reference even when provisioning is cached.
 type actorEnsurer interface {
 	EnsureAtespace(ctx context.Context, name string) error
 	EnsureActor(ctx context.Context, atespace, name, templateNamespace, templateName string) error
+	VerifyActor(ctx context.Context, atespace, name, templateNamespace, templateName string) error
 }
 
 // ensure materializes the durable actor for a run before dispatch, so an app bound
@@ -69,6 +71,11 @@ func (l *Launcher) ensure(ctx context.Context, spec aei.RunSpec) error {
 		// only a nonempty image asserts its immutable runtime image.
 		if spec.Image != "" && image != spec.Image {
 			return fmt.Errorf("actor %q is already bound to a different image", key)
+		}
+		if l.actors != nil {
+			if err := l.actors.VerifyActor(ctx, atespace, actor, l.opts.TemplateNamespace, actor); err != nil {
+				return fmt.Errorf("verify actor %q: %w", key, err)
+			}
 		}
 		return nil
 	}
@@ -152,10 +159,13 @@ func (o Options) actorTemplate(name, image string, command []string) (*unstructu
 	if !strings.Contains(image, "@") {
 		return nil, fmt.Errorf("app image %q must be digest-pinned (contain '@') for a durable ActorTemplate: a tag invalidates the golden snapshot", image)
 	}
+	if o.ControlURL == "" {
+		return nil, fmt.Errorf("controlURL is required to authenticate durable actor tasks")
+	}
 	container := map[string]any{
 		"name":  "runtime",
 		"image": image,
-		"env":   o.actorEnv(),
+		"env":   o.actorEnv(name),
 		"readyz": map[string]any{
 			"httpGet": map[string]any{"path": readyzPath, "port": servePort},
 		},
@@ -208,14 +218,16 @@ func toAnySlice(ss []string) []any {
 	return a
 }
 
-// actorEnv builds the ActorTemplate container's environment: always AEI_SERVE_ADDR
-// (its presence selects the runtime's serve loop over one-shot), plus an optional
-// AEI_MAX_CONCURRENT_RUNS concurrency cap the serve loop enforces (admin-set). These
-// are standing-actor config keys, not per-run values (rule R1): they are frozen into
-// the golden snapshot, not injected per dispatch.
-func (o Options) actorEnv() []any {
+// actorEnv pins the actor's identity and trusted control/broker endpoints in its
+// standing configuration; per-run values still ride the dispatch metadata.
+func (o Options) actorEnv(name string) []any {
 	env := []any{
 		map[string]any{"name": "AEI_SERVE_ADDR", "value": serveAddr},
+		map[string]any{"name": aei.EnvActorHost, "value": strings.Join([]string{name, o.Atespace, o.DNSSuffix}, ".")},
+		map[string]any{"name": aei.EnvControlURL, "value": o.ControlURL},
+	}
+	if o.BrokerURL != "" {
+		env = append(env, map[string]any{"name": aei.EnvBrokerURL, "value": o.BrokerURL})
 	}
 	if o.MaxConcurrentRuns != "" {
 		env = append(env, map[string]any{"name": "AEI_MAX_CONCURRENT_RUNS", "value": o.MaxConcurrentRuns})

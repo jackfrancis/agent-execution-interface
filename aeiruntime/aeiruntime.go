@@ -53,6 +53,7 @@ const (
 	EnvAudience      = "AEI_AUDIENCE"            // audience the run credential is bound to (optional)
 	EnvABIVersion    = "AEI_ABI_VERSION"         // ABI version the launcher speaks (optional)
 	EnvServeAddr     = "AEI_SERVE_ADDR"          // durable serve mode: bind address (e.g. ":8000"). Its presence runs the runtime as a standing actor (the serve loop) instead of one shot. A config key set by the durable launcher/ActorTemplate, never per-run.
+	EnvActorHost     = "AEI_ACTOR_HOST"          // durable serve mode: trusted router host this actor serves. Set by the launcher, never per-run.
 	EnvMaxConcurrent = "AEI_MAX_CONCURRENT_RUNS" // durable serve mode: max runs a standing actor executes at once. At capacity the actor sheds new tasks with a retryable 503 (the provider's warm-up retry absorbs it) rather than over-committing. A config key from the ActorTemplate; unset/<=0 ⇒ unbounded.
 	EnvSession       = "AEI_SESSION"             // durable session/conversation key (optional; the runtime keys its warm working-set cache by it, and a warm provider gives the session actor affinity).
 )
@@ -153,11 +154,13 @@ type Credential struct {
 // Runtime is a loaded run: its decoded RunSpec, the control/broker endpoints, and
 // the run credential held ephemerally. Build one with Load.
 type Runtime struct {
-	spec       RunSpec
-	controlURL string
-	brokerURL  string
-	cred       string // the run credential; in memory only, never logged (R2)
-	http       *http.Client
+	spec            RunSpec
+	controlURL      string
+	brokerURL       string
+	cred            string // the run credential; in memory only, never logged (R2)
+	ticketRunID     string // attested by the trusted broker when a ticket is redeemed
+	ticketActorHost string
+	http            *http.Client
 	// oneShot marks a run on a workload substrate, where the process must exit
 	// for the provider's watch to see the outcome; Complete then bounds its
 	// retries by the run deadline (oneShotReportPlan).
@@ -246,6 +249,7 @@ func Load(ctx context.Context, getenv func(string) string, metadata map[string]s
 			return nil, fmt.Errorf("aeiruntime: redeem ticket: %w", err)
 		}
 		rt.cred = c.Value
+		rt.ticketRunID, rt.ticketActorHost = c.RunID, c.ActorHost
 	}
 	// The credential rides an Authorization header on every later call; one the
 	// client cannot send would make Complete retry a permanent failure.
@@ -479,15 +483,22 @@ func retryable(err error) bool {
 // redeem exchanges a single-use ticket for the run credential at {broker}/redeem.
 // The ticket is the authorization (the platform issues exactly one per run), so
 // the request carries no bearer.
-func (r *Runtime) redeem(ctx context.Context, ticket string) (Credential, error) {
+func (r *Runtime) redeem(ctx context.Context, ticket string) (redeemedCredential, error) {
 	var out struct {
 		Credential string `json:"credential"`
 		ExpiresIn  int    `json:"expires_in"`
+		RunID      string `json:"run_id"`
+		ActorHost  string `json:"actor_host"`
 	}
 	if err := r.post(ctx, r.brokerURL+"/redeem", "", map[string]string{"ticket": ticket}, &out); err != nil {
-		return Credential{}, err
+		return redeemedCredential{}, err
 	}
-	return Credential{Value: out.Credential, ExpiresIn: out.ExpiresIn}, nil
+	return redeemedCredential{Credential: Credential{Value: out.Credential, ExpiresIn: out.ExpiresIn}, RunID: out.RunID, ActorHost: out.ActorHost}, nil
+}
+
+type redeemedCredential struct {
+	Credential
+	RunID, ActorHost string
 }
 
 // post sends a JSON body to url, optionally bearer-authed, and decodes a JSON
