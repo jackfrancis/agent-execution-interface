@@ -252,6 +252,15 @@ redirects cannot reach internal or metadata addresses, except the same explicit
 rewrite origin. Public HTTPS registries and separate public HTTPS token services
 continue to work without configuration.
 
+Before upgrading a proxy-only cluster, provide an operator-managed registry
+gateway reachable directly from the controller and rewrite each affected image
+registry to its gateway endpoint. The gateway must handle upstream proxy access
+and serve the registry v2 API. If an internal registry delegates token or blob
+requests to another internal service, front those requests at the same rewritten
+origin; separate rewrites do not authorize cross-origin internal requests.
+The resolver rejects manifest/config JSON above 16 MiB and token JSON above
+1 MiB; check unusually large registry responses before upgrading.
+
 For AEI-managed durable actors, the controller verifies ate-api's TLS certificate
 before sending its ServiceAccount bearer. The default trusts ate's live
 `servicedns.podcert.ate.dev/identity` ClusterTrustBundles (including the
