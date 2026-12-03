@@ -272,12 +272,11 @@ func TestAteClientReloadsTrustOnReconnect(t *testing.T) {
 					t.Fatal(err)
 				}
 			}
-			var tokenCalls, rpcCalls atomic.Int32
+			var rpcCalls atomic.Int32
 			kube.PrependReactor("create", "serviceaccounts", func(a k8stesting.Action) (bool, runtime.Object, error) {
 				if a.GetSubresource() != "token" {
 					return false, nil, nil
 				}
-				tokenCalls.Add(1)
 				return true, &authv1.TokenRequest{Status: authv1.TokenRequestStatus{Token: "test-token"}}, nil
 			})
 
@@ -295,6 +294,10 @@ func TestAteClientReloadsTrustOnReconnect(t *testing.T) {
 				server = grpc.NewServer(
 					grpc.Creds(credentials.NewTLS(&tls.Config{Certificates: []tls.Certificate{cert}, MinVersion: tls.VersionTLS12})),
 					grpc.UnaryInterceptor(func(ctx context.Context, req any, _ *grpc.UnaryServerInfo, handler grpc.UnaryHandler) (any, error) {
+						md, _ := metadata.FromIncomingContext(ctx)
+						if got := md.Get("authorization"); len(got) != 1 || got[0] != "Bearer test-token" {
+							return nil, status.Error(codes.Unauthenticated, "missing token")
+						}
 						rpcCalls.Add(1)
 						return handler(ctx, req)
 					}),
@@ -347,13 +350,15 @@ func TestAteClientReloadsTrustOnReconnect(t *testing.T) {
 			}
 			start(secondCert)
 			client.conn.ResetConnectBackoff()
-			if err := ensure("replacement", false); err != nil || tokenCalls.Load() != 2 || rpcCalls.Load() != 2 {
-				t.Fatalf("replacement CA: err=%v, token calls=%d, RPCs=%d", err, tokenCalls.Load(), rpcCalls.Load())
+			if err := ensure("replacement", false); err != nil || rpcCalls.Load() != 2 {
+				t.Fatalf("replacement CA: err=%v, authenticated RPCs=%d", err, rpcCalls.Load())
 			}
 			start(firstCert) // the old CA is now retired; the same client must not trust it
 			client.conn.ResetConnectBackoff()
-			if err := ensure("retired", true); err == nil || !strings.Contains(err.Error(), "certificate signed by unknown authority") || tokenCalls.Load() != 2 || rpcCalls.Load() != 2 {
-				t.Fatalf("retired CA: err=%v, token calls=%d, RPCs=%d", err, tokenCalls.Load(), rpcCalls.Load())
+			// gRPC may mint per-RPC metadata for a queued retry before TLS fails;
+			// the retired-CA server must never receive that bearer.
+			if err := ensure("retired", true); err == nil || !strings.Contains(err.Error(), "certificate signed by unknown authority") || rpcCalls.Load() != 2 {
+				t.Fatalf("retired CA: err=%v, authenticated RPCs=%d", err, rpcCalls.Load())
 			}
 		})
 	}
