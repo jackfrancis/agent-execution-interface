@@ -52,7 +52,8 @@ const (
 	// appToken is the placeholder the "actor"/"actorHost" param uses to opt into a
 	// per-app actor. A durable actor is one standing instance of one runtime image
 	// (one actor = one app's runtime), so a class whose actor is "{app}" dispatches
-	// each app's runs to that app's OWN actor; a literal actor is shared by all apps.
+	// each app's runs to that app's OWN actor; a literal actor pools apps only
+	// within their originating namespace.
 	appToken = "{app}"
 
 	// sessionToken is the placeholder the "actor"/"actorHost" param uses to opt into a

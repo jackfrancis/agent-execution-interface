@@ -194,6 +194,13 @@ func TestNamespacedActorIdentity(t *testing.T) {
 	if perApp.resolveActorHost(longA) == perApp.resolveActorHost(longB) {
 		t.Fatal("truncation merged two app identities")
 	}
+	ambiguousA := aei.RunSpec{AppNamespace: "a-b", App: "c"}
+	ambiguousB := aei.RunSpec{AppNamespace: "a", App: "b-c"}
+	actorA, _ := perApp.resolveActor(ambiguousA)
+	actorB, _ := perApp.resolveActor(ambiguousB)
+	if actorA == actorB || actorA[:strings.LastIndexByte(actorA, '-')] != actorB[:strings.LastIndexByte(actorB, '-')] {
+		t.Fatalf("equal readable prefixes must retain distinct namespace/app hashes: %q, %q", actorA, actorB)
+	}
 
 	perSession := optionsFromConfig(aei.Config{Params: map[string]string{"actor": "{app}-{session}"}})
 	sessionA := aei.RunSpec{AppNamespace: "team-a", App: "gofer", Session: "Thread #7"}
@@ -216,5 +223,19 @@ func TestNamespacedActorIdentity(t *testing.T) {
 	override := optionsFromConfig(aei.Config{Params: map[string]string{"actorHost": "{app}.pool.example.com"}})
 	if hostA, hostB := override.resolveActorHost(first), override.resolveActorHost(otherTenant); hostA == hostB || !strings.HasSuffix(hostA, ".pool.example.com") {
 		t.Fatalf("actorHost override lost namespace isolation or suffix: %q, %q", hostA, hostB)
+	}
+	literalHost := optionsFromConfig(aei.Config{Params: map[string]string{"actorHost": "fixed.pool.example.com"}})
+	if hostA, hostB := literalHost.resolveActorHost(first), literalHost.resolveActorHost(otherTenant); hostA == hostB || !strings.HasSuffix(hostA, ".pool.example.com") {
+		t.Fatalf("literal actorHost override lost namespace isolation: %q, %q", hostA, hostB)
+	}
+	if literalHost.resolveActorHost(first) != literalHost.resolveActorHost(aei.RunSpec{AppNamespace: "team-a", App: "other"}) {
+		t.Fatal("literal actorHost must pool apps only within one namespace")
+	}
+	singleLabel := optionsFromConfig(aei.Config{Params: map[string]string{"actorHost": "fixed"}})
+	if hostA, hostB := singleLabel.resolveActorHost(first), singleLabel.resolveActorHost(otherTenant); hostA == hostB || strings.Contains(hostA, ".") || len(validation.IsDNS1123Label(hostA)) != 0 {
+		t.Fatalf("single-label actorHost was not scoped to a DNS label: %q, %q", hostA, hostB)
+	}
+	if got := singleLabel.resolveActorHost(aei.RunSpec{App: "gofer"}); got != "fixed" {
+		t.Fatalf("namespace-free single-label override changed: %q", got)
 	}
 }

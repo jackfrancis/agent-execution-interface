@@ -249,15 +249,41 @@ This prevents two tenants with the same app name from sharing a standing runtime
 With AEI-managed provisioning, give the app a digest-pinned image and configure
 `snapshotLocation`; the controller creates the new actor and snapshot on warm-up
 or first dispatch. A previously warm actor starts cold under its new name; retire
-the old actor only after its runs finish. If you provision actors out of band,
-create the new names before upgrading: the first DNS label is the DNS-1123-safe
-`<namespace>-<expanded actor>` truncated to 38 characters, followed by `-` and
-the first 24 hex characters of SHA-256 of `namespace + NUL + actor template`,
-plus the raw app/session values preceded by NUL only when their `{app}` / `{session}`
-tokens appear. An `actorHost` override scopes its first label the same way and
-preserves the rest of the host. Runs with no namespace (direct `control.Plane`
-callers) retain their old actor names; namespaced `AgentRun`s and `AgentApp`s do
-not silently fall back to a cross-tenant legacy actor.
+the old actor only after its runs finish. For actors provisioned out of band,
+derive the new router name before upgrading:
+
+1. `template` is the full, **unexpanded** `actorHost` override if set, otherwise
+   `actor` (default `aei-runtime` when unset). Replace `{app}` and `{session}`
+   with the lowercased DNS-label-safe form of their values (an empty value uses
+   `aei-runtime`). For `actorHost`, scope only the expanded first DNS label and
+   preserve its remaining suffix; for `actor`, scope the expanded actor label.
+2. Hash the bytes `namespace + NUL + template`, then append `NUL + raw app` if
+   `template` contains `{app}`, then `NUL + raw session` if it contains
+   `{session}`. The full `actorHost` template **including its suffix** is the
+   hash input, not just its first label. Encode the first 12 SHA-256 bytes as
+   24 lowercase hex characters.
+3. Sanitize `<namespace>-<expanded first label>`: lowercase, replace runs of
+   non-`[a-z0-9-]` with `-`, trim outer hyphens, truncate to 63 characters and
+   trim again. If empty use `aei-runtime`; if longer than 38, truncate to 38
+   and trim outer hyphens. Append `-` and the hash. For `actorHost`, append the
+   preserved DNS suffix; otherwise append `.<atespace>.<dnsSuffix>`.
+
+Runs with no namespace (direct `control.Plane` callers) retain their old actor
+names; namespaced `AgentRun`s and `AgentApp`s do not silently fall back to a
+cross-tenant legacy actor.
+
+**Changing an app image digest.** The actor/template is immutable and bound to
+its first image; editing `AgentApp.spec.image` alone is rejected, not an
+in-place upgrade. For a rolling migration, create a new admin class with a
+versioned actor template (for example `{app}-v2`) and the same infrastructure
+settings. Update the app's image digest and `providerClassName` together after
+draining or pausing new dispatch; warm and verify the newly named actor and
+snapshot before retiring the old actor. Its new name gives it a separate
+snapshot path and avoids deleting a still-running actor. To reuse the same actor
+name instead, first drain its runs, retire the actor, immutable template and
+snapshot, and restart the controller to clear its cached launcher/ensure state
+before re-provisioning. An `actorHost` override is provisioned out of band, so
+its replacement must also be created by the operator.
 
 ### agentgateway — the model egress (optional)
 

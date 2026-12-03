@@ -4,12 +4,14 @@ import (
 	"context"
 	"fmt"
 	"net/http"
+	"strings"
 	"testing"
 
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
 	"k8s.io/apimachinery/pkg/runtime"
 	"k8s.io/apimachinery/pkg/runtime/schema"
+	"k8s.io/apimachinery/pkg/util/validation"
 	dynamicfake "k8s.io/client-go/dynamic/fake"
 
 	"github.com/jackfrancis/agent-execution-interface/aei"
@@ -280,8 +282,8 @@ func TestEnsureIsolatesSameNamedApps(t *testing.T) {
 		if err != nil {
 			t.Fatalf("ActorTemplate for %s: %v", spec.AppNamespace, err)
 		}
-		if tmpl.GetLabels()[ownerNamespaceKey] != spec.AppNamespace || tmpl.GetLabels()[ownerAppKey] != spec.App {
-			t.Fatalf("template owner for %s = %v", spec.AppNamespace, tmpl.GetLabels())
+		if tmpl.GetLabels()[ownerNamespaceKey] != spec.AppNamespace || tmpl.GetAnnotations()[ownerAppAnnotation] != spec.App {
+			t.Fatalf("template owner for %s = labels %v, annotations %v", spec.AppNamespace, tmpl.GetLabels(), tmpl.GetAnnotations())
 		}
 		containers, _, _ := unstructured.NestedSlice(tmpl.Object, "spec", "containers")
 		if containers[0].(map[string]any)["image"] != spec.Image {
@@ -309,19 +311,60 @@ func TestEnsureIsolatesSameNamedApps(t *testing.T) {
 func TestEnsureRejectsConflictingActorTemplate(t *testing.T) {
 	opts := optionsFromConfig(aei.Config{Params: map[string]string{"actor": "{app}", "snapshotLocation": "gs://bucket/aei/"}})
 	spec := aei.RunSpec{App: "gofer", AppNamespace: "team-a", Image: "reg/gofer@sha256:abc"}
+	set := func(t *testing.T, tmpl *unstructured.Unstructured, value any, path ...string) {
+		t.Helper()
+		if err := unstructured.SetNestedField(tmpl.Object, value, path...); err != nil {
+			t.Fatal(err)
+		}
+	}
 	for _, tc := range []struct {
-		name string
-		edit func(*unstructured.Unstructured)
+		name, want string
+		edit       func(*testing.T, *unstructured.Unstructured)
 	}{
-		{"wrong owner", func(tmpl *unstructured.Unstructured) {
+		{"wrong namespace owner", "owner", func(_ *testing.T, tmpl *unstructured.Unstructured) {
 			labels := tmpl.GetLabels()
 			labels[ownerNamespaceKey] = "team-b"
 			tmpl.SetLabels(labels)
 		}},
-		{"wrong image", func(tmpl *unstructured.Unstructured) {
-			containers, _, _ := unstructured.NestedSlice(tmpl.Object, "spec", "containers")
-			containers[0].(map[string]any)["image"] = "reg/other@sha256:def"
-			_ = unstructured.SetNestedSlice(tmpl.Object, containers, "spec", "containers")
+		{"wrong app owner", "app owner", func(_ *testing.T, tmpl *unstructured.Unstructured) {
+			annotations := tmpl.GetAnnotations()
+			annotations[ownerAppAnnotation] = "other"
+			tmpl.SetAnnotations(annotations)
+		}},
+		{"wrong image", "image", func(t *testing.T, tmpl *unstructured.Unstructured) {
+			editTemplateContainer(t, tmpl, func(c map[string]any) { c["image"] = "reg/other@sha256:def" })
+		}},
+		{"wrong sandbox", "sandboxClass", func(t *testing.T, tmpl *unstructured.Unstructured) {
+			set(t, tmpl, "microvm", "spec", "sandboxClass")
+		}},
+		{"wrong pause image", "pauseImage", func(t *testing.T, tmpl *unstructured.Unstructured) {
+			set(t, tmpl, "reg/other-pause@sha256:def", "spec", "pauseImage")
+		}},
+		{"wrong snapshot location", "snapshotsConfig.location", func(t *testing.T, tmpl *unstructured.Unstructured) {
+			set(t, tmpl, "gs://other/snapshot/", "spec", "snapshotsConfig", "location")
+		}},
+		{"wrong worker pool", "workerSelector", func(t *testing.T, tmpl *unstructured.Unstructured) {
+			set(t, tmpl, "other-pool", "spec", "workerSelector", "matchLabels", workerPoolLabel)
+		}},
+		{"wrong command", "command", func(t *testing.T, tmpl *unstructured.Unstructured) {
+			editTemplateContainer(t, tmpl, func(c map[string]any) { c["command"] = []any{"/other"} })
+		}},
+		{"wrong serve address", "AEI environment", func(t *testing.T, tmpl *unstructured.Unstructured) {
+			editTemplateContainer(t, tmpl, func(c map[string]any) {
+				for _, entry := range c["env"].([]any) {
+					e := entry.(map[string]any)
+					if e["name"] == "AEI_SERVE_ADDR" {
+						e["value"] = ":81"
+						return
+					}
+				}
+				t.Fatal("template has no AEI_SERVE_ADDR")
+			})
+		}},
+		{"stale concurrency cap", "AEI environment", func(t *testing.T, tmpl *unstructured.Unstructured) {
+			editTemplateContainer(t, tmpl, func(c map[string]any) {
+				c["env"] = append(c["env"].([]any), map[string]any{"name": "AEI_MAX_CONCURRENT_RUNS", "value": "99"})
+			})
 		}},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
@@ -331,9 +374,10 @@ func TestEnsureRejectsConflictingActorTemplate(t *testing.T) {
 				t.Fatal(err)
 			}
 			labels := tmpl.GetLabels()
-			labels[ownerNamespaceKey], labels[ownerAppKey] = spec.AppNamespace, spec.App
+			labels[ownerNamespaceKey] = spec.AppNamespace
 			tmpl.SetLabels(labels)
-			tc.edit(tmpl)
+			tmpl.SetAnnotations(map[string]string{ownerAppAnnotation: spec.App})
+			tc.edit(t, tmpl)
 			dyn := fakeDyn()
 			if _, err := dyn.Resource(actorTemplateGVR).Namespace(defaultTemplateNamespace).Create(context.Background(), tmpl, metav1.CreateOptions{}); err != nil {
 				t.Fatal(err)
@@ -341,10 +385,117 @@ func TestEnsureRejectsConflictingActorTemplate(t *testing.T) {
 			ens := &fakeEnsurer{}
 			l := New(&http.Client{}, opts)
 			l.dyn, l.actors, l.entry = dyn, ens, &fakeResolver{cmd: []string{"/runtime"}}
-			if err := l.ensure(context.Background(), spec); err == nil || len(ens.actors) != 0 {
-				t.Fatalf("conflicting template admitted: err=%v, actors=%v", err, ens.actors)
+			if err := l.ensure(context.Background(), spec); err == nil || !strings.Contains(err.Error(), tc.want) || len(ens.actors) != 0 || len(ens.atespaces) != 0 {
+				t.Fatalf("conflicting template admitted: err=%v, atespaces=%v, actors=%v", err, ens.atespaces, ens.actors)
 			}
 		})
+	}
+}
+
+func editTemplateContainer(t *testing.T, tmpl *unstructured.Unstructured, edit func(map[string]any)) {
+	t.Helper()
+	containers, found, err := unstructured.NestedSlice(tmpl.Object, "spec", "containers")
+	if err != nil || !found || len(containers) != 1 {
+		t.Fatalf("template containers = %v, found %v, err %v", containers, found, err)
+	}
+	c, ok := containers[0].(map[string]any)
+	if !ok {
+		t.Fatalf("template container has type %T", containers[0])
+	}
+	edit(c)
+	if err := unstructured.SetNestedSlice(tmpl.Object, containers, "spec", "containers"); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func TestEnsureLiteralActorSharedWithinNamespace(t *testing.T) {
+	opts := optionsFromConfig(aei.Config{Params: map[string]string{"actor": "shared", "snapshotLocation": "gs://bucket/aei/"}})
+	first := aei.RunSpec{AppNamespace: "team-a", App: "first", Image: "reg/shared@sha256:abc"}
+	second := aei.RunSpec{AppNamespace: "team-a", App: "second", Image: first.Image}
+	l := New(&http.Client{}, opts)
+	dyn := fakeDyn()
+	ens := &fakeEnsurer{}
+	l.dyn, l.actors, l.entry = dyn, ens, &fakeResolver{cmd: []string{"/runtime"}}
+	for _, spec := range []aei.RunSpec{first, second} {
+		if err := l.ensure(context.Background(), spec); err != nil {
+			t.Fatalf("shared actor for %s: %v", spec.App, err)
+		}
+	}
+	if len(ens.actors) != 1 {
+		t.Fatalf("shared actor re-provisioned by warm cache: %v", ens.actors)
+	}
+	actor, _ := opts.resolveActor(first)
+	if other, _ := opts.resolveActor(second); actor != other {
+		t.Fatalf("literal actor differs by app: %q, %q", actor, other)
+	}
+	tmpl, err := dyn.Resource(actorTemplateGVR).Namespace(defaultTemplateNamespace).Get(context.Background(), actor, metav1.GetOptions{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, ownedByApp := tmpl.GetAnnotations()[ownerAppAnnotation]; ownedByApp {
+		t.Fatalf("literal actor has an app owner: %v", tmpl.GetAnnotations())
+	}
+	fresh := New(&http.Client{}, opts)
+	fresh.dyn, fresh.actors, fresh.entry = dyn, ens, &fakeResolver{cmd: []string{"/runtime"}}
+	if err := fresh.ensure(context.Background(), second); err != nil {
+		t.Fatalf("fresh launcher rejected a same-image shared actor: %v", err)
+	}
+}
+
+func TestEnsureLongAppNameUsesAnnotation(t *testing.T) {
+	longApp := strings.Repeat("a", 63) + ".b"
+	if errs := validation.IsDNS1123Subdomain(longApp); len(errs) != 0 {
+		t.Fatalf("app name %q is not valid: %v", longApp, errs)
+	}
+	opts := optionsFromConfig(aei.Config{Params: map[string]string{"actor": "{app}", "snapshotLocation": "gs://bucket/aei/"}})
+	spec := aei.RunSpec{AppNamespace: "team-a", App: longApp, Image: "reg/long@sha256:abc"}
+	l := New(&http.Client{}, opts)
+	dyn := fakeDyn()
+	l.dyn, l.actors, l.entry = dyn, &fakeEnsurer{}, &fakeResolver{cmd: []string{"/runtime"}}
+	if err := l.ensure(context.Background(), spec); err != nil {
+		t.Fatal(err)
+	}
+	actor, _ := opts.resolveActor(spec)
+	tmpl, err := dyn.Resource(actorTemplateGVR).Namespace(defaultTemplateNamespace).Get(context.Background(), actor, metav1.GetOptions{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got := tmpl.GetAnnotations()[ownerAppAnnotation]; got != longApp {
+		t.Fatalf("full app owner = %q, want %q", got, longApp)
+	}
+	for key, value := range tmpl.GetLabels() {
+		if errs := validation.IsValidLabelValue(value); len(errs) != 0 {
+			t.Fatalf("label %s=%q is invalid: %v", key, value, errs)
+		}
+	}
+	fresh := New(&http.Client{}, opts)
+	fresh.dyn, fresh.actors, fresh.entry = dyn, &fakeEnsurer{}, &fakeResolver{cmd: []string{"/runtime"}}
+	if err := fresh.ensure(context.Background(), spec); err != nil {
+		t.Fatalf("fresh launcher rejected the long app name: %v", err)
+	}
+}
+
+func TestEnsureAppLessNamespacedActor(t *testing.T) {
+	opts := optionsFromConfig(aei.Config{Params: map[string]string{"actor": "{app}", "snapshotLocation": "gs://bucket/aei/"}})
+	spec := aei.RunSpec{AppNamespace: "team-a", Image: "reg/declarative@sha256:abc"}
+	l := New(&http.Client{}, opts)
+	dyn := fakeDyn()
+	l.dyn, l.actors, l.entry = dyn, &fakeEnsurer{}, &fakeResolver{cmd: []string{"/runtime"}}
+	if err := l.ensure(context.Background(), spec); err != nil {
+		t.Fatal(err)
+	}
+	actor, _ := opts.resolveActor(spec)
+	tmpl, err := dyn.Resource(actorTemplateGVR).Namespace(defaultTemplateNamespace).Get(context.Background(), actor, metav1.GetOptions{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if tmpl.GetLabels()[ownerNamespaceKey] != spec.AppNamespace || tmpl.GetAnnotations()[ownerAppAnnotation] != "" {
+		t.Fatalf("app-less template ownership = labels %v, annotations %v", tmpl.GetLabels(), tmpl.GetAnnotations())
+	}
+	fresh := New(&http.Client{}, opts)
+	fresh.dyn, fresh.actors, fresh.entry = dyn, &fakeEnsurer{}, &fakeResolver{cmd: []string{"/runtime"}}
+	if err := fresh.ensure(context.Background(), spec); err != nil {
+		t.Fatalf("fresh launcher rejected an app-less namespaced actor: %v", err)
 	}
 }
 
