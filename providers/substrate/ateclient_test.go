@@ -188,7 +188,11 @@ func TestAteClientVerifiesServerBeforeBearer(t *testing.T) {
 		{name: "wrong server name", cert: serverCert, ca: trustedCA, serverName: "other.ate-system.svc", audience: defaultAPIAudience, tlsVersion: tls.VersionTLS13, wantErr: "certificate is valid for"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			listener, err := net.Listen("tcp", "127.0.0.1:0")
+			bindHost := "127.0.0.1"
+			if tc.endpointHost != "" {
+				bindHost = tc.endpointHost
+			}
+			listener, err := net.Listen("tcp", net.JoinHostPort(bindHost, "0"))
 			if err != nil {
 				t.Fatal(err)
 			}

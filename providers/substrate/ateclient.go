@@ -93,11 +93,9 @@ type reloadingTLSCredentials struct {
 func (c *reloadingTLSCredentials) ClientHandshake(ctx context.Context, authority string, rawConn net.Conn) (net.Conn, credentials.AuthInfo, error) {
 	config, err := c.load(ctx)
 	if err != nil {
-		_ = rawConn.Close()
 		return nil, nil, fmt.Errorf("load ate-api TLS trust: %w", err)
 	}
 	if config.ServerName != c.serverName {
-		_ = rawConn.Close()
 		return nil, nil, fmt.Errorf("ate-api TLS server name changed while the connection was in use")
 	}
 	return credentials.NewTLS(config).ClientHandshake(ctx, authority, rawConn)
