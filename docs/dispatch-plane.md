@@ -218,10 +218,20 @@ Authorization is then the `AgentApp` policy:
 The admin's `AgentProviderClass.spec.identityGrants` imposes another, independent
 ceiling on audience, scope and subject at **both** the data-plane and declarative
 ingresses. Signed run credentials also carry `namespace` and `app` origin claims
-(`app` is absent for declarative runs); downstream verifiers should require the
-expected origin as well as their audience and scopes. Verifiers that check only
-the shared signature and audience cannot distinguish apps the admin intentionally
-granted the same audience.
+(`app` is absent for declarative runs). A service granting workload privileges
+MUST require its expected **nonempty** audience, the expected origin, and its
+required scopes. A lifecycle token with the right origin but no audience can
+authorize completion, not workload access. Verifiers that check only the shared
+signature and audience cannot distinguish apps the admin intentionally granted
+the same audience. `subjectPrefixes` are literal string prefixes, not principal
+components: `github:user` also matches `github:user-admin`; use `github:user/`
+when granting that subtree.
+
+The reference controller leaves `/vend` unconfigured. To enable it for tenant
+runs, supply a claims-aware credential source that authorizes the requested
+provider using verified origin, nonempty audience, scopes and subject. A
+lifecycle-only token cannot vend; legacy sources without those claims remain
+usable only for direct, non-tenant `control.Plane` callers.
 
 The minted per-run credential is otherwise identical to the CRD path
 (`platform authority ∩ admin class grant ∩ app ceiling`, short-TTL,

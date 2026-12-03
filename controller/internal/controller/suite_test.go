@@ -135,6 +135,7 @@ func TestAgentRunIdentityGrant(t *testing.T) {
 			}},
 		},
 	}
+
 	if err := k8sClient.Create(ctx, class); err != nil {
 		t.Fatal(err)
 	}
@@ -168,6 +169,36 @@ func TestAgentRunIdentityGrant(t *testing.T) {
 				t.Fatalf("%s condition = %+v, want IdentityNotAuthorized", run.Name, cond)
 			}
 		}
+	}
+}
+
+func TestIdentityGrantSchemaAdmission(t *testing.T) {
+	for _, tc := range []struct {
+		name    string
+		grants  []aeiv1.IdentityGrant
+		wantErr bool
+	}{
+		{"duplicate-app", []aeiv1.IdentityGrant{{Namespace: "team", App: "hello"}, {Namespace: "team", App: "hello"}}, true},
+		{"duplicate-declarative", []aeiv1.IdentityGrant{{Namespace: "team"}, {Namespace: "team"}}, true},
+		{"distinct-apps", []aeiv1.IdentityGrant{{Namespace: "team", App: "hello"}, {Namespace: "team", App: "other"}}, false},
+		{"empty-audience", []aeiv1.IdentityGrant{{Namespace: "team", Audiences: []string{""}}}, true},
+		{"empty-scope", []aeiv1.IdentityGrant{{Namespace: "team", MaxScopes: []string{""}}}, true},
+		{"empty-prefix", []aeiv1.IdentityGrant{{Namespace: "team", SubjectPrefixes: []string{""}}}, true},
+		{"empty-subject-allowed", []aeiv1.IdentityGrant{{Namespace: "team", Audiences: []string{"hello-agent"}, Subjects: []string{""}}}, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			class := &aeiv1.AgentProviderClass{
+				ObjectMeta: metav1.ObjectMeta{Name: "grant-schema-" + tc.name},
+				Spec:       aeiv1.AgentProviderClassSpec{Provider: "envtest-stub", IdentityGrants: tc.grants},
+			}
+			err := k8sClient.Create(context.Background(), class)
+			if (err != nil) != tc.wantErr {
+				t.Fatalf("create class with grants %+v: %v, wantErr %t", tc.grants, err, tc.wantErr)
+			}
+			if err == nil {
+				t.Cleanup(func() { _ = k8sClient.Delete(context.Background(), class) })
+			}
+		})
 	}
 }
 

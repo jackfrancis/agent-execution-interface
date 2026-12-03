@@ -32,6 +32,9 @@ type AgentProviderClassSpec struct {
 	// namespace/app using this class. A grant with no app applies only to
 	// declarative AgentRuns in that namespace, not to AgentApps.
 	// +optional
+	// +listType=map
+	// +listMapKey=namespace
+	// +listMapKey=app
 	IdentityGrants []IdentityGrant `json:"identityGrants,omitempty"`
 
 	// QueueName defers admission/quota to Kueue (docs/design.md, composition).
@@ -52,16 +55,19 @@ type IdentityGrant struct {
 	// +kubebuilder:validation:MinLength=1
 	Namespace string `json:"namespace"`
 
-	// App is the AgentApp name. Empty selects declarative AgentRuns only.
-	// +optional
+	// App is the AgentApp name. Omitted defaults to empty for declarative AgentRuns.
+	// +kubebuilder:default=""
+	// +kubebuilder:validation:Required
 	App string `json:"app,omitempty"`
 
 	// Audiences are exact permitted run-credential audiences.
 	// +optional
+	// +kubebuilder:validation:items:MinLength=1
 	Audiences []string `json:"audiences,omitempty"`
 
 	// MaxScopes is the maximum set of scopes the run may request.
 	// +optional
+	// +kubebuilder:validation:items:MinLength=1
 	MaxScopes []string `json:"maxScopes,omitempty"`
 
 	// Subjects are exact delegated principals this app may assert. An explicit
@@ -69,9 +75,11 @@ type IdentityGrant struct {
 	// +optional
 	Subjects []string `json:"subjects,omitempty"`
 
-	// SubjectPrefixes are approved prefixes for dynamic delegated principals.
+	// SubjectPrefixes are literal string prefixes, not principal components:
+	// "github:user" also matches "github:user-admin"; use "github:user/" for a subtree.
 	// The administrator must trust the app to validate delegation within them.
 	// +optional
+	// +kubebuilder:validation:items:MinLength=1
 	SubjectPrefixes []string `json:"subjectPrefixes,omitempty"`
 }
 

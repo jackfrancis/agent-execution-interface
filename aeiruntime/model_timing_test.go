@@ -7,6 +7,7 @@ import (
 	"math"
 	"net/http"
 	"net/http/httptest"
+	"strings"
 	"sync"
 	"testing"
 	"time"
@@ -36,6 +37,22 @@ func newReportControl(t *testing.T) *reportControl {
 	t.Helper()
 	c := &reportControl{arrived: make(chan report, 16), hold: map[string]chan struct{}{}}
 	c.srv = httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == "/redeem" {
+			var body struct {
+				Ticket string `json:"ticket"`
+			}
+			if err := json.NewDecoder(r.Body).Decode(&body); err != nil {
+				w.WriteHeader(http.StatusBadRequest)
+				return
+			}
+			runID, ok := strings.CutPrefix(body.Ticket, "ticket-")
+			if !ok || runID == "" {
+				w.WriteHeader(http.StatusUnauthorized)
+				return
+			}
+			writeTestJSON(w, map[string]any{"credential": "run-tok", "run_id": runID, "actor_host": testActorHost})
+			return
+		}
 		if r.URL.Path != "/complete" {
 			w.WriteHeader(http.StatusNotFound)
 			return
@@ -253,7 +270,7 @@ func postTask(t *testing.T, url, runID, controlURL string) (int, string) {
 	body, _ := json.Marshal(map[string]any{
 		"jsonrpc": "2.0", "id": runID, "method": methodSendTask,
 		"params": map[string]any{"message": map[string]any{"metadata": map[string]string{
-			EnvRunID: runID, EnvControlURL: controlURL, EnvCredential: "push-tok",
+			EnvRunID: runID, EnvControlURL: controlURL, EnvTicket: "ticket-" + runID,
 		}}},
 	})
 	resp, err := http.Post(url, "application/json", bytes.NewReader(body))
@@ -294,7 +311,7 @@ func TestServeReportsModelTimingOnceAndFreesSlot(t *testing.T) {
 		}
 		return nil
 	}
-	actor := httptest.NewServer(actorMux(func(string) string { return "" }, fn, newSemaphore(1)))
+	actor := httptest.NewServer(actorMux(actorGetenv(cp.srv.URL, ""), fn, newSemaphore(1)))
 	defer actor.Close()
 
 	if code, state := postTask(t, actor.URL, "run-1", cp.srv.URL); code != http.StatusOK || state != stateSubmitted {

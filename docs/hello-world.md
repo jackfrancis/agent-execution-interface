@@ -234,7 +234,7 @@ spec:
   provider: agent-substrate
   parameters:
     routerURL: http://atenet-router.ate-system.svc.cluster.local
-    actor: aei-runtime            # the standing actor (provisioned out-of-band: `kubectl ate`)
+    actor: aei-runtime            # standing actor, scoped to the run's namespace
     atespace: aei
     controlURL: http://aei-controller.aei-system.svc:8080/aei/v1alpha1
   identityGrants:
@@ -254,6 +254,101 @@ the runtime can't tell which substrate launched it. Note `durable` advertises
 `PULL_CREDENTIAL`: because an actor's RAM is snapshotted, AEI mints a single-use
 **ticket** instead of a live token, which the runtime redeems before working — the
 same runtime code, no change.
+
+**Durable actor-name migration.** Namespaced runs now route to a namespace-scoped
+actor, template and snapshot path, even when the class names a literal actor.
+This prevents two tenants with the same app name from sharing a standing runtime.
+With AEI-managed provisioning, give the app a digest-pinned image and configure
+`snapshotLocation`; the controller creates the new actor and snapshot on warm-up
+or first dispatch. A previously warm actor starts cold under its new name; retire
+the old actor only after its runs finish. For actors provisioned out of band,
+derive the new router name before upgrading:
+
+1. `template` is the full, **unexpanded** `actorHost` override if set, otherwise
+   `actor` (default `aei-runtime` when unset). Replace `{app}` and `{session}`
+   with the lowercased DNS-label-safe form of their values (an empty value uses
+   `aei-runtime`). For `actorHost`, scope only the expanded first DNS label and
+   preserve its remaining suffix; for `actor`, scope the expanded actor label.
+2. Hash the bytes `namespace + NUL + template`, then append `NUL + raw app` if
+   `template` contains `{app}`, then `NUL + raw session` if it contains
+   `{session}`. The full `actorHost` template **including its suffix** is the
+   hash input, not just its first label. Encode the first 12 SHA-256 bytes as
+   24 lowercase hex characters.
+3. Sanitize `<namespace>-<expanded first label>`: lowercase, replace runs of
+   non-`[a-z0-9-]` with `-`, trim outer hyphens, truncate to 63 characters and
+   trim again. If empty use `aei-runtime`; if longer than 38, truncate to 38
+   and trim outer hyphens. Append `-` and the hash. For `actorHost`, append the
+   preserved DNS suffix; otherwise append `.<atespace>.<dnsSuffix>`.
+
+Runs with no namespace (direct `control.Plane` callers) retain their old actor
+names; namespaced `AgentRun`s and `AgentApp`s do not silently fall back to a
+cross-tenant legacy actor.
+
+An empty app image means "use the standing actor as provisioned" rather than
+asserting an image digest. This also permits another app in the same namespace
+to use a literal shared actor without supplying an image. A nonempty image must
+match the actor's immutable template; it cannot replace that image in place.
+
+**Changing an app image digest.** The actor/template is immutable and bound to
+its first image; editing `AgentApp.spec.image` alone is rejected, not an
+in-place upgrade. For a rolling migration, create a new admin class with a
+versioned actor template (for example `{app}-v2`) and the same infrastructure
+settings. Update the app's image digest and `providerClassName` together after
+draining or pausing new dispatch; warm and verify the newly named actor and
+snapshot before retiring the old actor. Its new name gives it a separate
+snapshot path and avoids deleting a still-running actor. To reuse the same actor
+name instead, first drain its runs, retire the actor, immutable template and
+snapshot, and restart the controller to clear its cached launcher/ensure state
+before re-provisioning. An `actorHost` override is provisioned out of band, so
+its replacement must also be created by the operator.
+
+When AEI auto-provisions a durable actor, it reads the app image's entrypoint
+from a registry over direct HTTPS egress. Internal/private registries (including
+kind's localhost registry) require an administrator-set `AEI_REGISTRY_REWRITE`;
+the controller does not use HTTP proxy environment variables for these reads,
+because a proxy would bypass its destination checks. Registry auth realms and
+redirects cannot reach internal or metadata addresses, except the same explicit
+rewrite origin. Public HTTPS registries and separate public HTTPS token services
+continue to work without configuration. Registry and realm hostnames, including
+rewrite configuration, must be ASCII; use punycode for internationalized names.
+
+Before upgrading a proxy-only cluster, provide an operator-managed registry
+gateway reachable directly from the controller and rewrite each affected image
+registry to its gateway endpoint. The gateway must handle upstream proxy access
+and serve the registry v2 API. If an internal registry delegates token or blob
+requests to another internal service, front those requests at the same rewritten
+origin; separate rewrites do not authorize cross-origin internal requests.
+The resolver rejects manifest/config JSON above 16 MiB and token JSON above
+1 MiB; check unusually large registry responses before upgrading.
+
+**Durable actor-authentication rollout.** The actor's trusted `AEI_ACTOR_HOST`,
+`AEI_CONTROL_URL` and optional `AEI_BROKER_URL` are fixed in its ActorTemplate
+environment; incoming metadata cannot redirect redemption or completion. New
+actors require a runtime image built with the updated aeiruntime SDK. Existing
+ActorTemplates are immutable: after in-flight runs finish, rebuild/recreate old
+actors and their snapshots with that image and trusted configuration before
+upgrading their controller dispatch. The provider rejects stale managed templates
+instead of silently reusing them. For out-of-band actors, set those three config
+keys yourself and rebuild the actor; task metadata endpoint URLs must match the
+configured strings exactly after trimming trailing slashes. Equivalent DNS names
+do not match. Allow the controller's ate-api identity to read Actors (GetActor)
+as well as create them; it verifies their actual template before dispatch.
+Restrict router ingress while retiring older actors. One-shot
+runtime injection and the existing `/redeem` request remain unchanged; the
+response adds the run and actor attestation fields.
+
+For AEI-managed durable actors, the controller verifies ate-api's TLS certificate
+before sending its ServiceAccount bearer. The default trusts ate's live
+`servicedns.podcert.ate.dev/identity` ClusterTrustBundles (including the
+`v1beta1` API on older supported clusters); apply the optional
+`controller/config/rbac/agent-substrate.yaml` before upgrading the controller and
+ensure ate's podcertcontroller has published a live bundle. If ate-api uses a
+different CA or DNS name, mount its PEM CA into the controller and set the
+administrator-owned class parameters `ateApiCAFile` and `ateApiServerName`.
+Trust roots are reloaded for each new TLS handshake, including reconnects after
+CA rotation; a connection already established remains open until it reconnects.
+Provisioning fails closed when trust is unavailable; existing installations
+using unverified pod certificates need this trust setup before the upgrade.
 
 ### agentgateway — the model egress (optional)
 

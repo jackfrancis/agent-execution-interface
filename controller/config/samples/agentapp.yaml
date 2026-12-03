@@ -21,9 +21,6 @@ spec:
   # not listed. "default" is the namespace's default SA; set this to the SA your
   # app pod actually runs as.
   dispatchers: ["default"]
-  identity:
-    # The audience minted run credentials are bound to; a dispatch cannot widen
-    # it. An admin must also grant it for this namespace/app on the class.
-    audience: hello-agent
-    # The ceiling on scopes any run may request (least privilege, enforced at mint).
-    maxScopes: ["model:invoke"]
+  # Lifecycle-only example: no workload audience, scopes or delegated subject,
+  # so the default k8s-job class needs no identity grant. To request workload
+  # identity, add a matching admin class grant and an app identity ceiling first.

@@ -3,10 +3,15 @@ package substrate
 import (
 	"context"
 	"crypto/tls"
+	"crypto/x509"
 	"fmt"
+	"io"
+	"net"
+	"os"
 	"sync"
 
 	authv1 "k8s.io/api/authentication/v1"
+	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/client-go/kubernetes"
 
@@ -16,6 +21,14 @@ import (
 	"google.golang.org/grpc/status"
 
 	ateapipb "github.com/jackfrancis/agent-execution-interface/providers/substrate/internal/ateapipb"
+)
+
+const (
+	// These match agent-substrate/substrate's podcertcontroller publisher of
+	// live service-DNS ClusterTrustBundles; update them with that publisher.
+	serviceDNSSignerName = "servicedns.podcert.ate.dev/identity"
+	liveBundleSelector   = "podcert.ate.dev/canarying=live"
+	maxCAFileBytes       = 1 << 20
 )
 
 // ateClient creates atespaces and actors through the ate-api-server gRPC control
@@ -39,16 +52,23 @@ func newAteClient(opts Options, kube kubernetes.Interface) actorEnsurer {
 	return &ateClient{opts: opts, kube: kube}
 }
 
-// control lazily dials the ate-api-server. ate-api serves TLS with pod certificates
-// reached by in-cluster Service DNS (not a publicly trusted name), so verification
-// is skipped; authentication is a per-RPC ServiceAccount bearer token.
-func (a *ateClient) control() (ateapipb.ControlClient, error) {
+// control lazily dials ate-api, verifying its service certificate before any
+// per-RPC ServiceAccount bearer is sent.
+func (a *ateClient) control(ctx context.Context) (ateapipb.ControlClient, error) {
 	a.mu.Lock()
 	defer a.mu.Unlock()
 	if a.ctrl != nil {
 		return a.ctrl, nil
 	}
-	creds := credentials.NewTLS(&tls.Config{InsecureSkipVerify: true}) // #nosec G402 -- pod-cert server; authn is the SA bearer token
+	config, err := a.serverTLSConfig(ctx)
+	if err != nil {
+		return nil, fmt.Errorf("ate-api TLS trust: %w", err)
+	}
+	creds := &reloadingTLSCredentials{
+		TransportCredentials: credentials.NewTLS(&tls.Config{MinVersion: config.MinVersion, ServerName: config.ServerName}),
+		load:                 a.serverTLSConfig,
+		serverName:           config.ServerName,
+	}
 	conn, err := grpc.NewClient(a.opts.APIEndpoint,
 		grpc.WithTransportCredentials(creds),
 		grpc.WithPerRPCCredentials(&saTokenCreds{kube: a.kube, ns: a.opts.APITokenNS, sa: a.opts.APITokenSA, audience: a.opts.APIAudience}),
@@ -61,9 +81,106 @@ func (a *ateClient) control() (ateapipb.ControlClient, error) {
 	return a.ctrl, nil
 }
 
+// reloadingTLSCredentials uses native TLS verification with a fresh CA pool on
+// each handshake. gRPC keeps one connection, but reconnects after rotation must
+// trust the replacement CA and stop trusting the retired one.
+type reloadingTLSCredentials struct {
+	credentials.TransportCredentials
+	load       func(context.Context) (*tls.Config, error)
+	serverName string
+}
+
+func (c *reloadingTLSCredentials) ClientHandshake(ctx context.Context, authority string, rawConn net.Conn) (net.Conn, credentials.AuthInfo, error) {
+	config, err := c.load(ctx)
+	if err != nil {
+		return nil, nil, fmt.Errorf("load ate-api TLS trust: %w", err)
+	}
+	if config.ServerName != c.serverName {
+		return nil, nil, fmt.Errorf("ate-api TLS server name changed while the connection was in use")
+	}
+	return credentials.NewTLS(config).ClientHandshake(ctx, authority, rawConn)
+}
+
+func (c *reloadingTLSCredentials) Clone() credentials.TransportCredentials {
+	return &reloadingTLSCredentials{
+		TransportCredentials: c.TransportCredentials.Clone(), load: c.load, serverName: c.serverName,
+	}
+}
+
+func (c *reloadingTLSCredentials) OverrideServerName(name string) error {
+	if name != c.serverName {
+		return fmt.Errorf("ate-api TLS server name is pinned to %q", c.serverName)
+	}
+	return nil
+}
+
+// serverTLSConfig trusts ate's live service-DNS signer by default. A class may
+// instead name an administrator-mounted PEM bundle for a custom ate-api server.
+func (a *ateClient) serverTLSConfig(ctx context.Context) (*tls.Config, error) {
+	roots := x509.NewCertPool()
+	if a.opts.APICAFile != "" {
+		file, err := os.Open(a.opts.APICAFile)
+		if err != nil {
+			return nil, fmt.Errorf("read ate-api CA file: %w", err)
+		}
+		defer file.Close()
+		pem, err := io.ReadAll(io.LimitReader(file, maxCAFileBytes+1))
+		if err != nil {
+			return nil, fmt.Errorf("read ate-api CA file: %w", err)
+		}
+		if len(pem) > maxCAFileBytes {
+			return nil, fmt.Errorf("ate-api CA file exceeds %d bytes", maxCAFileBytes)
+		}
+		if !roots.AppendCertsFromPEM(pem) {
+			return nil, fmt.Errorf("ate-api CA file contains no valid certificates")
+		}
+	} else if err := a.addServiceDNSRoots(ctx, roots); err != nil {
+		return nil, err
+	}
+	// Leave ServerName empty unless explicitly overridden: gRPC derives the TLS
+	// peer name from the target authority, independently of the token audience.
+	return &tls.Config{MinVersion: tls.VersionTLS12, RootCAs: roots, ServerName: a.opts.APIServerName}, nil
+}
+
+func (a *ateClient) addServiceDNSRoots(ctx context.Context, roots *x509.CertPool) error {
+	opts := metav1.ListOptions{LabelSelector: liveBundleSelector}
+	list, err := a.kube.CertificatesV1().ClusterTrustBundles().List(ctx, opts)
+	type bundle struct{ name, signer, pem string }
+	var bundles []bundle
+	if apierrors.IsNotFound(err) {
+		beta, betaErr := a.kube.CertificatesV1beta1().ClusterTrustBundles().List(ctx, opts)
+		if betaErr != nil {
+			return fmt.Errorf("list service-DNS ClusterTrustBundles: %w", betaErr)
+		}
+		for _, b := range beta.Items {
+			bundles = append(bundles, bundle{b.Name, b.Spec.SignerName, b.Spec.TrustBundle})
+		}
+	} else if err != nil {
+		return fmt.Errorf("list service-DNS ClusterTrustBundles: %w", err)
+	} else {
+		for _, b := range list.Items {
+			bundles = append(bundles, bundle{b.Name, b.Spec.SignerName, b.Spec.TrustBundle})
+		}
+	}
+	found := false
+	for _, b := range bundles {
+		if b.signer != serviceDNSSignerName {
+			continue
+		}
+		if !roots.AppendCertsFromPEM([]byte(b.pem)) {
+			return fmt.Errorf("service-DNS ClusterTrustBundle %q contains no valid certificates", b.name)
+		}
+		found = true
+	}
+	if !found {
+		return fmt.Errorf("no live ClusterTrustBundle for signer %q", serviceDNSSignerName)
+	}
+	return nil
+}
+
 // EnsureAtespace creates the atespace, tolerating an existing one (idempotent).
 func (a *ateClient) EnsureAtespace(ctx context.Context, name string) error {
-	ctrl, err := a.control()
+	ctrl, err := a.control(ctx)
 	if err != nil {
 		return err
 	}
@@ -73,24 +190,54 @@ func (a *ateClient) EnsureAtespace(ctx context.Context, name string) error {
 	return ignoreAlreadyExists(err)
 }
 
-// EnsureActor creates the actor from its template, tolerating an existing one.
+// EnsureActor creates the actor from its template, verifying any existing actor
+// rather than trusting an AlreadyExists response for the requested name alone.
 func (a *ateClient) EnsureActor(ctx context.Context, atespace, name, templateNamespace, templateName string) error {
-	ctrl, err := a.control()
+	ctrl, err := a.control(ctx)
 	if err != nil {
 		return err
 	}
-	_, err = ctrl.CreateActor(ctx, &ateapipb.CreateActorRequest{
+	actor, err := ctrl.CreateActor(ctx, &ateapipb.CreateActorRequest{
 		Actor: &ateapipb.Actor{
 			Metadata:               &ateapipb.ResourceMetadata{Atespace: atespace, Name: name},
 			ActorTemplateNamespace: templateNamespace,
 			ActorTemplateName:      templateName,
 		},
 	})
-	return ignoreAlreadyExists(err)
+	if status.Code(err) == codes.AlreadyExists {
+		return a.VerifyActor(ctx, atespace, name, templateNamespace, templateName)
+	}
+	if err != nil {
+		return err
+	}
+	return verifyActorReference(actor, atespace, name, templateNamespace, templateName)
 }
 
-// ignoreAlreadyExists treats a gRPC AlreadyExists as success, so ensure is
-// idempotent across re-dispatches.
+func (a *ateClient) VerifyActor(ctx context.Context, atespace, name, templateNamespace, templateName string) error {
+	ctrl, err := a.control(ctx)
+	if err != nil {
+		return err
+	}
+	actor, err := ctrl.GetActor(ctx, &ateapipb.GetActorRequest{
+		Actor: &ateapipb.ObjectRef{Atespace: atespace, Name: name},
+	})
+	if err != nil {
+		return fmt.Errorf("get actor %s/%s: %w", atespace, name, err)
+	}
+	return verifyActorReference(actor, atespace, name, templateNamespace, templateName)
+}
+
+func verifyActorReference(actor *ateapipb.Actor, atespace, name, templateNamespace, templateName string) error {
+	if actor == nil || actor.GetMetadata().GetAtespace() != atespace || actor.GetMetadata().GetName() != name {
+		return fmt.Errorf("actor %s/%s lookup returned a different actor", atespace, name)
+	}
+	if actor.GetActorTemplateNamespace() != templateNamespace || actor.GetActorTemplateName() != templateName {
+		return fmt.Errorf("actor %s/%s references a different ActorTemplate (want %s/%s)", atespace, name, templateNamespace, templateName)
+	}
+	return nil
+}
+
+// ignoreAlreadyExists keeps atespace creation idempotent across re-dispatches.
 func ignoreAlreadyExists(err error) error {
 	if err == nil || status.Code(err) == codes.AlreadyExists {
 		return nil

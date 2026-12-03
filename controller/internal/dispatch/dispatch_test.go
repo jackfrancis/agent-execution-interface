@@ -14,11 +14,13 @@ import (
 	"testing"
 	"time"
 
+	"github.com/go-logr/logr/funcr"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/runtime"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 	"sigs.k8s.io/controller-runtime/pkg/client/fake"
 	"sigs.k8s.io/controller-runtime/pkg/client/interceptor"
+	"sigs.k8s.io/controller-runtime/pkg/log"
 
 	"github.com/jackfrancis/agent-execution-interface/aei"
 	"github.com/jackfrancis/agent-execution-interface/control"
@@ -133,6 +135,42 @@ func newTestServerAudience(t *testing.T, launcher aei.Launcher, cfg control.Conf
 	srv := httptest.NewServer(mux)
 	t.Cleanup(srv.Close)
 	return srv
+}
+
+func TestDispatchSanitizesMalformedGrant(t *testing.T) {
+	scheme := runtime.NewScheme()
+	if err := aeiv1.AddToScheme(scheme); err != nil {
+		t.Fatal(err)
+	}
+	app := &aeiv1.AgentApp{
+		ObjectMeta: metav1.ObjectMeta{Name: "pyfer", Namespace: "team"},
+		Spec: aeiv1.AgentAppSpec{
+			ProviderClassName: "standard", Dispatchers: []string{"pyfer"},
+			Identity: aeiv1.AgentAppIdentity{Audience: "pyfer-agent"},
+		},
+	}
+	grant := aeiv1.IdentityGrant{Namespace: "team", App: "pyfer", Audiences: []string{"pyfer-agent"}, Subjects: []string{""}}
+	class := &aeiv1.AgentProviderClass{
+		ObjectMeta: metav1.ObjectMeta{Name: "standard"},
+		Spec:       aeiv1.AgentProviderClassSpec{Provider: "test-dispatch", IdentityGrants: []aeiv1.IdentityGrant{grant, grant}},
+	}
+	c := fake.NewClientBuilder().WithScheme(scheme).WithObjects(app, class).Build()
+	h := NewHandler(control.New(control.Config{Secret: []byte("test-key")}), echoAuth{namespace: "team"}, c)
+	var logged strings.Builder
+	ctx := log.IntoContext(context.Background(), funcr.New(func(prefix, args string) { logged.WriteString(prefix + args) }, funcr.Options{}))
+	body, _ := json.Marshal(dispatchRequest{App: "pyfer"})
+	req := httptest.NewRequest(http.MethodPost, "/aei/v1alpha1/dispatch", bytes.NewReader(body)).WithContext(ctx)
+	req.Header.Set("Authorization", "Bearer pyfer")
+	rec := httptest.NewRecorder()
+	h.dispatch(rec, req)
+	if rec.Code != http.StatusForbidden || rec.Body.String() != "identity not authorized\n" {
+		t.Fatalf("malformed grant response = %d %q, want generic 403", rec.Code, rec.Body.String())
+	}
+	for _, want := range []string{"standard", "team", "pyfer", "duplicate"} {
+		if !strings.Contains(logged.String(), want) {
+			t.Fatalf("operator log %q does not include %q", logged.String(), want)
+		}
+	}
 }
 
 func do(t *testing.T, method, url, bearer string, body any) *http.Response {

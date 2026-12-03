@@ -26,6 +26,7 @@ import (
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/types"
 	"k8s.io/client-go/kubernetes"
+	ctrl "sigs.k8s.io/controller-runtime"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 
 	"github.com/jackfrancis/agent-execution-interface/aei"
@@ -163,6 +164,11 @@ func (h *Handler) dispatch(w http.ResponseWriter, r *http.Request) {
 		Subject: req.Identity.Subject, Scopes: scopes, Audience: app.Spec.Identity.Audience,
 	}
 	if err := identity.Authorize(class, caller.Namespace, req.App, requestedIdentity); err != nil {
+		if errors.Is(err, identity.ErrMalformedGrant) {
+			ctrl.LoggerFrom(r.Context()).Error(err, "invalid provider class identity grant", "class", class.Name, "namespace", caller.Namespace, "app", req.App)
+			http.Error(w, "identity not authorized", http.StatusForbidden)
+			return
+		}
 		http.Error(w, err.Error(), http.StatusForbidden)
 		return
 	}

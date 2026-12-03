@@ -1,6 +1,7 @@
 package identity
 
 import (
+	"errors"
 	"testing"
 
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
@@ -72,12 +73,17 @@ func TestAuthorizeRejectsAmbiguousOrUnboundedGrants(t *testing.T) {
 	g := aeiv1.IdentityGrant{Namespace: "team", App: "pyfer", Audiences: []string{"pyfer-agent"}, SubjectPrefixes: []string{"github:"}}
 	class := &aeiv1.AgentProviderClass{Spec: aeiv1.AgentProviderClassSpec{IdentityGrants: []aeiv1.IdentityGrant{g, g}}}
 	req := aei.IdentityRequest{Subject: "github:1", Audience: "pyfer-agent"}
-	if err := Authorize(class, "team", "pyfer", req); err == nil {
-		t.Fatal("duplicate grants must not depend on list order")
+	if err := Authorize(class, "team", "pyfer", req); !errors.Is(err, ErrMalformedGrant) {
+		t.Fatalf("duplicate grants should be classified as malformed: %v", err)
 	}
 	g.SubjectPrefixes = []string{""}
 	class.Spec.IdentityGrants = []aeiv1.IdentityGrant{g}
-	if err := Authorize(class, "team", "pyfer", req); err == nil {
-		t.Fatal("an empty subject prefix must not authorize every identity")
+	if err := Authorize(class, "team", "pyfer", req); !errors.Is(err, ErrMalformedGrant) {
+		t.Fatalf("empty subject prefix should be classified as malformed: %v", err)
+	}
+	g.SubjectPrefixes = []string{"github:user/"}
+	class.Spec.IdentityGrants = []aeiv1.IdentityGrant{g}
+	if err := Authorize(class, "team", "pyfer", aei.IdentityRequest{Subject: "other", Audience: "pyfer-agent"}); err == nil || errors.Is(err, ErrMalformedGrant) {
+		t.Fatalf("out-of-policy request was misclassified: %v", err)
 	}
 }

@@ -13,6 +13,8 @@ package substrate
 
 import (
 	"context"
+	"crypto/sha256"
+	"encoding/hex"
 	"fmt"
 	"log/slog"
 	"net/http"
@@ -42,16 +44,16 @@ const (
 	// on :80. The actor host is "<actor>.<atespace>.<dnsSuffix>" unless overridden.
 	defaultRouterURL = "http://atenet-router.ate-system.svc.cluster.local"
 	defaultAtespace  = "aei"
-	// defaultActor is both the default "actor" label and the app-less fallback: a
-	// run with no origin app (the declarative AgentRun path) pools into this shared
-	// actor, matching the runtime-namespace helper's app-less "aei-runtime" pool.
+	// defaultActor is the default "actor" label and the app-less fallback. A
+	// namespaced AgentRun pools only with runs from its own namespace.
 	defaultActor     = "aei-runtime"
 	defaultDNSSuffix = "actors.resources.substrate.ate.dev"
 
 	// appToken is the placeholder the "actor"/"actorHost" param uses to opt into a
 	// per-app actor. A durable actor is one standing instance of one runtime image
 	// (one actor = one app's runtime), so a class whose actor is "{app}" dispatches
-	// each app's runs to that app's OWN actor; a literal actor is shared by all apps.
+	// each app's runs to that app's OWN actor; a literal actor pools apps only
+	// within their originating namespace.
 	appToken = "{app}"
 
 	// sessionToken is the placeholder the "actor"/"actorHost" param uses to opt into a
@@ -96,8 +98,9 @@ type Options struct {
 	// ActorHost, when set, is a full-host override ("actorHost" param); it wins over
 	// the composed form and may itself contain the {app} token.
 	ActorHost string
-	// Actor is the "actor" label: a literal (a shared actor) or a {app} template (a
-	// per-app actor). Composed as "<Actor>.<Atespace>.<DNSSuffix>".
+	// Actor is the "actor" label: a literal (shared only within a namespace for
+	// namespaced runs) or a {app} template (per-app). Composed as
+	// "<Actor>.<Atespace>.<DNSSuffix>".
 	Actor      string
 	Atespace   string
 	DNSSuffix  string
@@ -127,10 +130,12 @@ type Options struct {
 	ActorCPULimit     string
 	ActorMemoryLimit  string
 
-	APIEndpoint string // ate-api gRPC address (default api.ate-system.svc:443)
-	APIAudience string // bearer-token audience (default api.ate-system.svc)
-	APITokenSA  string // ServiceAccount to mint the bearer for (default ate-client)
-	APITokenNS  string // that ServiceAccount's namespace (default ate-system)
+	APIEndpoint   string // ate-api gRPC address (default api.ate-system.svc:443)
+	APIAudience   string // bearer-token audience (default api.ate-system.svc)
+	APITokenSA    string // ServiceAccount to mint the bearer for (default ate-client)
+	APITokenNS    string // that ServiceAccount's namespace (default ate-system)
+	APICAFile     string // optional PEM trust bundle; empty uses the live service-DNS ClusterTrustBundles
+	APIServerName string // optional TLS DNS override; empty uses the gRPC target authority
 }
 
 // optionsFromConfig keeps the actor identity as its parts (Actor/Atespace/DNSSuffix
@@ -164,38 +169,74 @@ func optionsFromConfig(cfg aei.Config) Options {
 		ActorCPULimit:     cfg.Param("actorCPU"),
 		ActorMemoryLimit:  cfg.Param("actorMemory"),
 
-		APIEndpoint: orParam(cfg.Param("ateApiEndpoint"), defaultAPIEndpoint),
-		APIAudience: orParam(cfg.Param("ateApiAudience"), defaultAPIAudience),
-		APITokenSA:  orParam(cfg.Param("ateApiTokenServiceAccount"), defaultAPITokenSA),
-		APITokenNS:  orParam(cfg.Param("ateApiTokenNamespace"), defaultAPITokenNS),
+		APIEndpoint:   orParam(cfg.Param("ateApiEndpoint"), defaultAPIEndpoint),
+		APIAudience:   orParam(cfg.Param("ateApiAudience"), defaultAPIAudience),
+		APITokenSA:    orParam(cfg.Param("ateApiTokenServiceAccount"), defaultAPITokenSA),
+		APITokenNS:    orParam(cfg.Param("ateApiTokenNamespace"), defaultAPITokenNS),
+		APICAFile:     cfg.Param("ateApiCAFile"),
+		APIServerName: cfg.Param("ateApiServerName"),
 	}
 }
 
-// resolveActorHost builds the A2A actor host for one run. Resolving per run makes
-// the actor identity per-app: an "actorHost"/"actor" value containing {app} expands
-// to the run's origin app (sanitized to a DNS-1123 label); an app-less run falls
-// back to the shared defaultActor. A literal actorHost overrides the composed
-// "<actor>.<atespace>.<dnsSuffix>" form; a literal actor is shared by all apps.
+// resolveActorHost builds the A2A actor host for one run. Namespaced runs get a
+// tenant-scoped first label even for a literal actorHost; namespace-free direct
+// runs keep the original host. A literal actor is shared only within one namespace.
 func (o Options) resolveActorHost(spec aei.RunSpec) string {
 	if o.ActorHost != "" {
-		return expandTokens(o.ActorHost, spec)
+		host := expandTokens(o.ActorHost, spec)
+		if spec.AppNamespace == "" {
+			return host
+		}
+		label, suffix, hasSuffix := strings.Cut(host, ".")
+		label = scopedActorLabel(o.ActorHost, label, spec)
+		if !hasSuffix {
+			return label
+		}
+		return label + "." + suffix
 	}
 	actor, atespace := o.resolveActor(spec)
 	return strings.Join([]string{actor, atespace, o.DNSSuffix}, ".")
 }
 
-// resolveActor returns the run's actor name and atespace — the ate-api identity AEI
-// provisions and the router routes to — applying the same {app}/{session} expansion as
-// resolveActorHost (an app-less or session-less run falls back to the shared
-// defaultActor). Because ensure() keys provisioning by the resolved actor, a
-// {session} template yields a distinct actor — and thus a distinct golden snapshot —
-// per conversation.
+// resolveActor returns the ate-api identity AEI provisions and the router routes
+// to. The namespace is part of every namespaced actor identity; {app}/{session}
+// still select per-app/per-session actors within that namespace.
 func (o Options) resolveActor(spec aei.RunSpec) (actor, atespace string) {
-	actor = expandTokens(o.Actor, spec)
+	template := o.Actor
+	if template == "" {
+		template = defaultActor
+	}
+	actor = expandTokens(template, spec)
 	if actor == "" {
 		actor = defaultActor
 	}
+	if spec.AppNamespace != "" {
+		actor = scopedActorLabel(template, actor, spec)
+	}
 	return actor, o.Atespace
+}
+
+// scopedActorLabel gives namespaced runs distinct actors even when their app or
+// session values normalize to the same DNS label. Literal actor names still pool
+// apps within one namespace, but never across namespaces.
+func scopedActorLabel(template, expanded string, spec aei.RunSpec) string {
+	key := spec.AppNamespace + "\x00" + template
+	if strings.Contains(template, appToken) {
+		key += "\x00" + spec.App
+	}
+	if strings.Contains(template, sessionToken) {
+		key += "\x00" + spec.Session
+	}
+	sum := sha256.Sum256([]byte(key))
+	const suffixLen = 24 // 96-bit suffix; leave room for the readable DNS label
+	name := sanitizeLabel(spec.AppNamespace + "-" + expanded)
+	if name == "" {
+		name = defaultActor
+	}
+	if len(name) > 63-1-suffixLen {
+		name = strings.Trim(name[:63-1-suffixLen], "-")
+	}
+	return name + "-" + hex.EncodeToString(sum[:suffixLen/2])
 }
 
 // checkIsolation resolves a run's isolation class against what this provider can
@@ -279,11 +320,12 @@ type Launcher struct {
 }
 
 var (
-	_ aei.Launcher               = (*Launcher)(nil)
-	_ aei.AsyncLauncher          = (*Launcher)(nil)
-	_ aei.PullCredentialLauncher = (*Launcher)(nil)
-	_ aei.Warmer                 = (*Launcher)(nil)
-	_ aei.SessionWarmable        = (*Launcher)(nil)
+	_ aei.Launcher                         = (*Launcher)(nil)
+	_ aei.AsyncLauncher                    = (*Launcher)(nil)
+	_ aei.PullCredentialLauncher           = (*Launcher)(nil)
+	_ aei.ActorBoundPullCredentialLauncher = (*Launcher)(nil)
+	_ aei.Warmer                           = (*Launcher)(nil)
+	_ aei.SessionWarmable                  = (*Launcher)(nil)
 )
 
 // warmupBackoffStart/Max bound the dispatch retry when the router reports the actor
@@ -304,10 +346,9 @@ func New(hc *http.Client, opts Options) *Launcher {
 	}
 }
 
-// build constructs the provider. A2A dispatch needs no cluster client, so build
-// never fails: it wires the optional actor-provisioning clients best-effort and
-// still returns a working dispatcher when they are unavailable (outside a cluster,
-// or without RBAC) — then dispatch assumes the actor was provisioned out of band.
+// build constructs the provider. It wires optional actor-provisioning clients
+// best-effort (dispatch still works outside a cluster or without RBAC), but
+// rejects invalid registry rewrite configuration.
 func build(cfg aei.Config) (aei.Launcher, error) {
 	l := New(&http.Client{}, optionsFromConfig(cfg)) // no client timeout: bounded by the per-run ctx
 	l.log = cfg.Logger
@@ -319,7 +360,11 @@ func build(cfg aei.Config) (aei.Launcher, error) {
 			l.kube = kube
 			l.actors = newAteClient(l.opts, kube)
 		}
-		l.entry = newRegistryResolver(parseRegistryRewrites(os.Getenv("AEI_REGISTRY_REWRITE")))
+		entry, err := newRegistryResolver(parseRegistryRewrites(os.Getenv("AEI_REGISTRY_REWRITE")))
+		if err != nil {
+			return nil, fmt.Errorf("agent-substrate: %w", err)
+		}
+		l.entry = entry
 	} else if l.log != nil {
 		l.log.Info("agent-substrate: not in a cluster; actor auto-provisioning is off (dispatch assumes the actor already exists)", "err", err)
 	}
@@ -334,6 +379,9 @@ func build(cfg aei.Config) (aei.Launcher, error) {
 // must never ride the dispatch. The platform mints a single-use ticket instead,
 // which the runtime redeems for the token before working (rule R2).
 func (l *Launcher) PullsCredential() bool { return true }
+
+// TicketActorHost is the router target bound into the single-use pull ticket.
+func (l *Launcher) TicketActorHost(spec aei.RunSpec) string { return l.opts.resolveActorHost(spec) }
 
 // WarmsSession is true: agent-substrate is a durable serve-loop actor, so the runtime
 // SDK's per-session working-set cache survives across a session's turns (warm). A

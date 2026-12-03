@@ -3,6 +3,7 @@
 package identity
 
 import (
+	"errors"
 	"fmt"
 	"slices"
 	"strings"
@@ -10,6 +11,10 @@ import (
 	"github.com/jackfrancis/agent-execution-interface/aei"
 	aeiv1 "github.com/jackfrancis/agent-execution-interface/controller/api/v1alpha1"
 )
+
+// ErrMalformedGrant distinguishes administrator configuration errors from
+// tenant requests outside an otherwise valid grant.
+var ErrMalformedGrant = errors.New("malformed identity grant")
 
 // Authorize checks a request against the exact namespace/app grant on an
 // administrator-owned provider class. Empty identity remains usable for runs
@@ -26,7 +31,7 @@ func Authorize(class *aeiv1.AgentProviderClass, namespace, app string, req aei.I
 		g := &class.Spec.IdentityGrants[i]
 		if g.Namespace == namespace && g.App == app {
 			if grant != nil {
-				return fmt.Errorf("duplicate identity grants for %s/%s on class %q", namespace, app, class.Name)
+				return fmt.Errorf("%w: duplicate grants for %s/%s on class %q", ErrMalformedGrant, namespace, app, class.Name)
 			}
 			grant = g
 		}
@@ -36,7 +41,7 @@ func Authorize(class *aeiv1.AgentProviderClass, namespace, app string, req aei.I
 	}
 	for _, prefix := range grant.SubjectPrefixes {
 		if prefix == "" {
-			return fmt.Errorf("identity grant for %s/%s has an empty subject prefix", namespace, app)
+			return fmt.Errorf("%w: grant for %s/%s has an empty subject prefix", ErrMalformedGrant, namespace, app)
 		}
 	}
 	if req.Audience == "" || !slices.Contains(grant.Audiences, req.Audience) {

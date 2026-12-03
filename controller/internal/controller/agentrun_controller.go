@@ -7,6 +7,7 @@ package controller
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"sync"
 
@@ -58,6 +59,12 @@ func (r *AgentRunReconciler) Reconcile(ctx context.Context, req ctrl.Request) (c
 	if !r.claim(run.UID) {
 		return ctrl.Result{}, nil // a dispatch for this run is already in flight
 	}
+	dispatched := false
+	defer func() {
+		if !dispatched {
+			r.release(run.UID)
+		}
+	}()
 
 	class, err := r.resolveClass(ctx, run.Spec.ProviderClassName)
 	if err != nil {
@@ -70,7 +77,10 @@ func (r *AgentRunReconciler) Reconcile(ctx context.Context, req ctrl.Request) (c
 		return ctrl.Result{}, r.fail(ctx, &run, "IsolationNotSatisfied", err)
 	}
 	if err := identity.Authorize(class, run.Namespace, "", spec.Identity); err != nil {
-		r.release(run.UID)
+		if errors.Is(err, identity.ErrMalformedGrant) {
+			ctrl.LoggerFrom(ctx).Error(err, "invalid provider class identity grant", "class", class.Name, "namespace", run.Namespace, "app", "")
+			err = errors.New("identity not authorized")
+		}
 		return ctrl.Result{}, r.fail(ctx, &run, "IdentityNotAuthorized", err)
 	}
 	launcher, err := r.launcherFor(class)
@@ -85,11 +95,11 @@ func (r *AgentRunReconciler) Reconcile(ctx context.Context, req ctrl.Request) (c
 		Message: "dispatched to provider " + class.Spec.Provider, ObservedGeneration: run.Generation,
 	})
 	if err := r.Status().Update(ctx, &run); err != nil {
-		r.release(run.UID) // let a later reconcile retry the dispatch
 		return ctrl.Result{}, err
 	}
 
 	go r.runAndReport(req.NamespacedName, launcher, spec, class.Name)
+	dispatched = true
 	return ctrl.Result{}, nil
 }
 

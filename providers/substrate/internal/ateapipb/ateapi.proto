@@ -1,12 +1,13 @@
 syntax = "proto3";
 
 // Package ateapi is a MINIMAL, AEI-owned copy of the agent-substrate ate-api
-// control surface — only the atespace/actor creation RPCs and the fields AEI sets.
+// control surface — only the atespace/actor creation and lookup RPCs and the
+// fields AEI sets or checks.
 // It is vendored (not imported) so AEI depends on the stable gRPC stack, not the
 // unstable substrate Go module. The proto package name (ateapi) and service
-// (Control) MUST match the server so the wire method path "/ateapi.Control/Create*"
-// resolves. Messages intentionally define only the fields AEI populates; the
-// server's additional response fields arrive as ignored unknown fields.
+// (Control) MUST match the server so the wire method paths under
+// "/ateapi.Control/" resolve. Messages intentionally define only the fields AEI
+// populates or checks; additional response fields are ignored.
 package ateapi;
 
 option go_package = "github.com/jackfrancis/agent-execution-interface/providers/substrate/internal/ateapipb";
@@ -14,6 +15,7 @@ option go_package = "github.com/jackfrancis/agent-execution-interface/providers/
 service Control {
   rpc CreateAtespace(CreateAtespaceRequest) returns (Atespace) {}
   rpc CreateActor(CreateActorRequest) returns (Actor) {}
+  rpc GetActor(GetActorRequest) returns (Actor) {}
 }
 
 message ResourceMetadata {
@@ -37,4 +39,13 @@ message CreateAtespaceRequest {
 
 message CreateActorRequest {
   Actor actor = 1;
+}
+
+message ObjectRef {
+  string atespace = 1;
+  string name = 2;
+}
+
+message GetActorRequest {
+  ObjectRef actor = 1;
 }
