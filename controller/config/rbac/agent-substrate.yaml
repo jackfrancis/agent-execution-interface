@@ -15,6 +15,11 @@ rules:
   - apiGroups: ["ate.dev"]
     resources: ["actortemplates", "workerpools"]
     verbs: ["get", "create"]
+  # Trust ate-api's live service-DNS signing CA before sending the TokenRequest
+  # bearer. The bundle is cluster-scoped and published by ate's podcertcontroller.
+  - apiGroups: ["certificates.k8s.io"]
+    resources: ["clustertrustbundles"]
+    verbs: ["list"]
   # Mint the ate-api bearer (TokenRequest) for the ate-client ServiceAccount, so the
   # controller can create atespaces + actors through ate-api-server. Scoped to that
   # one ServiceAccount. Omit if the actor is always provisioned out of band.

@@ -151,6 +151,12 @@ func TestOptionsFromConfigDefaults(t *testing.T) {
 	if id := opts.actorIdentity(); id != defaultActor {
 		t.Errorf("actorIdentity = %q, want %q", id, defaultActor)
 	}
+	custom := optionsFromConfig(aei.Config{Params: map[string]string{
+		"ateApiAudience": "custom-token-audience", "ateApiCAFile": "/etc/ate/ca.pem", "ateApiServerName": "api.custom.svc",
+	}})
+	if custom.APIAudience != "custom-token-audience" || custom.APICAFile != "/etc/ate/ca.pem" || custom.APIServerName != "api.custom.svc" {
+		t.Errorf("ate-api class parameters were not wired independently: %+v", custom)
+	}
 }
 
 // TestCheckIsolation: a durable actor's isolation is fixed at provisioning, so the
