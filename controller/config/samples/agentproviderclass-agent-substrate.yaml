@@ -14,11 +14,12 @@ spec:
   provider: agent-substrate
   parameters:
     routerURL: http://atenet-router.ate-system.svc.cluster.local
-    # Per-app actor: {app} resolves to the run's origin app, so each app dispatches
-    # to its OWN standing actor (one actor runs one app's runtime image). An app-less
-    # run (a declarative AgentRun) pools into the shared "aei-runtime" actor. Use a
-    # literal here (e.g. aei-runtime) to share one actor across apps instead. The
-    # actor is provisioned out of band (e.g. `kubectl ate`) under this same name.
+    # Per-app actor: {app} resolves to the run's origin app and is scoped to its
+    # namespace, so same-named apps in two namespaces cannot share a standing
+    # actor. An app-less AgentRun pools only within its own namespace. A literal
+    # name pools apps in one namespace, never across namespaces. Existing actor
+    # names/snapshots from older installs are not reused; see docs/hello-world.md
+    # for the migration when provisioning actors out of band.
     actor: "{app}"
     atespace: aei
     controlURL: http://aei-controller.aei-system.svc:8080/aei/v1alpha1
@@ -26,11 +27,11 @@ spec:
     # actor from the AgentApp image, so the app ships no ate artifacts). On kind,
     # `make agent-substrate-enable` builds the ateom image and fills snapshotLocation +
     # ateomImage in for you; in a real deployment set them here yourself. ---
-    # Golden-snapshot storage PREFIX; AEI appends the actor (-> gs://.../<app>/) so apps
+    # Golden-snapshot storage PREFIX; AEI appends the scoped actor name so apps
     # sharing this class never collide. Empty ⇒ AEI will not auto-create the actor.
     snapshotLocation: ""            # e.g. gs://ate-snapshots/  (gs:// routes to in-cluster rustfs on kind)
     # The substrate ateom (gVisor) image. Set it and AEI creates the WorkerPool too;
-    # leave empty and the admin provides a pool labeled aei.dev/worker-pool=<workerPool>.
+    # leave empty and the admin provides a pool labeled ate.dev/worker-pool=<workerPool>.
     ateomImage: ""
     templateNamespace: aei-actors   # k8s namespace holding the ActorTemplate + WorkerPool
     sandboxClass: gvisor            # gvisor | microvm
