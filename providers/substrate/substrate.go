@@ -132,7 +132,7 @@ type Options struct {
 	APITokenSA    string // ServiceAccount to mint the bearer for (default ate-client)
 	APITokenNS    string // that ServiceAccount's namespace (default ate-system)
 	APICAFile     string // optional PEM trust bundle; empty uses the live service-DNS ClusterTrustBundles
-	APIServerName string // expected TLS DNS name; empty uses APIAudience
+	APIServerName string // optional TLS DNS override; empty uses the gRPC target authority
 }
 
 // optionsFromConfig keeps the actor identity as its parts (Actor/Atespace/DNSSuffix

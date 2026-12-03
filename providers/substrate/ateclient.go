@@ -5,6 +5,7 @@ import (
 	"crypto/tls"
 	"crypto/x509"
 	"fmt"
+	"io"
 	"net"
 	"os"
 	"sync"
@@ -23,8 +24,11 @@ import (
 )
 
 const (
+	// These match agent-substrate/substrate's podcertcontroller publisher of
+	// live service-DNS ClusterTrustBundles; update them with that publisher.
 	serviceDNSSignerName = "servicedns.podcert.ate.dev/identity"
 	liveBundleSelector   = "podcert.ate.dev/canarying=live"
+	maxCAFileBytes       = 1 << 20
 )
 
 // ateClient creates atespaces and actors through the ate-api-server gRPC control
@@ -60,7 +64,11 @@ func (a *ateClient) control(ctx context.Context) (ateapipb.ControlClient, error)
 	if err != nil {
 		return nil, fmt.Errorf("ate-api TLS trust: %w", err)
 	}
-	creds := credentials.NewTLS(config)
+	creds := &reloadingTLSCredentials{
+		TransportCredentials: credentials.NewTLS(&tls.Config{MinVersion: config.MinVersion, ServerName: config.ServerName}),
+		load:                 a.serverTLSConfig,
+		serverName:           config.ServerName,
+	}
 	conn, err := grpc.NewClient(a.opts.APIEndpoint,
 		grpc.WithTransportCredentials(creds),
 		grpc.WithPerRPCCredentials(&saTokenCreds{kube: a.kube, ns: a.opts.APITokenNS, sa: a.opts.APITokenSA, audience: a.opts.APIAudience}),
@@ -73,25 +81,57 @@ func (a *ateClient) control(ctx context.Context) (ateapipb.ControlClient, error)
 	return a.ctrl, nil
 }
 
+// reloadingTLSCredentials uses native TLS verification with a fresh CA pool on
+// each handshake. gRPC keeps one connection, but reconnects after rotation must
+// trust the replacement CA and stop trusting the retired one.
+type reloadingTLSCredentials struct {
+	credentials.TransportCredentials
+	load       func(context.Context) (*tls.Config, error)
+	serverName string
+}
+
+func (c *reloadingTLSCredentials) ClientHandshake(ctx context.Context, authority string, rawConn net.Conn) (net.Conn, credentials.AuthInfo, error) {
+	config, err := c.load(ctx)
+	if err != nil {
+		_ = rawConn.Close()
+		return nil, nil, fmt.Errorf("load ate-api TLS trust: %w", err)
+	}
+	if config.ServerName != c.serverName {
+		_ = rawConn.Close()
+		return nil, nil, fmt.Errorf("ate-api TLS server name changed while the connection was in use")
+	}
+	return credentials.NewTLS(config).ClientHandshake(ctx, authority, rawConn)
+}
+
+func (c *reloadingTLSCredentials) Clone() credentials.TransportCredentials {
+	return &reloadingTLSCredentials{
+		TransportCredentials: c.TransportCredentials.Clone(), load: c.load, serverName: c.serverName,
+	}
+}
+
+func (c *reloadingTLSCredentials) OverrideServerName(name string) error {
+	if name != c.serverName {
+		return fmt.Errorf("ate-api TLS server name is pinned to %q", c.serverName)
+	}
+	return nil
+}
+
 // serverTLSConfig trusts ate's live service-DNS signer by default. A class may
 // instead name an administrator-mounted PEM bundle for a custom ate-api server.
 func (a *ateClient) serverTLSConfig(ctx context.Context) (*tls.Config, error) {
-	serverName := a.opts.APIServerName
-	if serverName == "" {
-		serverName = a.opts.APIAudience
-	}
-	if serverName == "" {
-		var err error
-		serverName, _, err = net.SplitHostPort(a.opts.APIEndpoint)
-		if err != nil {
-			return nil, fmt.Errorf("ate-api endpoint: %w", err)
-		}
-	}
 	roots := x509.NewCertPool()
 	if a.opts.APICAFile != "" {
-		pem, err := os.ReadFile(a.opts.APICAFile)
+		file, err := os.Open(a.opts.APICAFile)
 		if err != nil {
 			return nil, fmt.Errorf("read ate-api CA file: %w", err)
+		}
+		defer file.Close()
+		pem, err := io.ReadAll(io.LimitReader(file, maxCAFileBytes+1))
+		if err != nil {
+			return nil, fmt.Errorf("read ate-api CA file: %w", err)
+		}
+		if len(pem) > maxCAFileBytes {
+			return nil, fmt.Errorf("ate-api CA file exceeds %d bytes", maxCAFileBytes)
 		}
 		if !roots.AppendCertsFromPEM(pem) {
 			return nil, fmt.Errorf("ate-api CA file contains no valid certificates")
@@ -99,7 +139,9 @@ func (a *ateClient) serverTLSConfig(ctx context.Context) (*tls.Config, error) {
 	} else if err := a.addServiceDNSRoots(ctx, roots); err != nil {
 		return nil, err
 	}
-	return &tls.Config{MinVersion: tls.VersionTLS12, RootCAs: roots, ServerName: serverName}, nil
+	// Leave ServerName empty unless explicitly overridden: gRPC derives the TLS
+	// peer name from the target authority, independently of the token audience.
+	return &tls.Config{MinVersion: tls.VersionTLS12, RootCAs: roots, ServerName: a.opts.APIServerName}, nil
 }
 
 func (a *ateClient) addServiceDNSRoots(ctx context.Context, roots *x509.CertPool) error {

@@ -47,13 +47,15 @@ spec:
     # ate-api (atespace/actor creation; not CRDs) — defaults target the in-cluster
     # ate-api-server Service, so usually leave these unset:
     # ateApiEndpoint: api.ate-system.svc:443
+    # The TokenRequest audience is independent of the TLS peer name:
+    # ateApiAudience: api.ate-system.svc
     # ateApiTokenServiceAccount: ate-client
     # ateApiTokenNamespace: ate-system
     # ate-api TLS is verified against ate's live service-DNS ClusterTrustBundles
     # (requires the optional agent-substrate RBAC to list them). A custom ate-api
     # can use an administrator-mounted PEM CA file and its certificate DNS name:
     # ateApiCAFile: /etc/aei/ate-api/ca.pem
-    # ateApiServerName: api.ate-system.svc
+    # ateApiServerName: api.ate-system.svc  # override only when target DNS differs
   # A durable, snapshotted actor: AEI mints a single-use pull ticket instead of a
   # live token, which the runtime redeems before working.
   #
