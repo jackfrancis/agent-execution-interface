@@ -345,10 +345,9 @@ func New(hc *http.Client, opts Options) *Launcher {
 	}
 }
 
-// build constructs the provider. A2A dispatch needs no cluster client, so build
-// never fails: it wires the optional actor-provisioning clients best-effort and
-// still returns a working dispatcher when they are unavailable (outside a cluster,
-// or without RBAC) — then dispatch assumes the actor was provisioned out of band.
+// build constructs the provider. It wires optional actor-provisioning clients
+// best-effort (dispatch still works outside a cluster or without RBAC), but
+// rejects invalid registry rewrite configuration.
 func build(cfg aei.Config) (aei.Launcher, error) {
 	l := New(&http.Client{}, optionsFromConfig(cfg)) // no client timeout: bounded by the per-run ctx
 	l.log = cfg.Logger
@@ -360,7 +359,11 @@ func build(cfg aei.Config) (aei.Launcher, error) {
 			l.kube = kube
 			l.actors = newAteClient(l.opts, kube)
 		}
-		l.entry = newRegistryResolver(parseRegistryRewrites(os.Getenv("AEI_REGISTRY_REWRITE")))
+		entry, err := newRegistryResolver(parseRegistryRewrites(os.Getenv("AEI_REGISTRY_REWRITE")))
+		if err != nil {
+			return nil, fmt.Errorf("agent-substrate: %w", err)
+		}
+		l.entry = entry
 	} else if l.log != nil {
 		l.log.Info("agent-substrate: not in a cluster; actor auto-provisioning is off (dispatch assumes the actor already exists)", "err", err)
 	}

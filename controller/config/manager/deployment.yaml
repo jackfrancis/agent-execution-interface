@@ -82,7 +82,12 @@ spec:
             # Comma-separated <from>=<to> pairs; an http:// target is plain HTTP. Only
             # needed when the image ref's registry is unreachable from this pod (e.g. a
             # kind local registry, where `make agent-substrate-enable` sets it). In a
-            # real cluster the ref's own registry is reachable, so leave it unset.
+            # real cluster the ref's own public HTTPS registry is reachable, so leave
+            # it unset. A rewrite also explicitly authorizes an internal registry;
+            # without one, private/loopback registry addresses are rejected.
+            # Proxy-only clusters need a directly reachable operator-managed registry
+            # gateway here before rollout; HTTPS_PROXY is not used for these reads.
+            # Use ASCII/punycode hostnames; Unicode rewrite hosts are rejected.
             # - name: AEI_REGISTRY_REWRITE
             #   value: "localhost:5001=http://kind-registry.default.svc.cluster.local:5000"
           readinessProbe:
