@@ -176,6 +176,10 @@ Content-Type: application/json
 
 - The ticket rides the **body**, never a header, and is **consumed on first
   use**. A second presentation fails.
+- `/redeem` authenticates possession of the ticket, not the calling actor.
+  Keep the ticket confidential throughout dispatch and restrict router ingress:
+  another holder can redeem it first, even though an honest actor rejects a
+  misrouted task before running its handler.
 - Failure is a **coarse `401`**: unknown, spent, and expired are indistinguishable
   and reveal nothing.
 - The minted credential's authority is bound to `AEI_RUN_ID` (so completion still
@@ -184,6 +188,9 @@ Content-Type: application/json
   its task and trusted actor host before running the handler. These response
   fields are additive: one-shot runtimes may ignore them, and `actor_host` is
   empty for non-actor pull providers.
+- This attestation binds only `AEI_RUN_ID` and `AEI_ACTOR_HOST`, not `AEI_TASK_REF`,
+  `AEI_PARAMS`, `AEI_SESSION`, or `AEI_DEADLINE`. The dispatch path must also
+  protect task metadata against modification.
 
 ### 2.2 `POST {control}/complete` — terminal outcome (seam 3)
 

@@ -190,24 +190,54 @@ func (a *ateClient) EnsureAtespace(ctx context.Context, name string) error {
 	return ignoreAlreadyExists(err)
 }
 
-// EnsureActor creates the actor from its template, tolerating an existing one.
+// EnsureActor creates the actor from its template, verifying any existing actor
+// rather than trusting an AlreadyExists response for the requested name alone.
 func (a *ateClient) EnsureActor(ctx context.Context, atespace, name, templateNamespace, templateName string) error {
 	ctrl, err := a.control(ctx)
 	if err != nil {
 		return err
 	}
-	_, err = ctrl.CreateActor(ctx, &ateapipb.CreateActorRequest{
+	actor, err := ctrl.CreateActor(ctx, &ateapipb.CreateActorRequest{
 		Actor: &ateapipb.Actor{
 			Metadata:               &ateapipb.ResourceMetadata{Atespace: atespace, Name: name},
 			ActorTemplateNamespace: templateNamespace,
 			ActorTemplateName:      templateName,
 		},
 	})
-	return ignoreAlreadyExists(err)
+	if status.Code(err) == codes.AlreadyExists {
+		return a.VerifyActor(ctx, atespace, name, templateNamespace, templateName)
+	}
+	if err != nil {
+		return err
+	}
+	return verifyActorReference(actor, atespace, name, templateNamespace, templateName)
 }
 
-// ignoreAlreadyExists treats a gRPC AlreadyExists as success, so ensure is
-// idempotent across re-dispatches.
+func (a *ateClient) VerifyActor(ctx context.Context, atespace, name, templateNamespace, templateName string) error {
+	ctrl, err := a.control(ctx)
+	if err != nil {
+		return err
+	}
+	actor, err := ctrl.GetActor(ctx, &ateapipb.GetActorRequest{
+		Actor: &ateapipb.ObjectRef{Atespace: atespace, Name: name},
+	})
+	if err != nil {
+		return fmt.Errorf("get actor %s/%s: %w", atespace, name, err)
+	}
+	return verifyActorReference(actor, atespace, name, templateNamespace, templateName)
+}
+
+func verifyActorReference(actor *ateapipb.Actor, atespace, name, templateNamespace, templateName string) error {
+	if actor == nil || actor.GetMetadata().GetAtespace() != atespace || actor.GetMetadata().GetName() != name {
+		return fmt.Errorf("actor %s/%s lookup returned a different actor", atespace, name)
+	}
+	if actor.GetActorTemplateNamespace() != templateNamespace || actor.GetActorTemplateName() != templateName {
+		return fmt.Errorf("actor %s/%s references a different ActorTemplate (want %s/%s)", atespace, name, templateNamespace, templateName)
+	}
+	return nil
+}
+
+// ignoreAlreadyExists keeps atespace creation idempotent across re-dispatches.
 func ignoreAlreadyExists(err error) error {
 	if err == nil || status.Code(err) == codes.AlreadyExists {
 		return nil

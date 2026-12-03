@@ -5,12 +5,13 @@
 // source: substrate/internal/ateapipb/ateapi.proto
 
 // Package ateapi is a MINIMAL, AEI-owned copy of the agent-substrate ate-api
-// control surface — only the atespace/actor creation RPCs and the fields AEI sets.
+// control surface — only the atespace/actor creation and lookup RPCs and the
+// fields AEI sets or checks.
 // It is vendored (not imported) so AEI depends on the stable gRPC stack, not the
 // unstable substrate Go module. The proto package name (ateapi) and service
-// (Control) MUST match the server so the wire method path "/ateapi.Control/Create*"
-// resolves. Messages intentionally define only the fields AEI populates; the
-// server's additional response fields arrive as ignored unknown fields.
+// (Control) MUST match the server so the wire method paths under
+// "/ateapi.Control/" resolve. Messages intentionally define only the fields AEI
+// populates or checks; additional response fields are ignored.
 
 package ateapipb
 
@@ -29,6 +30,7 @@ const _ = grpc.SupportPackageIsVersion9
 const (
 	Control_CreateAtespace_FullMethodName = "/ateapi.Control/CreateAtespace"
 	Control_CreateActor_FullMethodName    = "/ateapi.Control/CreateActor"
+	Control_GetActor_FullMethodName       = "/ateapi.Control/GetActor"
 )
 
 // ControlClient is the client API for Control service.
@@ -37,6 +39,7 @@ const (
 type ControlClient interface {
 	CreateAtespace(ctx context.Context, in *CreateAtespaceRequest, opts ...grpc.CallOption) (*Atespace, error)
 	CreateActor(ctx context.Context, in *CreateActorRequest, opts ...grpc.CallOption) (*Actor, error)
+	GetActor(ctx context.Context, in *GetActorRequest, opts ...grpc.CallOption) (*Actor, error)
 }
 
 type controlClient struct {
@@ -67,12 +70,23 @@ func (c *controlClient) CreateActor(ctx context.Context, in *CreateActorRequest,
 	return out, nil
 }
 
+func (c *controlClient) GetActor(ctx context.Context, in *GetActorRequest, opts ...grpc.CallOption) (*Actor, error) {
+	cOpts := append([]grpc.CallOption{grpc.StaticMethod()}, opts...)
+	out := new(Actor)
+	err := c.cc.Invoke(ctx, Control_GetActor_FullMethodName, in, out, cOpts...)
+	if err != nil {
+		return nil, err
+	}
+	return out, nil
+}
+
 // ControlServer is the server API for Control service.
 // All implementations must embed UnimplementedControlServer
 // for forward compatibility.
 type ControlServer interface {
 	CreateAtespace(context.Context, *CreateAtespaceRequest) (*Atespace, error)
 	CreateActor(context.Context, *CreateActorRequest) (*Actor, error)
+	GetActor(context.Context, *GetActorRequest) (*Actor, error)
 	mustEmbedUnimplementedControlServer()
 }
 
@@ -88,6 +102,9 @@ func (UnimplementedControlServer) CreateAtespace(context.Context, *CreateAtespac
 }
 func (UnimplementedControlServer) CreateActor(context.Context, *CreateActorRequest) (*Actor, error) {
 	return nil, status.Error(codes.Unimplemented, "method CreateActor not implemented")
+}
+func (UnimplementedControlServer) GetActor(context.Context, *GetActorRequest) (*Actor, error) {
+	return nil, status.Error(codes.Unimplemented, "method GetActor not implemented")
 }
 func (UnimplementedControlServer) mustEmbedUnimplementedControlServer() {}
 func (UnimplementedControlServer) testEmbeddedByValue()                 {}
@@ -146,6 +163,24 @@ func _Control_CreateActor_Handler(srv interface{}, ctx context.Context, dec func
 	return interceptor(ctx, in, info, handler)
 }
 
+func _Control_GetActor_Handler(srv interface{}, ctx context.Context, dec func(interface{}) error, interceptor grpc.UnaryServerInterceptor) (interface{}, error) {
+	in := new(GetActorRequest)
+	if err := dec(in); err != nil {
+		return nil, err
+	}
+	if interceptor == nil {
+		return srv.(ControlServer).GetActor(ctx, in)
+	}
+	info := &grpc.UnaryServerInfo{
+		Server:     srv,
+		FullMethod: Control_GetActor_FullMethodName,
+	}
+	handler := func(ctx context.Context, req interface{}) (interface{}, error) {
+		return srv.(ControlServer).GetActor(ctx, req.(*GetActorRequest))
+	}
+	return interceptor(ctx, in, info, handler)
+}
+
 // Control_ServiceDesc is the grpc.ServiceDesc for Control service.
 // It's only intended for direct use with grpc.RegisterService,
 // and not to be introspected or modified (even as a copy)
@@ -160,6 +195,10 @@ var Control_ServiceDesc = grpc.ServiceDesc{
 		{
 			MethodName: "CreateActor",
 			Handler:    _Control_CreateActor_Handler,
+		},
+		{
+			MethodName: "GetActor",
+			Handler:    _Control_GetActor_Handler,
 		},
 	},
 	Streams:  []grpc.StreamDesc{},

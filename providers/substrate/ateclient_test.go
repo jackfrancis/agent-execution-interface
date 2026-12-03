@@ -13,6 +13,8 @@ import (
 	"fmt"
 	"math/big"
 	"net"
+	"net/http"
+	"net/http/httptest"
 	"os"
 	"path/filepath"
 	"strings"
@@ -38,6 +40,7 @@ import (
 	"google.golang.org/grpc/status"
 	"google.golang.org/grpc/test/bufconn"
 
+	"github.com/jackfrancis/agent-execution-interface/aei"
 	ateapipb "github.com/jackfrancis/agent-execution-interface/providers/substrate/internal/ateapipb"
 )
 
@@ -48,6 +51,9 @@ type fakeControlServer struct {
 	spaces  []string
 	actors  []string
 	already bool
+	actor   *ateapipb.Actor
+	gets    []string
+	getErr  error
 }
 
 func (s *fakeControlServer) CreateAtespace(_ context.Context, req *ateapipb.CreateAtespaceRequest) (*ateapipb.Atespace, error) {
@@ -64,7 +70,19 @@ func (s *fakeControlServer) CreateActor(_ context.Context, req *ateapipb.CreateA
 	}
 	a := req.GetActor()
 	s.actors = append(s.actors, a.GetMetadata().GetAtespace()+"/"+a.GetMetadata().GetName()+"<-"+a.GetActorTemplateNamespace()+"/"+a.GetActorTemplateName())
+	s.actor = a
 	return a, nil
+}
+
+func (s *fakeControlServer) GetActor(_ context.Context, req *ateapipb.GetActorRequest) (*ateapipb.Actor, error) {
+	s.gets = append(s.gets, req.GetActor().GetAtespace()+"/"+req.GetActor().GetName())
+	if s.getErr != nil {
+		return nil, s.getErr
+	}
+	if s.actor == nil {
+		return nil, status.Error(codes.NotFound, "actor not found")
+	}
+	return s.actor, nil
 }
 
 // dialFake serves fakeControlServer over an in-memory bufconn and returns an
@@ -112,7 +130,10 @@ func TestAteClientEnsureCreatesAtespaceAndActor(t *testing.T) {
 // TestAteClientToleratesAlreadyExists: a re-ensure of an existing atespace/actor is
 // success (idempotent).
 func TestAteClientToleratesAlreadyExists(t *testing.T) {
-	srv := &fakeControlServer{already: true}
+	srv := &fakeControlServer{already: true, actor: &ateapipb.Actor{
+		Metadata:               &ateapipb.ResourceMetadata{Atespace: "aei", Name: "gofer"},
+		ActorTemplateNamespace: "aei-actors", ActorTemplateName: "gofer",
+	}}
 	a := dialFake(t, srv)
 
 	if err := a.EnsureAtespace(context.Background(), "aei"); err != nil {
@@ -120,6 +141,84 @@ func TestAteClientToleratesAlreadyExists(t *testing.T) {
 	}
 	if err := a.EnsureActor(context.Background(), "aei", "gofer", "aei-actors", "gofer"); err != nil {
 		t.Errorf("AlreadyExists actor should be tolerated: %v", err)
+	}
+	if len(srv.gets) != 1 || srv.gets[0] != "aei/gofer" {
+		t.Errorf("existing actor was not fetched by atespace/name: %v", srv.gets)
+	}
+}
+
+func TestAteClientRejectsExistingActorWithDifferentTemplate(t *testing.T) {
+	for _, tc := range []struct {
+		name, templateNS, templateName string
+	}{
+		{"namespace", "other", "gofer"},
+		{"name", "aei-actors", "other"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			srv := &fakeControlServer{already: true, actor: &ateapipb.Actor{
+				Metadata:               &ateapipb.ResourceMetadata{Atespace: "aei", Name: "gofer"},
+				ActorTemplateNamespace: tc.templateNS, ActorTemplateName: tc.templateName,
+			}}
+			a := dialFake(t, srv)
+			if err := a.EnsureActor(context.Background(), "aei", "gofer", "aei-actors", "gofer"); err == nil || !strings.Contains(err.Error(), "different ActorTemplate") {
+				t.Fatalf("existing actor template mismatch was accepted: %v", err)
+			}
+			if len(srv.gets) != 1 || srv.gets[0] != "aei/gofer" {
+				t.Fatalf("actor lookup = %v, want [aei/gofer]", srv.gets)
+			}
+		})
+	}
+}
+
+func TestDispatchRejectsActorTemplateMismatchBeforeSend(t *testing.T) {
+	var sent atomic.Int32
+	router := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		sent.Add(1)
+		w.WriteHeader(http.StatusOK)
+	}))
+	defer router.Close()
+	opts := optionsFromConfig(aei.Config{Params: map[string]string{
+		"actor": "{app}", "snapshotLocation": "gs://bucket/aei/", "controlURL": "http://control", "routerURL": router.URL,
+	}})
+	spec := aei.RunSpec{ID: "run-a", App: "gofer", AppNamespace: "team-a", Image: "reg/gofer@sha256:abc"}
+	actor, atespace := opts.resolveActor(spec)
+	srv := &fakeControlServer{already: true, actor: &ateapipb.Actor{
+		Metadata:               &ateapipb.ResourceMetadata{Atespace: atespace, Name: actor},
+		ActorTemplateNamespace: opts.TemplateNamespace, ActorTemplateName: "other",
+	}}
+	l := New(&http.Client{}, opts)
+	l.dyn, l.actors, l.entry = fakeDyn(), dialFake(t, srv), &fakeResolver{cmd: []string{"/runtime"}}
+	if _, err := l.Dispatch(context.Background(), spec, aei.Credential{Kind: aei.Ticket, Value: "ticket"}); err == nil || !strings.Contains(err.Error(), "different ActorTemplate") {
+		t.Fatalf("dispatch to mismatched actor was not rejected: %v", err)
+	}
+	if sent.Load() != 0 {
+		t.Fatalf("mismatched actor reached the router %d times", sent.Load())
+	}
+}
+
+func TestDispatchRechecksActorAfterWarm(t *testing.T) {
+	var sent atomic.Int32
+	router := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		sent.Add(1)
+		w.WriteHeader(http.StatusOK)
+	}))
+	defer router.Close()
+	opts := optionsFromConfig(aei.Config{Params: map[string]string{
+		"actor": "{app}", "snapshotLocation": "gs://bucket/aei/", "controlURL": "http://control", "routerURL": router.URL,
+	}})
+	spec := aei.RunSpec{ID: "run-a", App: "gofer", AppNamespace: "team-a", Image: "reg/gofer@sha256:abc"}
+	srv := &fakeControlServer{}
+	l := New(&http.Client{}, opts)
+	l.dyn, l.actors, l.entry = fakeDyn(), dialFake(t, srv), &fakeResolver{cmd: []string{"/runtime"}}
+	if err := l.Warm(context.Background(), spec); err != nil {
+		t.Fatalf("warm: %v", err)
+	}
+	srv.actor.ActorTemplateName = "other"
+	if _, err := l.Dispatch(context.Background(), spec, aei.Credential{Kind: aei.Ticket, Value: "ticket"}); err == nil || !strings.Contains(err.Error(), "different ActorTemplate") {
+		t.Fatalf("cached actor template mismatch was not rejected: %v", err)
+	}
+	if sent.Load() != 0 {
+		t.Fatalf("changed actor reached the router %d times", sent.Load())
 	}
 }
 
@@ -272,12 +371,11 @@ func TestAteClientReloadsTrustOnReconnect(t *testing.T) {
 					t.Fatal(err)
 				}
 			}
-			var tokenCalls, rpcCalls atomic.Int32
+			var receivedRPCs atomic.Int32
 			kube.PrependReactor("create", "serviceaccounts", func(a k8stesting.Action) (bool, runtime.Object, error) {
 				if a.GetSubresource() != "token" {
 					return false, nil, nil
 				}
-				tokenCalls.Add(1)
 				return true, &authv1.TokenRequest{Status: authv1.TokenRequestStatus{Token: "test-token"}}, nil
 			})
 
@@ -295,7 +393,11 @@ func TestAteClientReloadsTrustOnReconnect(t *testing.T) {
 				server = grpc.NewServer(
 					grpc.Creds(credentials.NewTLS(&tls.Config{Certificates: []tls.Certificate{cert}, MinVersion: tls.VersionTLS12})),
 					grpc.UnaryInterceptor(func(ctx context.Context, req any, _ *grpc.UnaryServerInfo, handler grpc.UnaryHandler) (any, error) {
-						rpcCalls.Add(1)
+						receivedRPCs.Add(1)
+						md, _ := metadata.FromIncomingContext(ctx)
+						if got := md.Get("authorization"); len(got) != 1 || got[0] != "Bearer test-token" {
+							return nil, status.Error(codes.Unauthenticated, "missing token")
+						}
 						return handler(ctx, req)
 					}),
 				)
@@ -331,6 +433,9 @@ func TestAteClientReloadsTrustOnReconnect(t *testing.T) {
 			if err := ensure("first", false); err != nil {
 				t.Fatalf("original CA was not trusted: %v", err)
 			}
+			if got := receivedRPCs.Load(); got != 1 {
+				t.Fatalf("original CA: received RPCs=%d, want 1", got)
+			}
 			if source == "mounted CA file" {
 				if err := os.WriteFile(caPath, secondCA, 0600); err != nil {
 					t.Fatal(err)
@@ -347,13 +452,15 @@ func TestAteClientReloadsTrustOnReconnect(t *testing.T) {
 			}
 			start(secondCert)
 			client.conn.ResetConnectBackoff()
-			if err := ensure("replacement", false); err != nil || tokenCalls.Load() != 2 || rpcCalls.Load() != 2 {
-				t.Fatalf("replacement CA: err=%v, token calls=%d, RPCs=%d", err, tokenCalls.Load(), rpcCalls.Load())
+			if err := ensure("replacement", false); err != nil || receivedRPCs.Load() != 2 {
+				t.Fatalf("replacement CA: err=%v, received RPCs=%d", err, receivedRPCs.Load())
 			}
 			start(firstCert) // the old CA is now retired; the same client must not trust it
 			client.conn.ResetConnectBackoff()
-			if err := ensure("retired", true); err == nil || !strings.Contains(err.Error(), "certificate signed by unknown authority") || tokenCalls.Load() != 2 || rpcCalls.Load() != 2 {
-				t.Fatalf("retired CA: err=%v, token calls=%d, RPCs=%d", err, tokenCalls.Load(), rpcCalls.Load())
+			// During reconnect, minting per-RPC metadata does not imply delivery.
+			// The retired-CA server must never receive the bearer.
+			if err := ensure("retired", true); err == nil || !strings.Contains(err.Error(), "certificate signed by unknown authority") || receivedRPCs.Load() != 2 {
+				t.Fatalf("retired CA: err=%v, received RPCs=%d", err, receivedRPCs.Load())
 			}
 		})
 	}

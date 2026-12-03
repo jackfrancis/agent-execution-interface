@@ -4,6 +4,8 @@ import (
 	"context"
 	"fmt"
 	"log/slog"
+	"reflect"
+	"slices"
 	"strings"
 
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
@@ -32,18 +34,22 @@ const (
 	// the dispatch error "no free workers available". The key is AEI's own choice: it
 	// reuses the ate.dev/worker-pool key the ate controller puts on the pods, but since
 	// eligibility reads the WorkerPool metadata, any consistent key would work.
-	workerPoolLabel = "ate.dev/worker-pool"
-	managedByKey    = "app.kubernetes.io/managed-by" // marks AEI-created ate objects
-	managedByVal    = "aei"
+	workerPoolLabel    = "ate.dev/worker-pool"
+	managedByKey       = "app.kubernetes.io/managed-by" // marks AEI-created ate objects
+	managedByVal       = "aei"
+	ownerNamespaceKey  = "agents.x-k8s.io/app-namespace"
+	ownerAppAnnotation = "agents.x-k8s.io/app-name"
 )
 
 // actorEnsurer creates the ate-api objects an actor needs — its atespace and the
 // actor itself — which are not Kubernetes CRDs. It is an interface so the gRPC
 // client is an isolated, swappable dependency the provider fakes in tests. Both
-// calls must be idempotent (a re-dispatch re-ensures).
+// calls must be idempotent (a re-dispatch re-ensures). VerifyActor checks the
+// actual template reference even when provisioning is cached.
 type actorEnsurer interface {
 	EnsureAtespace(ctx context.Context, name string) error
 	EnsureActor(ctx context.Context, atespace, name, templateNamespace, templateName string) error
+	VerifyActor(ctx context.Context, atespace, name, templateNamespace, templateName string) error
 }
 
 // ensure materializes the durable actor for a run before dispatch, so an app bound
@@ -60,7 +66,17 @@ func (l *Launcher) ensure(ctx context.Context, spec aei.RunSpec) error {
 	}
 	actor, atespace := l.opts.resolveActor(spec)
 	key := atespace + "/" + actor
-	if _, done := l.ensured.Load(key); done {
+	if image, done := l.ensured.Load(key); done {
+		// An empty image deliberately uses the standing actor as provisioned;
+		// only a nonempty image asserts its immutable runtime image.
+		if spec.Image != "" && image != spec.Image {
+			return fmt.Errorf("actor %q is already bound to a different image", key)
+		}
+		if l.actors != nil {
+			if err := l.actors.VerifyActor(ctx, atespace, actor, l.opts.TemplateNamespace, actor); err != nil {
+				return fmt.Errorf("verify actor %q: %w", key, err)
+			}
+		}
 		return nil
 	}
 
@@ -84,6 +100,19 @@ func (l *Launcher) ensure(ctx context.Context, spec aei.RunSpec) error {
 	if err != nil {
 		return err
 	}
+	labels := tmpl.GetLabels()
+	if spec.AppNamespace != "" {
+		labels[ownerNamespaceKey] = spec.AppNamespace
+	}
+	tmpl.SetLabels(labels)
+	if spec.App != "" && strings.Contains(l.opts.Actor, appToken) {
+		annotations := tmpl.GetAnnotations()
+		if annotations == nil {
+			annotations = map[string]string{}
+		}
+		annotations[ownerAppAnnotation] = spec.App
+		tmpl.SetAnnotations(annotations)
+	}
 	if l.opts.AteomImage != "" {
 		if err := ensureUnstructured(ctx, l.dyn, workerPoolGVR, l.opts.workerPool()); err != nil {
 			return fmt.Errorf("ensure worker pool: %w", err)
@@ -101,7 +130,7 @@ func (l *Launcher) ensure(ctx context.Context, spec aei.RunSpec) error {
 		}
 	}
 
-	l.ensured.Store(key, struct{}{})
+	l.ensured.Store(key, spec.Image)
 	return nil
 }
 
@@ -257,12 +286,11 @@ func (o Options) workerPool() *unstructured.Unstructured {
 }
 
 // ensureUnstructured idempotently creates obj. An existing ActorTemplate must
-// have this actor's trusted config and image: its immutable spec cannot be
-// upgraded in place from a legacy, unauthenticated actor.
+// match its namespace/app identity and immutable runtime configuration.
 func ensureUnstructured(ctx context.Context, dyn dynamic.Interface, gvr schema.GroupVersionResource, obj *unstructured.Unstructured) error {
 	ri := dyn.Resource(gvr).Namespace(obj.GetNamespace())
 	if existing, err := ri.Get(ctx, obj.GetName(), metav1.GetOptions{}); err == nil {
-		return verifyActorTemplateAuth(gvr, existing, obj)
+		return verifyExistingTemplate(gvr, existing, obj)
 	} else if !apierrors.IsNotFound(err) {
 		return err
 	}
@@ -271,70 +299,71 @@ func ensureUnstructured(ctx context.Context, dyn dynamic.Interface, gvr schema.G
 		if getErr != nil {
 			return getErr
 		}
-		return verifyActorTemplateAuth(gvr, existing, obj)
+		return verifyExistingTemplate(gvr, existing, obj)
 	} else if err != nil {
 		return err
 	}
 	return nil
 }
 
-func verifyActorTemplateAuth(gvr schema.GroupVersionResource, existing, desired *unstructured.Unstructured) error {
+func verifyExistingTemplate(gvr schema.GroupVersionResource, existing, desired *unstructured.Unstructured) error {
 	if gvr != actorTemplateGVR {
 		return nil
 	}
-	wantImage, wantEnv, err := templateRuntimeConfig(desired)
-	if err != nil {
-		return err
-	}
-	gotImage, gotEnv, err := templateRuntimeConfig(existing)
-	if err != nil {
-		return err
-	}
-	if gotImage != wantImage {
-		return fmt.Errorf("ActorTemplate %s/%s uses a different runtime image", desired.GetNamespace(), desired.GetName())
-	}
-	for _, key := range []string{"AEI_SERVE_ADDR", aei.EnvActorHost, aei.EnvControlURL, aei.EnvBrokerURL} {
-		if gotEnv[key] != wantEnv[key] {
-			return fmt.Errorf("ActorTemplate %s/%s has stale %s; rebuild it before dispatch", desired.GetNamespace(), desired.GetName(), key)
+	for _, key := range []string{managedByKey, ownerNamespaceKey} {
+		if existing.GetLabels()[key] != desired.GetLabels()[key] {
+			return fmt.Errorf("ActorTemplate %s/%s has a different owner (%s)", desired.GetNamespace(), desired.GetName(), key)
 		}
+	}
+	if existing.GetAnnotations()[ownerAppAnnotation] != desired.GetAnnotations()[ownerAppAnnotation] {
+		return fmt.Errorf("ActorTemplate %s/%s has a different app owner", desired.GetNamespace(), desired.GetName())
+	}
+	for _, path := range [][]string{{"spec", "snapshotsConfig", "location"}, {"spec", "sandboxClass"}, {"spec", "pauseImage"}} {
+		want, _, wantErr := unstructured.NestedString(desired.Object, path...)
+		got, found, gotErr := unstructured.NestedString(existing.Object, path...)
+		if wantErr != nil || gotErr != nil || !found || got != want {
+			return fmt.Errorf("ActorTemplate %s/%s has different %s", desired.GetNamespace(), desired.GetName(), strings.Join(path[1:], "."))
+		}
+	}
+	wantSnapshots, wantFound, wantErr := unstructured.NestedMap(desired.Object, "spec", "snapshotsConfig")
+	gotSnapshots, gotFound, gotErr := unstructured.NestedMap(existing.Object, "spec", "snapshotsConfig")
+	if wantErr != nil || gotErr != nil || !wantFound || !gotFound || !reflect.DeepEqual(gotSnapshots, wantSnapshots) {
+		return fmt.Errorf("ActorTemplate %s/%s has different snapshotsConfig", desired.GetNamespace(), desired.GetName())
+	}
+	wantSelector, wantFound, wantErr := unstructured.NestedMap(desired.Object, "spec", "workerSelector")
+	gotSelector, gotFound, gotErr := unstructured.NestedMap(existing.Object, "spec", "workerSelector")
+	if wantErr != nil || gotErr != nil || !wantFound || !gotFound || !reflect.DeepEqual(gotSelector, wantSelector) {
+		return fmt.Errorf("ActorTemplate %s/%s has a different workerSelector", desired.GetNamespace(), desired.GetName())
+	}
+	wantContainers, _, wantErr := unstructured.NestedSlice(desired.Object, "spec", "containers")
+	gotContainers, found, gotErr := unstructured.NestedSlice(existing.Object, "spec", "containers")
+	if wantErr != nil || gotErr != nil || !found || len(wantContainers) != 1 || len(gotContainers) != 1 {
+		return fmt.Errorf("ActorTemplate %s/%s has different containers", desired.GetNamespace(), desired.GetName())
+	}
+	want, wantOK := wantContainers[0].(map[string]any)
+	got, gotOK := gotContainers[0].(map[string]any)
+	if !wantOK || !gotOK {
+		return fmt.Errorf("ActorTemplate %s/%s has an invalid runtime container", desired.GetNamespace(), desired.GetName())
+	}
+	if got["image"] != want["image"] {
+		return fmt.Errorf("ActorTemplate %s/%s has a different image", desired.GetNamespace(), desired.GetName())
+	}
+	wantCommand, _, wantErr := unstructured.NestedStringSlice(want, "command")
+	gotCommand, _, gotErr := unstructured.NestedStringSlice(got, "command")
+	if wantErr != nil || gotErr != nil || !slices.Equal(gotCommand, wantCommand) {
+		return fmt.Errorf("ActorTemplate %s/%s has a different command", desired.GetNamespace(), desired.GetName())
+	}
+	wantReady, wantFound, wantErr := unstructured.NestedMap(want, "readyz")
+	gotReady, gotFound, gotErr := unstructured.NestedMap(got, "readyz")
+	if wantErr != nil || gotErr != nil || !wantFound || !gotFound || !reflect.DeepEqual(gotReady, wantReady) {
+		return fmt.Errorf("ActorTemplate %s/%s has a different readyz", desired.GetNamespace(), desired.GetName())
+	}
+	wantEnv, wantFound, wantErr := unstructured.NestedSlice(want, "env")
+	gotEnv, gotFound, gotErr := unstructured.NestedSlice(got, "env")
+	if wantErr != nil || gotErr != nil || !wantFound || !gotFound || !reflect.DeepEqual(gotEnv, wantEnv) {
+		return fmt.Errorf("ActorTemplate %s/%s has a different container environment", desired.GetNamespace(), desired.GetName())
 	}
 	return nil
-}
-
-func templateRuntimeConfig(obj *unstructured.Unstructured) (string, map[string]string, error) {
-	containers, found, err := unstructured.NestedSlice(obj.Object, "spec", "containers")
-	if err != nil || !found || len(containers) != 1 {
-		return "", nil, fmt.Errorf("ActorTemplate %s/%s has an invalid runtime container", obj.GetNamespace(), obj.GetName())
-	}
-	container, ok := containers[0].(map[string]any)
-	if !ok {
-		return "", nil, fmt.Errorf("ActorTemplate %s/%s has an invalid runtime container", obj.GetNamespace(), obj.GetName())
-	}
-	image, ok := container["image"].(string)
-	if !ok || image == "" {
-		return "", nil, fmt.Errorf("ActorTemplate %s/%s has no runtime image", obj.GetNamespace(), obj.GetName())
-	}
-	rawEnv, ok := container["env"].([]any)
-	if !ok {
-		return "", nil, fmt.Errorf("ActorTemplate %s/%s has no runtime environment", obj.GetNamespace(), obj.GetName())
-	}
-	env := make(map[string]string, len(rawEnv))
-	for _, entry := range rawEnv {
-		m, ok := entry.(map[string]any)
-		if !ok {
-			return "", nil, fmt.Errorf("ActorTemplate %s/%s has an invalid runtime environment", obj.GetNamespace(), obj.GetName())
-		}
-		name, nameOK := m["name"].(string)
-		value, valueOK := m["value"].(string)
-		if !nameOK || name == "" || !valueOK {
-			return "", nil, fmt.Errorf("ActorTemplate %s/%s has an invalid runtime environment", obj.GetNamespace(), obj.GetName())
-		}
-		if _, duplicate := env[name]; duplicate {
-			return "", nil, fmt.Errorf("ActorTemplate %s/%s has duplicate %s environment entries", obj.GetNamespace(), obj.GetName(), name)
-		}
-		env[name] = value
-	}
-	return image, env, nil
 }
 
 // warn logs at Warn with the provider tag, falling back to the default logger.
