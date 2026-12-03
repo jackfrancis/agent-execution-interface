@@ -21,6 +21,15 @@ func insecureRewrite(from, tsURL string) map[string]registryEndpoint {
 	return map[string]registryEndpoint{from: {host: strings.TrimPrefix(tsURL, "http://"), insecure: true}}
 }
 
+func testRegistryResolver(t *testing.T, rewrites map[string]registryEndpoint) *registryResolver {
+	t.Helper()
+	r, err := newRegistryResolver(rewrites)
+	if err != nil {
+		t.Fatalf("newRegistryResolver: %v", err)
+	}
+	return r
+}
+
 type registryRoundTripFunc func(*http.Request) (*http.Response, error)
 
 func (f registryRoundTripFunc) RoundTrip(req *http.Request) (*http.Response, error) { return f(req) }
@@ -40,7 +49,7 @@ func TestRegistryResolverEntrypoint(t *testing.T) {
 	ts := httptest.NewServer(mux)
 	defer ts.Close()
 
-	r := newRegistryResolver(insecureRewrite("localhost:5001", ts.URL))
+	r := testRegistryResolver(t, insecureRewrite("localhost:5001", ts.URL))
 	cmd, err := r.resolve(context.Background(), "localhost:5001/gofer-runtime@"+digest)
 	if err != nil {
 		t.Fatalf("resolve: %v", err)
@@ -79,7 +88,7 @@ func TestRegistryResolverTokenChallenge(t *testing.T) {
 	defer ts.Close()
 	baseURL = ts.URL
 
-	r := newRegistryResolver(insecureRewrite("reg.example", ts.URL))
+	r := testRegistryResolver(t, insecureRewrite("reg.example", ts.URL))
 	cmd, err := r.resolve(context.Background(), "reg.example/o/r@"+digest)
 	if err != nil {
 		t.Fatalf("resolve: %v", err)
@@ -110,7 +119,7 @@ func TestRegistryResolverBlocksInternalDestinations(t *testing.T) {
 				w.WriteHeader(http.StatusUnauthorized)
 			}))
 			defer registry.Close()
-			r := newRegistryResolver(insecureRewrite("reg.example", registry.URL))
+			r := testRegistryResolver(t, insecureRewrite("reg.example", registry.URL))
 			if _, err := r.resolve(context.Background(), "reg.example/app@sha256:abc"); err == nil {
 				t.Fatal("untrusted realm was accepted")
 			}
@@ -122,7 +131,7 @@ func TestRegistryResolverBlocksInternalDestinations(t *testing.T) {
 
 	// The app's image registry is untrusted too, before any auth challenge.
 	host := strings.TrimPrefix(internal.URL, "http://")
-	r := newRegistryResolver(nil)
+	r := testRegistryResolver(t, nil)
 	if _, err := r.resolve(context.Background(), host+"/app@sha256:abc"); err == nil {
 		t.Fatal("unconfigured loopback image registry was accepted")
 	}
@@ -161,7 +170,7 @@ func TestRegistryResolverBlocksRedirectsToInternalDestinations(t *testing.T) {
 			}))
 			defer registry.Close()
 			baseURL = registry.URL
-			r := newRegistryResolver(insecureRewrite("reg.example", registry.URL))
+			r := testRegistryResolver(t, insecureRewrite("reg.example", registry.URL))
 			if _, err := r.resolve(context.Background(), "reg.example/app@sha256:abc"); err == nil {
 				t.Fatal("redirect to an internal destination was accepted")
 			}
@@ -186,7 +195,7 @@ func TestRegistryResolverRejectsAnotherTrustedInternalOrigin(t *testing.T) {
 	defer registry.Close()
 	rewrites := insecureRewrite("reg.example", registry.URL)
 	rewrites["other.example"] = registryEndpoint{host: strings.TrimPrefix(other.URL, "http://"), insecure: true}
-	r := newRegistryResolver(rewrites)
+	r := testRegistryResolver(t, rewrites)
 	if _, err := r.resolve(context.Background(), "reg.example/app@sha256:abc"); err == nil {
 		t.Fatal("a registry selected another administrator-rewritten internal origin")
 	}
@@ -201,7 +210,7 @@ func TestRegistryResolverRejectsAnotherTrustedInternalOrigin(t *testing.T) {
 }
 
 func TestRegistryResolverRejectsReturnToInternalOrigin(t *testing.T) {
-	r := newRegistryResolver(insecureRewrite("reg.example", "http://127.0.0.1:5000"))
+	r := testRegistryResolver(t, insecureRewrite("reg.example", "http://127.0.0.1:5000"))
 	first, _ := http.NewRequest(http.MethodGet, "http://127.0.0.1:5000/v2/app", nil)
 	public, _ := http.NewRequest(http.MethodGet, "https://public.example/blob", nil)
 	same, _ := http.NewRequest(http.MethodGet, "http://127.0.0.1:5000/v2/next", nil)
@@ -224,7 +233,7 @@ func TestRegistryResolverRejectsInternalChallengeAfterRedirect(t *testing.T) {
 		http.Redirect(w, req, "https://public.example/manifest", http.StatusFound)
 	}))
 	defer registry.Close()
-	r := newRegistryResolver(insecureRewrite("reg.example", registry.URL))
+	r := testRegistryResolver(t, insecureRewrite("reg.example", registry.URL))
 	upstream := r.hc.Transport
 	r.hc.Transport = registryRoundTripFunc(func(req *http.Request) (*http.Response, error) {
 		if req.URL.Host != "public.example" {
@@ -312,7 +321,7 @@ func TestRegistryResolverRejectsOtherSchemeOnTrustedAddress(t *testing.T) {
 		{"HTTPS rewrite to HTTP", "127.0.0.1:5000", "http://127.0.0.1:5000/token", false},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			r := newRegistryResolver(map[string]registryEndpoint{"reg.example": {host: tc.rewrite, insecure: tc.insecure}})
+			r := testRegistryResolver(t, map[string]registryEndpoint{"reg.example": {host: tc.rewrite, insecure: tc.insecure}})
 			u, _ := url.Parse(tc.target)
 			if err := r.validateDestination(u); err == nil {
 				t.Fatal("unapproved scheme on the trusted address was allowed")
@@ -322,15 +331,36 @@ func TestRegistryResolverRejectsOtherSchemeOnTrustedAddress(t *testing.T) {
 }
 
 func TestRegistryResolverRejectsUserinfo(t *testing.T) {
-	r := newRegistryResolver(nil)
+	r := testRegistryResolver(t, nil)
 	u, _ := url.Parse("https://user:password@registry.example/v2/app")
 	if err := r.validateDestination(u); err == nil {
 		t.Fatal("registry URL with userinfo was accepted")
 	}
 }
 
+func TestRegistryResolverRejectsIDNInternalAlias(t *testing.T) {
+	r := testRegistryResolver(t, map[string]registryEndpoint{
+		"reg.example": {host: "localhost:5000", insecure: true},
+	})
+
+	transport := r.hc.Transport.(*http.Transport)
+	var dialed string
+	transport.DialContext = func(_ context.Context, _, address string) (net.Conn, error) {
+		dialed = address
+		return nil, context.Canceled
+	}
+	s := &regSession{r: r, host: "localhost:5000", scheme: "http", repo: "app"}
+	_, err := s.do(context.Background(), "https://ｌｏｃａｌｈｏｓｔ:5000/token", "application/json", false)
+	if err == nil || !strings.Contains(err.Error(), "non-ASCII") {
+		t.Errorf("IDN alias was not rejected: %v", err)
+	}
+	if dialed != "" {
+		t.Errorf("IDN alias reached the HTTP transport dial for %q", dialed)
+	}
+}
+
 func TestRegistryRedirectLimit(t *testing.T) {
-	r := newRegistryResolver(nil)
+	r := testRegistryResolver(t, nil)
 	previous, _ := http.NewRequest(http.MethodGet, "https://registry.example/v2/app", nil)
 	for _, tc := range []struct {
 		name    string
@@ -354,7 +384,7 @@ func TestRegistryRedirectLimit(t *testing.T) {
 }
 
 func TestRegistryRedirectDoesNotForwardBearerToAnotherHost(t *testing.T) {
-	r := newRegistryResolver(nil)
+	r := testRegistryResolver(t, nil)
 	previous, _ := http.NewRequest(http.MethodGet, "https://registry.example/v2/app", nil)
 	next, _ := http.NewRequest(http.MethodGet, "https://cdn.example/blob", nil)
 	next.Header.Set("Authorization", "Bearer registry-token")
@@ -386,7 +416,7 @@ func TestRegistryResolverIndex(t *testing.T) {
 	ts := httptest.NewServer(mux)
 	defer ts.Close()
 
-	r := newRegistryResolver(insecureRewrite("reg.io", ts.URL))
+	r := testRegistryResolver(t, insecureRewrite("reg.io", ts.URL))
 	cmd, err := r.resolve(context.Background(), "reg.io/app@"+digest)
 	if err != nil || len(cmd) != 1 || cmd[0] != "/app" {
 		t.Errorf("cmd = %v, err = %v, want [/app]", cmd, err)
@@ -407,7 +437,7 @@ func TestRegistryResolverNoEntrypoint(t *testing.T) {
 	ts := httptest.NewServer(mux)
 	defer ts.Close()
 
-	r := newRegistryResolver(insecureRewrite("reg.io", ts.URL))
+	r := testRegistryResolver(t, insecureRewrite("reg.io", ts.URL))
 	if _, err := r.resolve(context.Background(), "reg.io/bare@"+digest); err == nil {
 		t.Fatal("want an error for an image with no entrypoint or cmd, got nil")
 	}
@@ -438,7 +468,7 @@ func TestRegistryResolverRejectsMalformedImageRefs(t *testing.T) {
 		w.WriteHeader(http.StatusOK)
 	}))
 	defer registry.Close()
-	r := newRegistryResolver(insecureRewrite("reg.example", registry.URL))
+	r := testRegistryResolver(t, insecureRewrite("reg.example", registry.URL))
 	for _, ref := range []string{
 		"reg.example/app/../admin@sha256:abc",
 		"reg.example/app?path=/admin@sha256:abc",
@@ -475,7 +505,7 @@ func TestRegistryResolverRejectsMalformedDescriptorDigests(t *testing.T) {
 				_, _ = io.WriteString(w, tc.document)
 			}))
 			defer registry.Close()
-			r := newRegistryResolver(insecureRewrite("reg.example", registry.URL))
+			r := testRegistryResolver(t, insecureRewrite("reg.example", registry.URL))
 			if _, err := r.resolve(context.Background(), "reg.example/app@sha256:abc"); err == nil || !strings.Contains(err.Error(), "invalid") {
 				t.Fatalf("malformed descriptor digest was not rejected: %v", err)
 			}
@@ -493,7 +523,7 @@ func TestRegistryResolverRejectsOversizedManifest(t *testing.T) {
 		_, _ = io.WriteString(w, `{"config":{"digest":"sha256:cfg"},"unused":"`+strings.Repeat("x", maxRegistryDocumentBytes)+`"}`)
 	}))
 	defer registry.Close()
-	r := newRegistryResolver(insecureRewrite("reg.example", registry.URL))
+	r := testRegistryResolver(t, insecureRewrite("reg.example", registry.URL))
 	if _, err := r.resolve(context.Background(), "reg.example/app@sha256:abc"); err == nil || !strings.Contains(err.Error(), "limit") {
 		t.Fatalf("oversized manifest was not explicitly rejected: %v", err)
 	}
@@ -516,7 +546,7 @@ func TestRegistryResolverRejectsOversizedToken(t *testing.T) {
 	}))
 	defer registry.Close()
 	baseURL = registry.URL
-	r := newRegistryResolver(insecureRewrite("reg.example", registry.URL))
+	r := testRegistryResolver(t, insecureRewrite("reg.example", registry.URL))
 	if _, err := r.resolve(context.Background(), "reg.example/app@sha256:abc"); err == nil || !strings.Contains(err.Error(), "limit") {
 		t.Fatalf("oversized token response was not explicitly rejected: %v", err)
 	}
@@ -536,5 +566,21 @@ func TestParseRegistryRewrites(t *testing.T) {
 	}
 	if len(parseRegistryRewrites("")) != 0 {
 		t.Error("empty env should yield no rewrites")
+	}
+}
+
+func TestRegistryResolverRejectsNonASCIIRewrites(t *testing.T) {
+	for _, tc := range []struct{ name, config string }{
+		{"destination", "reg.example=http://ｌｏｃａｌｈｏｓｔ:5000"},
+		{"source", "ｒｅｇ.example=http://localhost:5000"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			if _, err := newRegistryResolver(parseRegistryRewrites(tc.config)); err == nil || !strings.Contains(err.Error(), "non-ASCII") {
+				t.Fatalf("non-ASCII registry rewrite was not rejected: %v", err)
+			}
+		})
+	}
+	if _, err := newRegistryResolver(parseRegistryRewrites("reg.example=https://xn--bcher-kva.example")); err != nil {
+		t.Fatalf("punycode rewrite was rejected: %v", err)
 	}
 }

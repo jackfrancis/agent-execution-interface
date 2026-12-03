@@ -62,11 +62,14 @@ type registryResolver struct {
 	trustedDials   map[string]struct{} // host:port pairs allowed to resolve internally
 }
 
-func newRegistryResolver(rewrites map[string]registryEndpoint) *registryResolver {
+func newRegistryResolver(rewrites map[string]registryEndpoint) (*registryResolver, error) {
 	r := &registryResolver{
 		rewrites: rewrites, trustedOrigins: map[string]struct{}{}, trustedDials: map[string]struct{}{},
 	}
-	for _, ep := range rewrites {
+	for from, ep := range rewrites {
+		if !asciiRegistryHost(from) || !asciiRegistryHost(ep.host) {
+			return nil, fmt.Errorf("registry rewrite %q has a non-ASCII hostname; use an ASCII/punycode host", from)
+		}
 		scheme := "https"
 		if ep.insecure {
 			scheme = "http"
@@ -80,7 +83,16 @@ func newRegistryResolver(rewrites map[string]registryEndpoint) *registryResolver
 	transport.DialContext = r.dialContext
 	transport.ForceAttemptHTTP2 = false // avoid reusing a connection for another origin without a checked dial
 	r.hc = &http.Client{Timeout: 30 * time.Second, Transport: transport, CheckRedirect: r.checkRedirect}
-	return r
+	return r, nil
+}
+
+func asciiRegistryHost(host string) bool {
+	for i := 0; i < len(host); i++ {
+		if host[i] > 0x7f {
+			return false
+		}
+	}
+	return true
 }
 
 func registryAddress(u *url.URL) string {
@@ -105,6 +117,9 @@ func (r *registryResolver) trustedOrigin(u *url.URL) bool {
 }
 
 func (r *registryResolver) validateDestination(u *url.URL) error {
+	if !asciiRegistryHost(u.Hostname()) {
+		return fmt.Errorf("registry destination %q has a non-ASCII hostname", u.Redacted())
+	}
 	if u.User != nil || u.Hostname() == "" || (u.Scheme != "https" && (u.Scheme != "http" || !r.trustedOrigin(u))) {
 		return fmt.Errorf("registry destination %q requires HTTPS or an administrator rewrite", u.Redacted())
 	}

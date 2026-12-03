@@ -297,7 +297,8 @@ the controller does not use HTTP proxy environment variables for these reads,
 because a proxy would bypass its destination checks. Registry auth realms and
 redirects cannot reach internal or metadata addresses, except the same explicit
 rewrite origin. Public HTTPS registries and separate public HTTPS token services
-continue to work without configuration.
+continue to work without configuration. Registry and realm hostnames, including
+rewrite configuration, must be ASCII; use punycode for internationalized names.
 
 Before upgrading a proxy-only cluster, provide an operator-managed registry
 gateway reachable directly from the controller and rewrite each affected image

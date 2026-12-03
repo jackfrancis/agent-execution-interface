@@ -87,6 +87,7 @@ spec:
             # without one, private/loopback registry addresses are rejected.
             # Proxy-only clusters need a directly reachable operator-managed registry
             # gateway here before rollout; HTTPS_PROXY is not used for these reads.
+            # Use ASCII/punycode hostnames; Unicode rewrite hosts are rejected.
             # - name: AEI_REGISTRY_REWRITE
             #   value: "localhost:5001=http://kind-registry.default.svc.cluster.local:5000"
           readinessProbe:
