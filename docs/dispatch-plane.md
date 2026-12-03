@@ -231,7 +231,9 @@ The reference controller leaves `/vend` unconfigured. To enable it for tenant
 runs, supply a claims-aware credential source that authorizes the requested
 provider using verified origin, nonempty audience, scopes and subject. A
 lifecycle-only token cannot vend; legacy sources without those claims remain
-usable only for direct, non-tenant `control.Plane` callers.
+usable only for direct `control.Plane` callers with both `RunSpec.App` and
+`RunSpec.AppNamespace` empty. Setting either field solely for attribution also
+requires a nonempty audience and a claims-aware source when vending.
 
 The minted per-run credential is otherwise identical to the CRD path
 (`platform authority ∩ admin class grant ∩ app ceiling`, short-TTL,

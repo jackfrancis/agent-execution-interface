@@ -119,3 +119,37 @@ func TestDeclarativeMalformedGrantHidesDetails(t *testing.T) {
 		}
 	}
 }
+
+func TestDeclarativeMissingGrantHidesDefaultClass(t *testing.T) {
+	scheme := runtime.NewScheme()
+	if err := aeiv1.AddToScheme(scheme); err != nil {
+		t.Fatal(err)
+	}
+	class := &aeiv1.AgentProviderClass{
+		ObjectMeta: metav1.ObjectMeta{
+			Name: "internal-default-class", Annotations: map[string]string{aeiv1.IsDefaultClassAnnotation: "true"},
+		},
+		Spec: aeiv1.AgentProviderClassSpec{Provider: "envtest-stub"},
+	}
+	run := &aeiv1.AgentRun{
+		ObjectMeta: metav1.ObjectMeta{Name: "no-grant-run", Namespace: "default", UID: types.UID("no-grant-uid")},
+		Spec:       aeiv1.AgentRunSpec{Identity: aeiv1.IdentitySpec{Audience: "hello-agent"}},
+	}
+	c := fake.NewClientBuilder().WithScheme(scheme).WithStatusSubresource(&aeiv1.AgentRun{}).WithObjects(class, run).Build()
+	reconciler := &AgentRunReconciler{
+		Client: c, Scheme: scheme, Plane: control.New(control.Config{Secret: []byte("test-key")}),
+		inflight: map[types.UID]bool{}, launchers: map[string]aei.Launcher{},
+	}
+	key := types.NamespacedName{Name: run.Name, Namespace: run.Namespace}
+	if _, err := reconciler.Reconcile(context.Background(), ctrl.Request{NamespacedName: key}); err != nil {
+		t.Fatal(err)
+	}
+	var got aeiv1.AgentRun
+	if err := c.Get(context.Background(), key, &got); err != nil {
+		t.Fatal(err)
+	}
+	cond := apimeta.FindStatusCondition(got.Status.Conditions, "Finished")
+	if cond == nil || cond.Reason != "IdentityNotAuthorized" || strings.Contains(cond.Message, class.Name) {
+		t.Fatalf("missing grant leaked the default class: %+v", cond)
+	}
+}

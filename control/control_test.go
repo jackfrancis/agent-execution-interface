@@ -307,7 +307,9 @@ func TestActorBoundTicketAttestsRunAndActor(t *testing.T) {
 		fakeAsync: &fakeAsync{dispatched: make(chan aei.Credential, 1)}, target: "gofer.aei.actors.example",
 	}
 	p := New(Config{Secret: []byte("k")})
-	if _, err := p.Submit(context.Background(), launcher, aei.RunSpec{ID: "run-bound", Deadline: 2 * time.Second}); err != nil {
+	if _, err := p.Submit(context.Background(), launcher, aei.RunSpec{
+		ID: "run-bound", App: "gofer", AppNamespace: "team", Deadline: 2 * time.Second,
+	}); err != nil {
 		t.Fatal(err)
 	}
 	var ticket aei.Credential
@@ -336,7 +338,8 @@ func TestActorBoundTicketAttestsRunAndActor(t *testing.T) {
 	}
 	claims, ok := p.verifyToken(out.Credential)
 	if !ok || out.RunID != "run-bound" || out.ActorHost != launcher.target ||
-		claims.RunID != out.RunID || claims.ActorHost != out.ActorHost {
+		claims.RunID != out.RunID || claims.ActorHost != out.ActorHost ||
+		claims.Namespace != "team" || claims.App != "gofer" {
 		t.Fatalf("ticket attestation = %+v, claims = %+v, verified = %v", out, claims, ok)
 	}
 }

@@ -58,8 +58,10 @@ type CredentialSource interface {
 }
 
 // ClaimsCredentialSource authorizes vending with the verified run identity.
-// Tenant runs require this interface; legacy Vend remains available to direct
-// control.Plane callers without a namespace or app origin.
+// A run with either RunSpec.App or AppNamespace set is a tenant run, even when
+// a direct caller sets those fields only for attribution. Such runs require this
+// interface and a nonempty audience; legacy Vend remains available without an
+// app or namespace origin.
 type ClaimsCredentialSource interface {
 	CredentialSource
 	VendForClaims(ctx context.Context, claims Claims, provider string) (VendedCredential, error)
@@ -163,8 +165,8 @@ type Config struct {
 	// HMAC authority keyed by Secret. Supply one to replace the reference token
 	// with an asymmetric, audience-bound credential (the mint/verify seam).
 	Authority TokenAuthority
-	// Credentials serves POST /vend. Tenant runs require a ClaimsCredentialSource
-	// so the source can authorize their origin, audience, scopes and subject.
+	// Credentials serves POST /vend. Runs with App or AppNamespace set require a
+	// ClaimsCredentialSource so it can authorize origin, audience, scopes and subject.
 	Credentials CredentialSource
 	TokenTTL    time.Duration // run credential lifetime; default 15m
 	TicketTTL   time.Duration // redemption ticket lifetime; default 5m

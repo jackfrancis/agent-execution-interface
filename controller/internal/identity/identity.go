@@ -37,7 +37,17 @@ func Authorize(class *aeiv1.AgentProviderClass, namespace, app string, req aei.I
 		}
 	}
 	if grant == nil {
-		return fmt.Errorf("no administrator identity grant for %s/%s on class %q", namespace, app, class.Name)
+		return fmt.Errorf("no administrator identity grant for %s/%s", namespace, app)
+	}
+	for _, audience := range grant.Audiences {
+		if audience == "" {
+			return fmt.Errorf("%w: grant for %s/%s has an empty audience", ErrMalformedGrant, namespace, app)
+		}
+	}
+	for _, scope := range grant.MaxScopes {
+		if scope == "" {
+			return fmt.Errorf("%w: grant for %s/%s has an empty scope", ErrMalformedGrant, namespace, app)
+		}
 	}
 	for _, prefix := range grant.SubjectPrefixes {
 		if prefix == "" {

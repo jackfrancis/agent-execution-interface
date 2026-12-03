@@ -56,8 +56,8 @@ type IdentityGrant struct {
 	Namespace string `json:"namespace"`
 
 	// App is the AgentApp name. Omitted defaults to empty for declarative AgentRuns.
+	// +optional
 	// +kubebuilder:default=""
-	// +kubebuilder:validation:Required
 	App string `json:"app,omitempty"`
 
 	// Audiences are exact permitted run-credential audiences.

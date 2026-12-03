@@ -166,7 +166,7 @@ func TestDispatchSanitizesMalformedGrant(t *testing.T) {
 	if rec.Code != http.StatusForbidden || rec.Body.String() != "identity not authorized\n" {
 		t.Fatalf("malformed grant response = %d %q, want generic 403", rec.Code, rec.Body.String())
 	}
-	for _, want := range []string{"standard", "team", "pyfer", "duplicate"} {
+	for _, want := range []string{"dispatch", "standard", "team", "pyfer", "duplicate"} {
 		if !strings.Contains(logged.String(), want) {
 			t.Fatalf("operator log %q does not include %q", logged.String(), want)
 		}

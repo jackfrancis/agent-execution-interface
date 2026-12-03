@@ -2,6 +2,7 @@ package identity
 
 import (
 	"errors"
+	"strings"
 	"testing"
 
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
@@ -60,8 +61,9 @@ func TestAuthorizeDeclarativeGrantAndEmptyIdentity(t *testing.T) {
 	if err := Authorize(class, "team", "", aei.IdentityRequest{}); err != nil {
 		t.Fatalf("lifecycle-only run needs no identity grant: %v", err)
 	}
-	if err := Authorize(class, "team", "", req); err == nil {
-		t.Fatal("privileged run without an administrator grant was accepted")
+	class.Name = "internal-default-class"
+	if err := Authorize(class, "team", "", req); err == nil || strings.Contains(err.Error(), class.Name) {
+		t.Fatalf("missing grant exposed the default class or was accepted: %v", err)
 	}
 	class.Spec.IdentityGrants = []aeiv1.IdentityGrant{{Namespace: "team", Audiences: []string{"pipeline"}, Subjects: []string{""}}}
 	if err := Authorize(class, "team", "", aei.IdentityRequest{Audience: "pipeline"}); err != nil {
@@ -82,6 +84,18 @@ func TestAuthorizeRejectsAmbiguousOrUnboundedGrants(t *testing.T) {
 		t.Fatalf("empty subject prefix should be classified as malformed: %v", err)
 	}
 	g.SubjectPrefixes = []string{"github:user/"}
+	g.Audiences = []string{""}
+	class.Spec.IdentityGrants = []aeiv1.IdentityGrant{g}
+	if err := Authorize(class, "team", "pyfer", req); !errors.Is(err, ErrMalformedGrant) {
+		t.Fatalf("empty audience should be classified as malformed: %v", err)
+	}
+	g.Audiences = []string{"pyfer-agent"}
+	g.MaxScopes = []string{""}
+	class.Spec.IdentityGrants = []aeiv1.IdentityGrant{g}
+	if err := Authorize(class, "team", "pyfer", req); !errors.Is(err, ErrMalformedGrant) {
+		t.Fatalf("empty scope should be classified as malformed: %v", err)
+	}
+	g.MaxScopes = nil
 	class.Spec.IdentityGrants = []aeiv1.IdentityGrant{g}
 	if err := Authorize(class, "team", "pyfer", aei.IdentityRequest{Subject: "other", Audience: "pyfer-agent"}); err == nil || errors.Is(err, ErrMalformedGrant) {
 		t.Fatalf("out-of-policy request was misclassified: %v", err)

@@ -165,7 +165,7 @@ func (h *Handler) dispatch(w http.ResponseWriter, r *http.Request) {
 	}
 	if err := identity.Authorize(class, caller.Namespace, req.App, requestedIdentity); err != nil {
 		if errors.Is(err, identity.ErrMalformedGrant) {
-			ctrl.LoggerFrom(r.Context()).Error(err, "invalid provider class identity grant", "class", class.Name, "namespace", caller.Namespace, "app", req.App)
+			ctrl.LoggerFrom(r.Context()).WithName("dispatch").Error(err, "invalid provider class identity grant", "class", class.Name, "namespace", caller.Namespace, "app", req.App)
 			http.Error(w, "identity not authorized", http.StatusForbidden)
 			return
 		}

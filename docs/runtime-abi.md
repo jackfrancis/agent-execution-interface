@@ -256,7 +256,9 @@ Content-Type: application/json
   the verified namespace/app, **nonempty audience**, scopes, subject and
   requested provider before issuing a short-lived credential. A tenant token
   with no audience cannot vend, though it can still complete its run. Legacy
-  `CredentialSource.Vend` remains available to direct, non-tenant plane callers.
+  `CredentialSource.Vend` remains available to direct plane callers with both
+  `RunSpec.App` and `RunSpec.AppNamespace` empty; setting either for attribution
+  also requires a nonempty audience and claims-aware source for vending.
   Audience and scopes come from signed run claims, not from this request body.
 - Any long-lived secret (an OAuth **refresh** token, a root key) stays
   **server-side**; only a short-lived access credential crosses the wire.

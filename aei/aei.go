@@ -83,13 +83,16 @@ type RunSpec struct {
 	// declarative AgentRun path, which has no app object). Providers use it to make
 	// the run's workload attributable to its origin app — an "<app>-" name prefix and
 	// a part-of label — so runs from different apps that share one runtime namespace
-	// stay distinguishable.
+	// stay distinguishable. A nonempty App also marks this run as tenant-origin for
+	// /vend, even for direct Plane callers using it only for attribution.
 	App string
 
 	// AppNamespace is the namespace that owns the run: the app's namespace (data
 	// plane) or the AgentRun's namespace (declarative). It is the tenant boundary a
 	// provider MAY place the run's workload in; it is carried here so per-app runtime
 	// placement is a provider-only change, not a re-plumbing of the dispatch paths.
+	// A nonempty AppNamespace also marks a tenant-origin /vend request: it needs a
+	// nonempty audience and a ClaimsCredentialSource, even for direct Plane callers.
 	AppNamespace string
 
 	// Session, when non-empty, binds this run to a durable conversation/session. It

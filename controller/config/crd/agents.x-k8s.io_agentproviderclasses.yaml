@@ -112,7 +112,6 @@ spec:
                         type: string
                       type: array
                   required:
-                  - app
                   - namespace
                   type: object
                 type: array
