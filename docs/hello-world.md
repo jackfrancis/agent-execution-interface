@@ -272,6 +272,11 @@ Runs with no namespace (direct `control.Plane` callers) retain their old actor
 names; namespaced `AgentRun`s and `AgentApp`s do not silently fall back to a
 cross-tenant legacy actor.
 
+An empty app image means "use the standing actor as provisioned" rather than
+asserting an image digest. This also permits another app in the same namespace
+to use a literal shared actor without supplying an image. A nonempty image must
+match the actor's immutable template; it cannot replace that image in place.
+
 **Changing an app image digest.** The actor/template is immutable and bound to
 its first image; editing `AgentApp.spec.image` alone is rejected, not an
 in-place upgrade. For a rolling migration, create a new admin class with a

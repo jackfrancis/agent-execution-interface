@@ -176,6 +176,17 @@ func TestCheckIsolation(t *testing.T) {
 	}
 }
 
+func TestUnsetActorMatchesExplicitDefault(t *testing.T) {
+	spec := aei.RunSpec{AppNamespace: "team-a", App: "gofer"}
+	implicit := Options{}
+	explicit := Options{Actor: defaultActor}
+	got, _ := implicit.resolveActor(spec)
+	want, _ := explicit.resolveActor(spec)
+	if got != want || got == "" {
+		t.Fatalf("unset actor = %q, want explicit default %q", got, want)
+	}
+}
+
 func TestNamespacedActorIdentity(t *testing.T) {
 	perApp := optionsFromConfig(aei.Config{Params: map[string]string{"actor": "{app}"}})
 	first := aei.RunSpec{App: "gofer", AppNamespace: "team-a"}

@@ -424,6 +424,11 @@ func TestEnsureLiteralActorSharedWithinNamespace(t *testing.T) {
 	if len(ens.actors) != 1 {
 		t.Fatalf("shared actor re-provisioned by warm cache: %v", ens.actors)
 	}
+	useStanding := second
+	useStanding.Image = ""
+	if err := l.ensure(context.Background(), useStanding); err != nil || len(ens.actors) != 1 {
+		t.Fatalf("empty image must use the standing shared actor: err=%v, actors=%v", err, ens.actors)
+	}
 	actor, _ := opts.resolveActor(first)
 	if other, _ := opts.resolveActor(second); actor != other {
 		t.Fatalf("literal actor differs by app: %q, %q", actor, other)

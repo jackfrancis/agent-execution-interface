@@ -66,6 +66,8 @@ func (l *Launcher) ensure(ctx context.Context, spec aei.RunSpec) error {
 	actor, atespace := l.opts.resolveActor(spec)
 	key := atespace + "/" + actor
 	if image, done := l.ensured.Load(key); done {
+		// An empty image deliberately uses the standing actor as provisioned;
+		// only a nonempty image asserts its immutable runtime image.
 		if spec.Image != "" && image != spec.Image {
 			return fmt.Errorf("actor %q is already bound to a different image", key)
 		}

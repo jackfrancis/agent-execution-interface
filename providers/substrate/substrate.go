@@ -98,8 +98,9 @@ type Options struct {
 	// ActorHost, when set, is a full-host override ("actorHost" param); it wins over
 	// the composed form and may itself contain the {app} token.
 	ActorHost string
-	// Actor is the "actor" label: a literal (a shared actor) or a {app} template (a
-	// per-app actor). Composed as "<Actor>.<Atespace>.<DNSSuffix>".
+	// Actor is the "actor" label: a literal (shared only within a namespace for
+	// namespaced runs) or a {app} template (per-app). Composed as
+	// "<Actor>.<Atespace>.<DNSSuffix>".
 	Actor      string
 	Atespace   string
 	DNSSuffix  string
@@ -201,12 +202,16 @@ func (o Options) resolveActorHost(spec aei.RunSpec) string {
 // to. The namespace is part of every namespaced actor identity; {app}/{session}
 // still select per-app/per-session actors within that namespace.
 func (o Options) resolveActor(spec aei.RunSpec) (actor, atespace string) {
-	actor = expandTokens(o.Actor, spec)
+	template := o.Actor
+	if template == "" {
+		template = defaultActor
+	}
+	actor = expandTokens(template, spec)
 	if actor == "" {
 		actor = defaultActor
 	}
 	if spec.AppNamespace != "" {
-		actor = scopedActorLabel(o.Actor, actor, spec)
+		actor = scopedActorLabel(template, actor, spec)
 	}
 	return actor, o.Atespace
 }
