@@ -56,6 +56,32 @@ One `AgentApp` fronts every run the app dispatches. Runs themselves are **not**
 objects — they exist only as in-memory state on the control plane, addressable by
 the id `/dispatch` returns.
 
+**Administrator grant.** The tenant-owned `AgentApp.identity` is only an app-local
+ceiling. The cluster-scoped `AgentProviderClass` must also contain an
+administrator-owned grant for the exact namespace/app before any nonempty
+audience, scope or delegated subject is minted:
+
+```yaml
+spec:
+  identityGrants:
+    - namespace: team-a
+      app: pyfer                   # omit for declarative AgentRuns only
+      audiences: [pyfer-agent]
+      maxScopes: [signals:read, metadata:write]
+      subjectPrefixes: ["github:"] # admin trusts this app to validate delegation
+```
+
+The class MUST be admin-only under deployed Kubernetes RBAC; AEI cannot enforce
+that if tenants may edit cluster-scoped classes. Check their effective RBAC
+before enabling tenant dispatch. With no grant, only an empty identity request
+is accepted (a lifecycle-only run still gets its short-lived completion token).
+For declarative `AgentRun`s use a separate grant with `namespace` and no `app`;
+an app grant cannot authorize the CRD path or vice versa. Migrate existing
+approved audiences/scopes/subjects into class grants before upgrading the
+controller. A subject prefix is a delegation of trust to the app, not proof of
+an individual user's consent. To mint a token with an audience but no delegated
+subject, the admin must explicitly include `""` in the grant's `subjects` list.
+
 ## The wire
 
 Two routes, alongside the runtime ABI, under the same `/aei/v1alpha1` base.
@@ -189,8 +215,28 @@ Authorization is then the `AgentApp` policy:
    privilege — a run may narrow the grant, never widen it);
 3. the minted run credential's `audience` is fixed by `spec.identity.audience`.
 
+The admin's `AgentProviderClass.spec.identityGrants` imposes another, independent
+ceiling on audience, scope and subject at **both** the data-plane and declarative
+ingresses. Signed run credentials also carry `namespace` and `app` origin claims
+(`app` is absent for declarative runs). A service granting workload privileges
+MUST require its expected **nonempty** audience, the expected origin, and its
+required scopes. A lifecycle token with the right origin but no audience can
+authorize completion, not workload access. Verifiers that check only the shared
+signature and audience cannot distinguish apps the admin intentionally granted
+the same audience. `subjectPrefixes` are literal string prefixes, not principal
+components: `github:user` also matches `github:user-admin`; use `github:user/`
+when granting that subtree.
+
+The reference controller leaves `/vend` unconfigured. To enable it for tenant
+runs, supply a claims-aware credential source that authorizes the requested
+provider using verified origin, nonempty audience, scopes and subject. A
+lifecycle-only token cannot vend; legacy sources without those claims remain
+usable only for direct `control.Plane` callers with both `RunSpec.App` and
+`RunSpec.AppNamespace` empty. Setting either field solely for attribution also
+requires a nonempty audience and a claims-aware source when vending.
+
 The minted per-run credential is otherwise identical to the CRD path
-(`platform authority ∩ delegated consent ∩ class policy`, short-TTL,
+(`platform authority ∩ admin class grant ∩ app ceiling`, short-TTL,
 push or pull per the provider). Reading a run's status is gated the same way: only
 a dispatcher of the owning app may read its runs.
 

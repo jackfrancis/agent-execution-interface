@@ -212,6 +212,12 @@ spec:
     image: registry.example/hello-runtime:v0     # the aeiruntime agent image (§2)
     serviceAccount: hello-runtime
     controlURL: http://aei-controller.aei-system.svc:8080/aei/v1alpha1
+  identityGrants:
+    - namespace: hello
+      app: hello
+      audiences: [hello-agent]
+      maxScopes: [model:invoke]
+      subjects: ["user:1"]
   defaultIsolationClass: gvisor
   capabilities: [ASYNC]
 ```
@@ -231,6 +237,12 @@ spec:
     actor: aei-runtime            # standing actor, scoped to the run's namespace
     atespace: aei
     controlURL: http://aei-controller.aei-system.svc:8080/aei/v1alpha1
+  identityGrants:
+    - namespace: hello
+      app: hello
+      audiences: [hello-agent]
+      maxScopes: [model:invoke]
+      subjects: ["user:1"]
   capabilities: [ASYNC, PULL_CREDENTIAL, DURABLE]
 ```
 

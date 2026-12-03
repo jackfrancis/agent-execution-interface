@@ -17,7 +17,6 @@ spec:
   taskRef: prompt://hello
   parameters:
     prompt: "Say hello"
-  identity:
-    subject: "user:1"
-    scopes: ["model:invoke"]
+  # No delegated identity is requested by this dispatch-only smoke run. A real
+  # runtime needs an admin class grant before asking for audience/scopes/subject.
   timeoutSeconds: 300

@@ -7,6 +7,7 @@ package controller
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"sync"
 
@@ -21,6 +22,7 @@ import (
 	"github.com/jackfrancis/agent-execution-interface/aei"
 	"github.com/jackfrancis/agent-execution-interface/control"
 	aeiv1 "github.com/jackfrancis/agent-execution-interface/controller/api/v1alpha1"
+	"github.com/jackfrancis/agent-execution-interface/controller/internal/identity"
 )
 
 // +kubebuilder:rbac:groups=agents.x-k8s.io,resources=agentruns,verbs=get;list;watch;update;patch
@@ -57,15 +59,29 @@ func (r *AgentRunReconciler) Reconcile(ctx context.Context, req ctrl.Request) (c
 	if !r.claim(run.UID) {
 		return ctrl.Result{}, nil // a dispatch for this run is already in flight
 	}
+	dispatched := false
+	defer func() {
+		if !dispatched {
+			r.release(run.UID)
+		}
+	}()
 
 	class, err := r.resolveClass(ctx, run.Spec.ProviderClassName)
 	if err != nil {
 		return ctrl.Result{}, r.fail(ctx, &run, "ClassResolutionFailed", err)
 	}
+	spec := toRunSpec(&run, class)
 	// Admit isolation before anything is dispatched: a run that cannot get the
 	// isolation it names must fail, not run under the default runtime.
-	if err := class.CheckIsolation(class.ResolveIsolation(run.Spec.IsolationClass), run.Spec.Requirements.Isolation); err != nil {
+	if err := class.CheckIsolation(spec.Isolation, run.Spec.Requirements.Isolation); err != nil {
 		return ctrl.Result{}, r.fail(ctx, &run, "IsolationNotSatisfied", err)
+	}
+	if err := identity.Authorize(class, run.Namespace, "", spec.Identity); err != nil {
+		if errors.Is(err, identity.ErrMalformedGrant) {
+			ctrl.LoggerFrom(ctx).Error(err, "invalid provider class identity grant", "class", class.Name, "namespace", run.Namespace, "app", "")
+			err = errors.New("identity not authorized")
+		}
+		return ctrl.Result{}, r.fail(ctx, &run, "IdentityNotAuthorized", err)
 	}
 	launcher, err := r.launcherFor(class)
 	if err != nil {
@@ -79,11 +95,11 @@ func (r *AgentRunReconciler) Reconcile(ctx context.Context, req ctrl.Request) (c
 		Message: "dispatched to provider " + class.Spec.Provider, ObservedGeneration: run.Generation,
 	})
 	if err := r.Status().Update(ctx, &run); err != nil {
-		r.release(run.UID) // let a later reconcile retry the dispatch
 		return ctrl.Result{}, err
 	}
 
-	go r.runAndReport(req.NamespacedName, launcher, toRunSpec(&run, class), class.Name)
+	go r.runAndReport(req.NamespacedName, launcher, spec, class.Name)
+	dispatched = true
 	return ctrl.Result{}, nil
 }
 

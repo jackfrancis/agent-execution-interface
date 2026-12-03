@@ -123,6 +123,85 @@ func TestAgentRunReconcilesToSucceeded(t *testing.T) {
 	}
 }
 
+func TestAgentRunIdentityGrant(t *testing.T) {
+	ctx := context.Background()
+	class := &aeiv1.AgentProviderClass{
+		ObjectMeta: metav1.ObjectMeta{Name: "identity-class"},
+		Spec: aeiv1.AgentProviderClassSpec{
+			Provider: "envtest-stub",
+			IdentityGrants: []aeiv1.IdentityGrant{{
+				Namespace: "default", Audiences: []string{"hello-agent"},
+				MaxScopes: []string{"model:invoke"}, Subjects: []string{"user:1"},
+			}},
+		},
+	}
+
+	if err := k8sClient.Create(ctx, class); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = k8sClient.Delete(ctx, class) })
+	for _, tc := range []struct {
+		name, audience string
+		wantPhase      aeiv1.AgentRunPhase
+	}{
+		{"run-denied-identity", "victim-agent", aeiv1.PhaseFailed},
+		{"run-approved-identity", "hello-agent", aeiv1.PhaseSucceeded},
+	} {
+		run := &aeiv1.AgentRun{
+			ObjectMeta: metav1.ObjectMeta{Name: tc.name, Namespace: "default"},
+			Spec: aeiv1.AgentRunSpec{
+				ProviderClassName: class.Name,
+				Identity: aeiv1.IdentitySpec{
+					Subject: "user:1", Scopes: []string{"model:invoke"}, Audience: tc.audience,
+				},
+			},
+		}
+		if err := k8sClient.Create(ctx, run); err != nil {
+			t.Fatal(err)
+		}
+		got := waitForPhase(t, run.Name, 20*time.Second)
+		if got.Status.Phase != tc.wantPhase {
+			t.Fatalf("%s phase = %q, want %q", run.Name, got.Status.Phase, tc.wantPhase)
+		}
+		if tc.wantPhase == aeiv1.PhaseFailed {
+			cond := apimeta.FindStatusCondition(got.Status.Conditions, "Finished")
+			if cond == nil || cond.Reason != "IdentityNotAuthorized" {
+				t.Fatalf("%s condition = %+v, want IdentityNotAuthorized", run.Name, cond)
+			}
+		}
+	}
+}
+
+func TestIdentityGrantSchemaAdmission(t *testing.T) {
+	for _, tc := range []struct {
+		name    string
+		grants  []aeiv1.IdentityGrant
+		wantErr bool
+	}{
+		{"duplicate-app", []aeiv1.IdentityGrant{{Namespace: "team", App: "hello"}, {Namespace: "team", App: "hello"}}, true},
+		{"duplicate-declarative", []aeiv1.IdentityGrant{{Namespace: "team"}, {Namespace: "team"}}, true},
+		{"distinct-apps", []aeiv1.IdentityGrant{{Namespace: "team", App: "hello"}, {Namespace: "team", App: "other"}}, false},
+		{"empty-audience", []aeiv1.IdentityGrant{{Namespace: "team", Audiences: []string{""}}}, true},
+		{"empty-scope", []aeiv1.IdentityGrant{{Namespace: "team", MaxScopes: []string{""}}}, true},
+		{"empty-prefix", []aeiv1.IdentityGrant{{Namespace: "team", SubjectPrefixes: []string{""}}}, true},
+		{"empty-subject-allowed", []aeiv1.IdentityGrant{{Namespace: "team", Audiences: []string{"hello-agent"}, Subjects: []string{""}}}, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			class := &aeiv1.AgentProviderClass{
+				ObjectMeta: metav1.ObjectMeta{Name: "grant-schema-" + tc.name},
+				Spec:       aeiv1.AgentProviderClassSpec{Provider: "envtest-stub", IdentityGrants: tc.grants},
+			}
+			err := k8sClient.Create(context.Background(), class)
+			if (err != nil) != tc.wantErr {
+				t.Fatalf("create class with grants %+v: %v, wantErr %t", tc.grants, err, tc.wantErr)
+			}
+			if err == nil {
+				t.Cleanup(func() { _ = k8sClient.Delete(context.Background(), class) })
+			}
+		})
+	}
+}
+
 // TestAgentRunFailsOnUnknownClass exercises the failure path: an AgentRun pointing
 // at a missing class is marked Failed rather than hanging.
 func TestAgentRunFailsOnUnknownClass(t *testing.T) {

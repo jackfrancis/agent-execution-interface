@@ -224,6 +224,14 @@ The platform mints a **per-run credential** whose authority is
 `platform authority ∩ delegated consent ∩ provider-class policy`, short-TTL and
 audience-bound. Delivery is the provider's choice, feature-detected:
 
+In the reference Kubernetes controller, an administrator-owned, exact
+namespace/app grant on the `AgentProviderClass` bounds audience, scopes, and
+subject at both ingresses. The tenant's `AgentApp` can only narrow that grant;
+an `AgentRun` uses a separate namespace grant. A subject prefix delegates trust
+to the app to verify the user's consent; AEI does not see a user proof itself.
+Signed credentials include the run's namespace and app so downstream verifiers
+can reject tokens from another origin even when they share a signing key.
+
 - **Push** (default): the token rides the dispatch and is injected (env / message
   metadata).
 - **Pull** (`PullsCredential()`): the dispatch carries a **single-use, run-bound

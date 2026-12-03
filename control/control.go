@@ -57,6 +57,16 @@ type CredentialSource interface {
 	Vend(ctx context.Context, runID, subject, provider string) (VendedCredential, error)
 }
 
+// ClaimsCredentialSource authorizes vending with the verified run identity.
+// A run with either RunSpec.App or AppNamespace set is a tenant run, even when
+// a direct caller sets those fields only for attribution. Such runs require this
+// interface and a nonempty audience; legacy Vend remains available without an
+// app or namespace origin.
+type ClaimsCredentialSource interface {
+	CredentialSource
+	VendForClaims(ctx context.Context, claims Claims, provider string) (VendedCredential, error)
+}
+
 // VendedCredential is a short-lived downstream credential returned by a
 // CredentialSource.
 type VendedCredential struct {
@@ -154,10 +164,12 @@ type Config struct {
 	// Authority mints and verifies run credentials. Optional: nil uses a built-in
 	// HMAC authority keyed by Secret. Supply one to replace the reference token
 	// with an asymmetric, audience-bound credential (the mint/verify seam).
-	Authority   TokenAuthority
-	Credentials CredentialSource // optional: serves POST /vend
-	TokenTTL    time.Duration    // run credential lifetime; default 15m
-	TicketTTL   time.Duration    // redemption ticket lifetime; default 5m
+	Authority TokenAuthority
+	// Credentials serves POST /vend. Runs with App or AppNamespace set require a
+	// ClaimsCredentialSource so it can authorize origin, audience, scopes and subject.
+	Credentials CredentialSource
+	TokenTTL    time.Duration // run credential lifetime; default 15m
+	TicketTTL   time.Duration // redemption ticket lifetime; default 5m
 	// Logger records run outcomes: a failed run is logged at Warn. Optional — nil
 	// uses slog.Default(), so a dispatch failure is never silent even unconfigured
 	// (the data-plane path keeps no per-run object, only GET /runs/{id}).
@@ -1335,6 +1347,8 @@ type Claims struct {
 	Scopes    []string `json:"scp,omitempty"`
 	Audience  string   `json:"aud,omitempty"`
 	ActorHost string   `json:"actor_host,omitempty"`
+	Namespace string   `json:"namespace,omitempty"`
+	App       string   `json:"app,omitempty"`
 	Exp       int64    `json:"exp"` // unix seconds
 }
 
@@ -1362,11 +1376,13 @@ func (p *Plane) mint(launcher aei.Launcher, spec aei.RunSpec) (aei.Credential, e
 // claims are the run credential's payload for spec.
 func (p *Plane) claims(spec aei.RunSpec) Claims {
 	return Claims{
-		RunID:    spec.ID,
-		Subject:  spec.Identity.Subject,
-		Scopes:   spec.Identity.Scopes,
-		Audience: spec.Identity.Audience,
-		Exp:      p.now().Add(p.tokenTTL).Unix(),
+		RunID:     spec.ID,
+		Subject:   spec.Identity.Subject,
+		Scopes:    spec.Identity.Scopes,
+		Audience:  spec.Identity.Audience,
+		Namespace: spec.AppNamespace,
+		App:       spec.App,
+		Exp:       p.now().Add(p.tokenTTL).Unix(),
 	}
 }
 
@@ -1690,7 +1706,22 @@ func (p *Plane) handleVend(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, "bad request", http.StatusBadRequest)
 		return
 	}
-	cred, err := p.creds.Vend(r.Context(), claims.RunID, claims.Subject, body.Provider)
+	tenant := claims.Namespace != "" || claims.App != ""
+	if tenant && claims.Audience == "" {
+		http.Error(w, "workload audience required for vending", http.StatusForbidden)
+		return
+	}
+	var cred VendedCredential
+	var err error
+	if source, ok := p.creds.(ClaimsCredentialSource); ok {
+		cred, err = source.VendForClaims(r.Context(), claims, body.Provider)
+	} else {
+		if tenant {
+			http.Error(w, "origin-aware credential source required", http.StatusForbidden)
+			return
+		}
+		cred, err = p.creds.Vend(r.Context(), claims.RunID, claims.Subject, body.Provider)
+	}
 	if err != nil {
 		if errors.Is(err, ErrNoCredential) {
 			http.Error(w, "no credential", http.StatusNotFound)

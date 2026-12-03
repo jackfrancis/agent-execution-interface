@@ -18,7 +18,6 @@ spec:
   taskRef: prompt://hello
   parameters:
     prompt: "Say hello"
-  identity:
-    subject: "user:1"
-    scopes: ["model:invoke"]
+  # The busybox placeholder needs no delegated identity; configure an admin
+  # class grant before requesting an audience/subject/scopes in a real run.
   timeoutSeconds: 300

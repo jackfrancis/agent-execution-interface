@@ -36,8 +36,8 @@ type AgentAppSpec struct {
 }
 
 // AgentAppIdentity is the ceiling on what a run of this app may be granted — least
-// privilege, enforced at dispatch (the minted credential is
-// requested ∩ MaxScopes, bound to Audience).
+// privilege, enforced at dispatch in addition to the admin class grant (the
+// minted credential is requested ∩ MaxScopes, bound to Audience).
 type AgentAppIdentity struct {
 	// Audience the minted run credentials are bound to. The app fixes it; a
 	// dispatch request cannot widen it.

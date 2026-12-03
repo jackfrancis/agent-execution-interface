@@ -63,6 +63,7 @@ func newIsolationServer(t *testing.T, className, defaultIso string, caps ...stri
 			Provider:              "test-isolation",
 			DefaultIsolationClass: defaultIso,
 			Capabilities:          caps,
+			IdentityGrants:        []aeiv1.IdentityGrant{{Namespace: "team", App: "pyfer", Audiences: []string{"pyfer-agent"}, Subjects: []string{""}}},
 		},
 	}
 	c := fake.NewClientBuilder().WithScheme(scheme).WithObjects(app, class).Build()

@@ -243,7 +243,7 @@ POST {broker}/vend
 Authorization: Bearer <run credential>
 Content-Type: application/json
 
-{ "provider": "github", "audience": "…", "scopes": ["repo:read"] }
+{ "provider": "github" }
 ```
 
 ```jsonc
@@ -251,8 +251,15 @@ Content-Type: application/json
 { "credential": "<bearer>", "token_type": "Bearer", "expires_in": 300 }
 ```
 
-- The broker mints/fetches a credential whose authority is
-  `run authority ∩ provider-class policy`, short-TTL and scoped to **this run**.
+- The reference controller does not configure vending (`501`). An operator
+  enabling it for tenant runs supplies a `ClaimsCredentialSource` that checks
+  the verified namespace/app, **nonempty audience**, scopes, subject and
+  requested provider before issuing a short-lived credential. A tenant token
+  with no audience cannot vend, though it can still complete its run. Legacy
+  `CredentialSource.Vend` remains available to direct plane callers with both
+  `RunSpec.App` and `RunSpec.AppNamespace` empty; setting either for attribution
+  also requires a nonempty audience and claims-aware source for vending.
+  Audience and scopes come from signed run claims, not from this request body.
 - Any long-lived secret (an OAuth **refresh** token, a root key) stays
   **server-side**; only a short-lived access credential crosses the wire.
 - The runtime holds it in memory for the run only and MUST NOT log or persist it

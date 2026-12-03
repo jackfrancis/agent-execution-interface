@@ -89,6 +89,26 @@ func TestTokenRoundTripTamperExpire(t *testing.T) {
 	}
 }
 
+func TestRunCredentialCarriesOrigin(t *testing.T) {
+	p := New(Config{Secret: []byte("k")})
+	for _, tc := range []struct{ app, namespace string }{
+		{"pyfer", "team"},
+		{"", "team"}, // declarative AgentRun
+	} {
+		tok, err := p.mintToken(p.claims(aei.RunSpec{
+			ID: "run-1", App: tc.app, AppNamespace: tc.namespace,
+			Identity: aei.IdentityRequest{Audience: "pyfer-agent"},
+		}))
+		if err != nil {
+			t.Fatal(err)
+		}
+		claims, ok := p.verifyToken(tok)
+		if !ok || claims.Namespace != tc.namespace || claims.App != tc.app {
+			t.Fatalf("credential origin = %+v, want namespace=%q app=%q", claims, tc.namespace, tc.app)
+		}
+	}
+}
+
 // The asymmetric authority: the plane mints with the private key, and a
 // verify-only tier holding ONLY the public key verifies the same wire format
 // (base64url(json).base64url(ed25519-sig)) without the plane and without a shared
@@ -287,7 +307,9 @@ func TestActorBoundTicketAttestsRunAndActor(t *testing.T) {
 		fakeAsync: &fakeAsync{dispatched: make(chan aei.Credential, 1)}, target: "gofer.aei.actors.example",
 	}
 	p := New(Config{Secret: []byte("k")})
-	if _, err := p.Submit(context.Background(), launcher, aei.RunSpec{ID: "run-bound", Deadline: 2 * time.Second}); err != nil {
+	if _, err := p.Submit(context.Background(), launcher, aei.RunSpec{
+		ID: "run-bound", App: "gofer", AppNamespace: "team", Deadline: 2 * time.Second,
+	}); err != nil {
 		t.Fatal(err)
 	}
 	var ticket aei.Credential
@@ -316,7 +338,8 @@ func TestActorBoundTicketAttestsRunAndActor(t *testing.T) {
 	}
 	claims, ok := p.verifyToken(out.Credential)
 	if !ok || out.RunID != "run-bound" || out.ActorHost != launcher.target ||
-		claims.RunID != out.RunID || claims.ActorHost != out.ActorHost {
+		claims.RunID != out.RunID || claims.ActorHost != out.ActorHost ||
+		claims.Namespace != "team" || claims.App != "gofer" {
 		t.Fatalf("ticket attestation = %+v, claims = %+v, verified = %v", out, claims, ok)
 	}
 }
@@ -389,6 +412,80 @@ func TestVendUsesSource(t *testing.T) {
 	// Unauthorized without a bearer.
 	if resp := post(t, srv.URL+"/aei/v1alpha1/vend", "", map[string]string{"provider": "github"}); resp.StatusCode != http.StatusUnauthorized {
 		t.Errorf("no-bearer status = %d, want 401", resp.StatusCode)
+	}
+}
+
+type claimsAwareSource struct {
+	calls, legacyCalls int
+	last               Claims
+}
+
+func (s *claimsAwareSource) Vend(_ context.Context, _, _, _ string) (VendedCredential, error) {
+	s.legacyCalls++
+	return VendedCredential{}, nil
+}
+
+func (s *claimsAwareSource) VendForClaims(_ context.Context, claims Claims, provider string) (VendedCredential, error) {
+	s.calls++
+	s.last = claims
+	if provider != "github" {
+		return VendedCredential{}, ErrNoCredential
+	}
+	return VendedCredential{Value: "authorized", ExpiresIn: 300}, nil
+}
+
+type legacyTrackingSource struct{ calls int }
+
+func (s *legacyTrackingSource) Vend(_ context.Context, _, _, _ string) (VendedCredential, error) {
+	s.calls++
+	return VendedCredential{Value: "legacy", ExpiresIn: 300}, nil
+}
+
+func TestTenantVendRequiresClaimsAwareSource(t *testing.T) {
+	source := &claimsAwareSource{}
+	p := New(Config{Secret: []byte("k"), Credentials: source})
+	srv := httptest.NewServer(p.Handler())
+	defer srv.Close()
+	vendStatus := func(baseURL, token string) int {
+		resp := post(t, baseURL+"/aei/v1alpha1/vend", token, map[string]string{"provider": "github"})
+		defer resp.Body.Close()
+		return resp.StatusCode
+	}
+
+	lifecycle := mustMint(t, p, &fakeWatch{}, aei.RunSpec{ID: "lifecycle", AppNamespace: "team", App: "hello"})
+	if status := vendStatus(srv.URL, lifecycle.Value); status != http.StatusForbidden || source.calls != 0 || source.legacyCalls != 0 {
+		t.Fatalf("lifecycle token reached vending source: status=%d, calls=%d/%d", status, source.calls, source.legacyCalls)
+	}
+	completed := post(t, srv.URL+"/aei/v1alpha1/complete", lifecycle.Value, map[string]string{"run_id": "lifecycle"})
+	defer completed.Body.Close()
+	if completed.StatusCode != http.StatusAccepted || source.calls != 0 || source.legacyCalls != 0 {
+		t.Fatalf("lifecycle completion = %d, source calls=%d/%d; want 202 without vending", completed.StatusCode, source.calls, source.legacyCalls)
+	}
+
+	spec := aei.RunSpec{
+		ID: "workload", AppNamespace: "team", App: "hello",
+		Identity: aei.IdentityRequest{Audience: "hello-agent", Scopes: []string{"model:invoke"}},
+	}
+	workload := mustMint(t, p, &fakeWatch{}, spec)
+	if status := vendStatus(srv.URL, workload.Value); status != http.StatusOK {
+		t.Fatalf("granted workload vend = %d, want 200", status)
+	}
+	if source.calls != 1 || source.legacyCalls != 0 || source.last.Namespace != "team" || source.last.App != "hello" ||
+		source.last.Audience != "hello-agent" || len(source.last.Scopes) != 1 || source.last.Scopes[0] != "model:invoke" || source.last.Subject != "" {
+		t.Fatalf("source did not receive verified workload claims: calls=%d/%d, claims=%+v", source.calls, source.legacyCalls, source.last)
+	}
+
+	legacy := &legacyTrackingSource{}
+	legacyPlane := New(Config{Secret: []byte("k"), Credentials: legacy})
+	legacyServer := httptest.NewServer(legacyPlane.Handler())
+	defer legacyServer.Close()
+	legacyToken := mustMint(t, legacyPlane, &fakeWatch{}, spec)
+	if status := vendStatus(legacyServer.URL, legacyToken.Value); status != http.StatusForbidden || legacy.calls != 0 {
+		t.Fatalf("legacy source accepted tenant token: status=%d, calls=%d", status, legacy.calls)
+	}
+	legacyDirect := mustMint(t, legacyPlane, &fakeWatch{}, aei.RunSpec{ID: "direct", Identity: aei.IdentityRequest{Subject: "user:1"}})
+	if status := vendStatus(legacyServer.URL, legacyDirect.Value); status != http.StatusOK || legacy.calls != 1 {
+		t.Fatalf("legacy direct vending broke: status=%d, calls=%d", status, legacy.calls)
 	}
 }
 
