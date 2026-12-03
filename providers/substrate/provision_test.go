@@ -343,13 +343,24 @@ func TestEnsureRejectsConflictingActorTemplate(t *testing.T) {
 		{"wrong snapshot location", "snapshotsConfig.location", func(t *testing.T, tmpl *unstructured.Unstructured) {
 			set(t, tmpl, "gs://other/snapshot/", "spec", "snapshotsConfig", "location")
 		}},
+		{"wrong pause snapshot mode", "snapshotsConfig", func(t *testing.T, tmpl *unstructured.Unstructured) {
+			set(t, tmpl, "Data", "spec", "snapshotsConfig", "onPause")
+		}},
+		{"wrong commit snapshot mode", "snapshotsConfig", func(t *testing.T, tmpl *unstructured.Unstructured) {
+			set(t, tmpl, "Data", "spec", "snapshotsConfig", "onCommit")
+		}},
 		{"wrong worker pool", "workerSelector", func(t *testing.T, tmpl *unstructured.Unstructured) {
 			set(t, tmpl, "other-pool", "spec", "workerSelector", "matchLabels", workerPoolLabel)
 		}},
 		{"wrong command", "command", func(t *testing.T, tmpl *unstructured.Unstructured) {
 			editTemplateContainer(t, tmpl, func(c map[string]any) { c["command"] = []any{"/other"} })
 		}},
-		{"wrong serve address", "AEI environment", func(t *testing.T, tmpl *unstructured.Unstructured) {
+		{"wrong readyz path", "readyz", func(t *testing.T, tmpl *unstructured.Unstructured) {
+			editTemplateContainer(t, tmpl, func(c map[string]any) {
+				c["readyz"].(map[string]any)["httpGet"].(map[string]any)["path"] = "/healthz"
+			})
+		}},
+		{"wrong serve address", "container environment", func(t *testing.T, tmpl *unstructured.Unstructured) {
 			editTemplateContainer(t, tmpl, func(c map[string]any) {
 				for _, entry := range c["env"].([]any) {
 					e := entry.(map[string]any)
@@ -361,9 +372,14 @@ func TestEnsureRejectsConflictingActorTemplate(t *testing.T) {
 				t.Fatal("template has no AEI_SERVE_ADDR")
 			})
 		}},
-		{"stale concurrency cap", "AEI environment", func(t *testing.T, tmpl *unstructured.Unstructured) {
+		{"stale concurrency cap", "container environment", func(t *testing.T, tmpl *unstructured.Unstructured) {
 			editTemplateContainer(t, tmpl, func(c map[string]any) {
 				c["env"] = append(c["env"].([]any), map[string]any{"name": "AEI_MAX_CONCURRENT_RUNS", "value": "99"})
+			})
+		}},
+		{"unexpected proxy", "container environment", func(t *testing.T, tmpl *unstructured.Unstructured) {
+			editTemplateContainer(t, tmpl, func(c map[string]any) {
+				c["env"] = append(c["env"].([]any), map[string]any{"name": "HTTPS_PROXY", "value": "http://proxy.example"})
 			})
 		}},
 	} {

@@ -4,7 +4,6 @@ import (
 	"context"
 	"fmt"
 	"log/slog"
-	"maps"
 	"reflect"
 	"slices"
 	"strings"
@@ -314,6 +313,11 @@ func verifyExistingTemplate(gvr schema.GroupVersionResource, existing, desired *
 			return fmt.Errorf("ActorTemplate %s/%s has different %s", desired.GetNamespace(), desired.GetName(), strings.Join(path[1:], "."))
 		}
 	}
+	wantSnapshots, wantFound, wantErr := unstructured.NestedMap(desired.Object, "spec", "snapshotsConfig")
+	gotSnapshots, gotFound, gotErr := unstructured.NestedMap(existing.Object, "spec", "snapshotsConfig")
+	if wantErr != nil || gotErr != nil || !wantFound || !gotFound || !reflect.DeepEqual(gotSnapshots, wantSnapshots) {
+		return fmt.Errorf("ActorTemplate %s/%s has different snapshotsConfig", desired.GetNamespace(), desired.GetName())
+	}
 	wantSelector, wantFound, wantErr := unstructured.NestedMap(desired.Object, "spec", "workerSelector")
 	gotSelector, gotFound, gotErr := unstructured.NestedMap(existing.Object, "spec", "workerSelector")
 	if wantErr != nil || gotErr != nil || !wantFound || !gotFound || !reflect.DeepEqual(gotSelector, wantSelector) {
@@ -337,51 +341,17 @@ func verifyExistingTemplate(gvr schema.GroupVersionResource, existing, desired *
 	if wantErr != nil || gotErr != nil || !slices.Equal(gotCommand, wantCommand) {
 		return fmt.Errorf("ActorTemplate %s/%s has a different command", desired.GetNamespace(), desired.GetName())
 	}
-	wantEnv, err := aeiEnvironment(want)
-	if err != nil {
-		return fmt.Errorf("ActorTemplate %s/%s desired environment: %w", desired.GetNamespace(), desired.GetName(), err)
+	wantReady, wantFound, wantErr := unstructured.NestedMap(want, "readyz")
+	gotReady, gotFound, gotErr := unstructured.NestedMap(got, "readyz")
+	if wantErr != nil || gotErr != nil || !wantFound || !gotFound || !reflect.DeepEqual(gotReady, wantReady) {
+		return fmt.Errorf("ActorTemplate %s/%s has a different readyz", desired.GetNamespace(), desired.GetName())
 	}
-	gotEnv, err := aeiEnvironment(got)
-	if err != nil {
-		return fmt.Errorf("ActorTemplate %s/%s existing environment: %w", desired.GetNamespace(), desired.GetName(), err)
-	}
-	if !maps.Equal(gotEnv, wantEnv) {
-		return fmt.Errorf("ActorTemplate %s/%s has a different AEI environment", desired.GetNamespace(), desired.GetName())
+	wantEnv, wantFound, wantErr := unstructured.NestedSlice(want, "env")
+	gotEnv, gotFound, gotErr := unstructured.NestedSlice(got, "env")
+	if wantErr != nil || gotErr != nil || !wantFound || !gotFound || !reflect.DeepEqual(gotEnv, wantEnv) {
+		return fmt.Errorf("ActorTemplate %s/%s has a different container environment", desired.GetNamespace(), desired.GetName())
 	}
 	return nil
-}
-
-func aeiEnvironment(container map[string]any) (map[string]string, error) {
-	entries, found, err := unstructured.NestedSlice(container, "env")
-	if err != nil {
-		return nil, fmt.Errorf("invalid container env: %w", err)
-	}
-	if !found {
-		return nil, fmt.Errorf("missing container env")
-	}
-	env := map[string]string{}
-	for _, entry := range entries {
-		m, ok := entry.(map[string]any)
-		if !ok {
-			return nil, fmt.Errorf("invalid container env entry")
-		}
-		name, ok := m["name"].(string)
-		if !ok || name == "" {
-			return nil, fmt.Errorf("invalid container env name")
-		}
-		if !strings.HasPrefix(name, "AEI_") {
-			continue
-		}
-		value, ok := m["value"].(string)
-		if !ok {
-			return nil, fmt.Errorf("invalid value for %s", name)
-		}
-		if _, duplicate := env[name]; duplicate {
-			return nil, fmt.Errorf("duplicate %s", name)
-		}
-		env[name] = value
-	}
-	return env, nil
 }
 
 // warn logs at Warn with the provider tag, falling back to the default logger.

@@ -31,7 +31,7 @@ spec:
     # sharing this class never collide. Empty ⇒ AEI will not auto-create the actor.
     snapshotLocation: ""            # e.g. gs://ate-snapshots/  (gs:// routes to in-cluster rustfs on kind)
     # The substrate ateom (gVisor) image. Set it and AEI creates the WorkerPool too;
-    # leave empty and the admin provides a pool labeled aei.dev/worker-pool=<workerPool>.
+    # leave empty and the admin provides a pool labeled ate.dev/worker-pool=<workerPool>.
     ateomImage: ""
     templateNamespace: aei-actors   # k8s namespace holding the ActorTemplate + WorkerPool
     sandboxClass: gvisor            # gvisor | microvm
