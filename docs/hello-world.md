@@ -285,6 +285,19 @@ snapshot, and restart the controller to clear its cached launcher/ensure state
 before re-provisioning. An `actorHost` override is provisioned out of band, so
 its replacement must also be created by the operator.
 
+For AEI-managed durable actors, the controller verifies ate-api's TLS certificate
+before sending its ServiceAccount bearer. The default trusts ate's live
+`servicedns.podcert.ate.dev/identity` ClusterTrustBundles (including the
+`v1beta1` API on older supported clusters); apply the optional
+`controller/config/rbac/agent-substrate.yaml` before upgrading the controller and
+ensure ate's podcertcontroller has published a live bundle. If ate-api uses a
+different CA or DNS name, mount its PEM CA into the controller and set the
+administrator-owned class parameters `ateApiCAFile` and `ateApiServerName`.
+Trust roots are reloaded for each new TLS handshake, including reconnects after
+CA rotation; a connection already established remains open until it reconnects.
+Provisioning fails closed when trust is unavailable; existing installations
+using unverified pod certificates need this trust setup before the upgrade.
+
 ### agentgateway — the model egress (optional)
 
 Neither substrate lets the runtime hold a *standing* model key; how it reaches the
