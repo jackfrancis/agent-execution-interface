@@ -62,7 +62,9 @@ Pod Sandboxing pool:
 | Authorized IP ranges (`AKS_API_AUTHORIZED_IP_RANGES`) | every run, when set | about 2 minutes. A range from an IP-echo site locked out a machine whose secure-access client tunnels Azure traffic (the API server saw another address); `az aks command invoke` still worked |
 
 Changed after that test, in review, and so far checked only with a stubbed az and
-kubectl and `AKS_DRY_RUN` (not yet on a live cluster):
+kubectl and `AKS_DRY_RUN` (not yet on a live cluster). `make test-aks` runs the
+offline regression tests ([cluster_test.sh](cluster_test.sh)) for the delete, role
+and KMS decisions below:
 
 - KMS encrypts a Secret only when it is written. So when create-aks turns KMS on (now
   after the kubeconfig works, not before), it first records `state=pending` in the
@@ -106,7 +108,11 @@ kubectl and `AKS_DRY_RUN` (not yet on a live cluster):
   used before moving to another key, though its older Secrets may still need that
   vault's key. So create-aks records on each vault every cluster it gives the vault to
   (tag `aei-kms-clusters`), and `delete-aks` keeps a vault whose record names any
-  cluster that stays (or names none at all). When the whole group would go and a
+  cluster that stays (or names none at all). An existing vault with no record, reused
+  by a cluster, is recorded as `*` (shared, users unknown), never as that cluster
+  alone. A failed listing of the group's vaults stops the delete (az lists them with
+  `--resource-type vault`; without it, az 2.93 answers a listing error with an empty
+  list). When the whole group would go and a
   cluster outside it uses, or is recorded on, a vault or identity in it, `delete-aks`
   deletes nothing. A cluster given a vault by hand, and since moved off it, cannot be
   seen; neither can clusters in other subscriptions.

@@ -461,9 +461,18 @@ kms_record_user() {
 	users="$(az keyvault show --subscription "${SUB}" -g "${AKS_RESOURCE_GROUP}" -n "$1" --query "tags.\"${KV_USERS_TAG}\" || ''" -o tsv)" \
 		|| die "could not read which clusters use Key Vault '$1'; KMS was left as it is"
 	case " ${users} " in *" ${entry} "*|" * ") return 0 ;; esac
-	new="${users:+${users} }${entry}"
-	[ "${#new}" -le 256 ] || new="*"
-	echo "    recording on the vault that cluster '${AKS_CLUSTER}' uses it (tag ${KV_USERS_TAG})"
+	if [ -z "${users}" ]; then
+		# A vault create-aks creates records its first cluster as it is created, so an
+		# existing one with no record has users nobody wrote down (one made before the
+		# record existed, or by hand). Recording only this cluster would make it look
+		# safe to delete with this cluster; "*" keeps it "used by others" for good.
+		new="*"
+		echo "    the vault does not record which clusters used it before; recording it as shared (tag ${KV_USERS_TAG}=*)"
+	else
+		new="${users} ${entry}"
+		[ "${#new}" -le 256 ] || new="*"
+		echo "    recording on the vault that cluster '${AKS_CLUSTER}' uses it (tag ${KV_USERS_TAG})"
+	fi
 	run az tag update --subscription "${SUB}" --resource-id "$2" --operation Merge --tags "${KV_USERS_TAG}=${new}" --output none
 }
 
@@ -1350,7 +1359,9 @@ delete() {
 		local users entry vname vusers
 		entry="$(kv_user_entry)"
 		if [ -n "${own_group}" ]; then
-			users="$(az keyvault list --subscription "${SUB}" -g "${AKS_RESOURCE_GROUP}" \
+			# --resource-type vault: without it, az (2.93) lists vaults and managed HSMs
+			# together and turns any listing error into an empty, successful answer.
+			users="$(az keyvault list --subscription "${SUB}" -g "${AKS_RESOURCE_GROUP}" --resource-type vault \
 				--query "[].join(' ', [name, tags.\"${KV_USERS_TAG}\" || ''])" -o tsv)" \
 				|| die "could not list the Key Vaults in '${AKS_RESOURCE_GROUP}'; nothing was deleted"
 			while read -r vname vusers; do
@@ -1429,7 +1440,7 @@ delete() {
 	# for its retention period; create-aks recovers it if run again in that time.
 	local vaults=""
 	if [ -n "${own_group}" ]; then
-		dry || vaults="$(az keyvault list --subscription "${SUB}" -g "${AKS_RESOURCE_GROUP}" \
+		dry || vaults="$(az keyvault list --subscription "${SUB}" -g "${AKS_RESOURCE_GROUP}" --resource-type vault \
 			--query "[?tags.\"${OWNER_TAG_KEY}\"=='${OWNER_TAG_VALUE}'].name" -o tsv 2>/dev/null | tr '\n' ' ' || true)"
 	elif [ -n "${own_kv}" ]; then
 		vaults="${kv} "
@@ -1503,8 +1514,12 @@ delete() {
 	say "deleted${AKS_DRY_RUN:+ (dry run: nothing was deleted)}"
 }
 
-case "${1:-}" in
-	create) create ;;
-	delete) delete ;;
-	*) echo "usage: $0 create|delete   (settings are AKS_* environment variables; see the header)" >&2; exit 2 ;;
-esac
+# Run as a command (make create-aks / delete-aks). Sourced (hack/aks/cluster_test.sh),
+# it only defines the functions.
+if [ "${BASH_SOURCE[0]}" = "$0" ]; then
+	case "${1:-}" in
+		create) create ;;
+		delete) delete ;;
+		*) echo "usage: $0 create|delete   (settings are AKS_* environment variables; see the header)" >&2; exit 2 ;;
+	esac
+fi

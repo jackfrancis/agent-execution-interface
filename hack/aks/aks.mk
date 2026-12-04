@@ -46,3 +46,7 @@ create-aks: ## create/reuse an AKS cluster that satisfies AEI (Kata pool + regis
 .PHONY: delete-aks
 delete-aks: ## delete what create-aks made; prints the plan and stops unless AKS_CONFIRM_DELETE=<resource group>
 	@hack/aks/cluster.sh delete
+
+.PHONY: test-aks
+test-aks: ## offline tests of hack/aks/cluster.sh's delete, role and KMS decisions (stubbed az; nothing reaches Azure)
+	@bash hack/aks/cluster_test.sh
