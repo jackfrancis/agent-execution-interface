@@ -72,9 +72,13 @@ kubectl and `AKS_DRY_RUN` (not yet on a live cluster):
   rewritten with a raw GET and a raw PUT of the same object (`kubectl get --raw` into
   `kubectl replace --raw`), which keeps its `last-applied-configuration` annotation as
   it is (plain `kubectl replace` regenerates it) and keeps the resourceVersion check.
-  This needs read and update on Secrets in every namespace. On a cluster whose KMS was
-  turned on some other way, create-aks rewrites nothing unless
-  `AKS_KMS_REWRITE_SECRETS=true`.
+  This needs read and update on Secrets in every namespace. A failed write keeps the
+  rewrite `pending` unless a read of its own shows that Secret was deleted meanwhile. A
+  `pending` rewrite is resumed on its own only for the key it was recorded with. On a
+  cluster whose KMS was turned on some other way, create-aks rewrites nothing unless
+  `AKS_KMS_REWRITE_SECRETS=true`. If the ConfigMap cannot be read (no access to
+  kube-system), a run that asked for no KMS work says so and goes on; one with
+  `AKS_KMS=true` or `AKS_KMS_REWRITE_SECRETS=true` stops.
 - A window that already matches the `AKS_MAINTENANCE_*` settings is left alone.
   `az aks maintenanceconfiguration update` rebuilds the whole window from what it is
   given, so a window that differs keeps its effective date (`startDate`, passed as
@@ -97,10 +101,15 @@ kubectl and `AKS_DRY_RUN` (not yet on a live cluster):
   setting a tier on a Premium cluster: entering or leaving Premium also changes the
   support plan, which create-aks does not manage.
 - `delete-aks` checks every cluster in the subscription that the delete leaves in
-  place. It keeps the Key Vault and the identity, even when create-aks made them, while
-  any such cluster uses them. When the whole group would go and a cluster outside it
-  uses a vault or identity in it, it deletes nothing. Clusters in other subscriptions
-  are not seen.
+  place, and keeps the Key Vault and the identity, even when create-aks made them,
+  while any such cluster uses them. A cluster's current key does not show a vault it
+  used before moving to another key, though its older Secrets may still need that
+  vault's key. So create-aks records on each vault every cluster it gives the vault to
+  (tag `aei-kms-clusters`), and `delete-aks` keeps a vault whose record names any
+  cluster that stays (or names none at all). When the whole group would go and a
+  cluster outside it uses, or is recorded on, a vault or identity in it, `delete-aks`
+  deletes nothing. A cluster given a vault by hand, and since moved off it, cannot be
+  seen; neither can clusters in other subscriptions.
 - az's warnings and errors are kept apart from the values passed on (the KMS key id,
   each Secret's JSON).
 

@@ -447,6 +447,26 @@ ip_tag()      { az network public-ip show --subscription "${SUB}" -g "${AKS_RESO
 identity_tag() { az identity show --subscription "${SUB}" -g "${AKS_RESOURCE_GROUP}" -n "$1" --query "tags.\"${OWNER_TAG_KEY}\"" -o tsv 2>/dev/null || true; }
 kv_tag()      { az keyvault show --subscription "${SUB}" -g "${AKS_RESOURCE_GROUP}" -n "$1" --query "tags.\"${OWNER_TAG_KEY}\"" -o tsv 2>/dev/null || true; }
 
+# KV_USERS_TAG on a Key Vault create-aks uses for KMS lists every cluster it gave
+# the vault to ("<group>/<cluster>", lower case, space-separated; "*" once that no
+# longer fits in a tag). A cluster that later moves to a key elsewhere still needs
+# this vault's key for the Secrets written under it until they are rewritten, and
+# its current key id no longer shows that, so delete-aks goes by this list.
+KV_USERS_TAG=aei-kms-clusters
+kv_user_entry() { lower "${AKS_RESOURCE_GROUP}/${AKS_CLUSTER}"; }
+kms_record_user() {
+	dry && return 0
+	local users entry new
+	entry="$(kv_user_entry)"
+	users="$(az keyvault show --subscription "${SUB}" -g "${AKS_RESOURCE_GROUP}" -n "$1" --query "tags.\"${KV_USERS_TAG}\" || ''" -o tsv)" \
+		|| die "could not read which clusters use Key Vault '$1'; KMS was left as it is"
+	case " ${users} " in *" ${entry} "*|" * ") return 0 ;; esac
+	new="${users:+${users} }${entry}"
+	[ "${#new}" -le 256 ] || new="*"
+	echo "    recording on the vault that cluster '${AKS_CLUSTER}' uses it (tag ${KV_USERS_TAG})"
+	run az tag update --subscription "${SUB}" --resource-id "$2" --operation Merge --tags "${KV_USERS_TAG}=${new}" --output none
+}
+
 # azure_has runs an `az ... show` and answers only what Azure confirms: the resource
 # is there (exit 0), or Azure reports it missing (exit 3: ResourceNotFound, or
 # ResourceGroupNotFound). Any other failure (throttling, a 5xx, the network) stops
@@ -603,11 +623,12 @@ kms() {
 		else
 			run az keyvault create --subscription "${SUB}" --resource-group "${AKS_RESOURCE_GROUP}" --name "${kv}" \
 				--location "${AKS_LOCATION}" --enable-rbac-authorization true --retention-days "${AKS_KMS_RETENTION_DAYS}" \
-				--tags "${OWNER_TAG}" --output none
+				--tags "${OWNER_TAG}" "${KV_USERS_TAG}=$(kv_user_entry)" --output none
 		fi
 	fi
 	local kv_id="<key vault id>" kid="<key id>" principal
 	dry || kv_id="$(az keyvault show --subscription "${SUB}" -g "${AKS_RESOURCE_GROUP}" -n "${kv}" --query id -o tsv)"
+	kms_record_user "${kv}" "${kv_id}"
 	principal="$(cluster_principal)" || die "could not read the identity of cluster '${AKS_CLUSTER}'; KMS was left as it is"
 	creator_identity
 	# Creating a key in an RBAC vault needs a data-plane role, which an owner of the
@@ -691,23 +712,42 @@ kms_migrate() {
 		kms_mark done "<key id>"
 		return 0
 	fi
-	local kid state="" marked="" out rc=0
+	local kid state="" marked="" out rc=0 err requested=""
+	# Asked for KMS work explicitly: failing to check is then an error, not a note.
+	[ "${AKS_KMS}" != true ] && [ "${AKS_KMS_REWRITE_SECRETS}" != true ] || requested=1
 	kid="$(az aks show --subscription "${SUB}" -g "${AKS_RESOURCE_GROUP}" -n "${AKS_CLUSTER}" \
 		--query "securityProfile.azureKeyVaultKms.enabled == \`true\` && securityProfile.azureKeyVaultKms.keyId || ''" -o tsv)" \
 		|| die "could not read the KMS key of cluster '${AKS_CLUSTER}', to tell whether its Secrets need rewriting; re-run create-aks"
 	[ -n "${kid}" ] || return 0
-	out="$(kc get configmap -n kube-system "${KMS_MARKER}" -o jsonpath='{.data.state} {.data.keyId}' 2>&1)" || rc=$?
+	# The marker is read from stdout alone (kubectl's warnings go elsewhere), and
+	# --ignore-not-found makes an absent marker an empty answer, not an error to parse.
+	err="$(mktemp "${TMPDIR:-/tmp}/aei-kms.XXXXXX")"
+	out="$(kc get configmap -n kube-system "${KMS_MARKER}" --ignore-not-found -o jsonpath='{.data.state} {.data.keyId}' 2>"${err}")" || rc=$?
 	if [ "${rc}" != 0 ]; then
-		case "${out}" in
-			*NotFound*) out="" ;;
-			*) printf '%s\n' "${out}" >&2; die "could not read ConfigMap kube-system/${KMS_MARKER}; re-run create-aks" ;;
-		esac
+		sed 's/^/    /' "${err}" >&2
+		rm -f "${err}"
+		[ -z "${requested}" ] || die "could not read ConfigMap kube-system/${KMS_MARKER}, so cannot tell whether a rewrite of the Secrets is pending (reading it needs access to kube-system)"
+		say "Secrets: could not read ConfigMap kube-system/${KMS_MARKER} (above), so whether create-aks owes them a rewrite was not checked; nothing was rewritten"
+		return 0
 	fi
-	state="${out%% *}"
-	marked="${out#* }"
+	rm -f "${err}"
+	case "${out}" in
+		""|" ") state="" ;;
+		"pending https://"*|"done https://"*) state="${out%% *}"; marked="${out#* }" ;;
+		*)
+			[ -z "${requested}" ] || die "ConfigMap kube-system/${KMS_MARKER} holds '${out}', which create-aks did not write; nothing was rewritten"
+			say "Secrets: ConfigMap kube-system/${KMS_MARKER} holds '${out}', which create-aks did not write; nothing was rewritten"
+			return 0 ;;
+	esac
 	if [ "${AKS_KMS_REWRITE_SECRETS}" != true ]; then
 		case "${state}" in
-			pending) ;;
+			pending)
+				# Resumed only for the key create-aks was turning on: another key was
+				# turned on some other way, and the rewrite is then the operator's call.
+				if [ "${marked}" != "${kid}" ]; then
+					say "Secrets: a rewrite was pending for another KMS key than the cluster now uses, so it is not resumed on its own (AKS_KMS_REWRITE_SECRETS=true rewrites them for the current key)"
+					return 0
+				fi ;;
 			done)
 				if [ "${marked}" = "${kid}" ]; then
 					say "Secrets: already rewritten for the current KMS key (ConfigMap kube-system/${KMS_MARKER})"
@@ -735,7 +775,12 @@ kms_migrate() {
 				n=$((n + 1))
 				break
 			fi
-			case "$(cat "${err}")" in *NotFound*) break ;; esac # deleted meanwhile: nothing left to rewrite
+			# Skipped only when a read of its own says this Secret is gone (deleted
+			# meanwhile): an error that merely mentions "NotFound" (an admission
+			# webhook's, say) is a failed write, and the rewrite stays pending.
+			if out="$(kc get secret -n "${ns}" "${name}" --ignore-not-found -o name 2>/dev/null)" && [ -z "${out}" ]; then
+				break
+			fi
 			if [ "${try}" = 5 ]; then
 				echo "    could not rewrite Secret ${ns}/${name}: $(head -1 "${err}" | cut -c1-200)"
 				failed=$((failed + 1))
@@ -1288,6 +1333,7 @@ delete() {
 	# be seen from here.
 	local keep_kv="" keep_identity="" users_kv="" users_identity=""
 	if ! dry && [ -n "${own_group}${own_kv}${own_identity}" ]; then
+		set -f # the lists below are split on spaces, and one may hold a literal "*"
 		local all line cid refs gone_prefix gone_id kv_l id_l group_l vaults_l v
 		all="$(az aks list --subscription "${SUB}" -o tsv --query "[].join(' ', [id,
 			securityProfile.azureKeyVaultKms.keyId || '-', join(' ', keys(identity.userAssignedIdentities || \`{}\`)),
@@ -1301,10 +1347,37 @@ delete() {
 		kv_l="$(lower "${kv}")"
 		id_l="${group_l}providers/microsoft.managedidentity/userassignedidentities/$(lower "${AKS_IDENTITY_NAME}")"
 		vaults_l=""
+		local users entry vname vusers
+		entry="$(kv_user_entry)"
 		if [ -n "${own_group}" ]; then
-			vaults_l="$(az keyvault list --subscription "${SUB}" -g "${AKS_RESOURCE_GROUP}" --query '[].name' -o tsv)" \
+			users="$(az keyvault list --subscription "${SUB}" -g "${AKS_RESOURCE_GROUP}" \
+				--query "[].join(' ', [name, tags.\"${KV_USERS_TAG}\" || ''])" -o tsv)" \
 				|| die "could not list the Key Vaults in '${AKS_RESOURCE_GROUP}'; nothing was deleted"
-			vaults_l="$(lower "${vaults_l}")"
+			while read -r vname vusers; do
+				[ -n "${vname}" ] || continue
+				vaults_l="${vaults_l} $(lower "${vname}")"
+				# A cluster outside the group that create-aks ever gave this vault to.
+				for v in ${vusers}; do
+					case "${v}" in
+						"$(lower "${AKS_RESOURCE_GROUP}")/"*) ;;
+						*) users_kv="${users_kv} ${v}" ;;
+					esac
+				done
+			done <<< "${users}"
+		elif [ -n "${own_kv}" ]; then
+			# Kept unless every cluster create-aks gave it to is the one deleted here.
+			users="$(az keyvault show --subscription "${SUB}" -g "${AKS_RESOURCE_GROUP}" -n "${kv}" \
+				--query "tags.\"${KV_USERS_TAG}\" || ''" -o tsv)" \
+				|| die "could not read which clusters use Key Vault '${kv}'; nothing was deleted"
+			if [ -z "${users}" ]; then
+				keep_kv=" unknown (the vault does not record them)"
+			else
+				for v in ${users}; do
+					[ -n "${own_cluster}" ] && [ "${v}" = "${entry}" ] && continue
+					[ "${v}" != "*" ] || v="(more than the vault's tag could list)"
+					keep_kv="${keep_kv} ${v}"
+				done
+			fi
 		fi
 		while read -r cid refs; do
 			[ -n "${cid}" ] || continue
@@ -1324,10 +1397,11 @@ delete() {
 			fi
 		done <<< "${all}"
 		if [ -n "${users_kv}${users_identity}" ]; then
-			die "cluster(s)${users_kv}${users_identity} outside resource group '${AKS_RESOURCE_GROUP}' use a Key Vault or managed identity in it, and the whole group would be deleted. Nothing was deleted."
+			die "cluster(s)${users_kv}${users_identity} outside resource group '${AKS_RESOURCE_GROUP}' use, or were given by create-aks (and may still need), a Key Vault or managed identity in it, and the whole group would be deleted. Nothing was deleted."
 		fi
 		[ -z "${keep_kv}" ] || own_kv=""
 		[ -z "${keep_identity}" ] || own_identity=""
+		set +f
 	fi
 
 	say "delete plan for resource group '${AKS_RESOURCE_GROUP}'"
@@ -1344,7 +1418,12 @@ delete() {
 		if [ -n "${own_identity}" ]; then echo "      - delete managed identity '${AKS_IDENTITY_NAME}'"
 		elif [ -n "${keep_identity}" ]; then echo "      - keep managed identity '${AKS_IDENTITY_NAME}': cluster(s)${keep_identity}, which stay, use it"; fi
 		if [ -n "${own_kv}" ]; then echo "      - delete Key Vault '${kv}'"
-		elif [ -n "${keep_kv}" ]; then echo "      - keep Key Vault '${kv}': cluster(s)${keep_kv}, which stay, encrypt their Secrets with a key in it (KMS)"; fi
+		elif [ -n "${keep_kv}" ]; then
+			echo "      - keep Key Vault '${kv}': other clusters use it, or were given it by create-aks:${keep_kv}."
+			echo "        Their Secrets may be encrypted with a key in it (KMS), even after a move to another key,"
+			echo "        until they are rewritten."
+			echo "        Once no cluster needs it: az keyvault delete --subscription ${SUB} --name ${kv}"
+		fi
 	fi
 	# A deleted Key Vault (and the KMS key in it) stays recoverable, and its name taken,
 	# for its retention period; create-aks recovers it if run again in that time.
