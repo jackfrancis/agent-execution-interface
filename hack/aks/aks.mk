@@ -17,6 +17,16 @@
 #     AKS_ENTRA_ID=true                 Microsoft Entra ID + Azure RBAC on a NEW cluster
 #                                       (some Azure Policies require it); false: off
 #     AKS_ENTRA_ADMIN_GROUPS=<ids>      Entra groups made cluster admins (default: none)
+#     AKS_DISABLE_LOCAL_ACCOUNTS=true   no static admin certificate on a NEW cluster: the
+#                                       kubeconfig signs in through kubelogin, and your az
+#                                       account gets RBAC Cluster Admin (AKS_GRANT_CREATOR_ADMIN)
+#     AKS_CILIUM=true                   Azure CNI overlay + Cilium, which enforces NetworkPolicy
+#     AKS_ENCRYPTION_AT_HOST=true       both pools (subscription feature EncryptionAtHost)
+#     AKS_SYSTEM_TRUSTED_LAUNCH=true    Secure Boot + vTPM on the system pool (never Kata)
+#     AKS_TIER=standard  AKS_IMAGE_CLEANER_HOURS=168
+#     AKS_MAINTENANCE_DAY=Sunday        weekly windows for both upgrade channels (empty: none)
+#     AKS_KMS=false                     true: Key Vault KMS for Secrets in etcd
+#     AKS_API_AUTHORIZED_IP_RANGES=     CIDRs allowed to reach the API server (default: any)
 #     AKS_KUBECONFIG=~/.kube/aei-aks-<cluster>.kubeconfig
 #     AKS_CREATE_ACR=true | AKS_ATTACH_ACR=<existing registry> | AKS_ACR_NAME=<name>
 #     AKS_PUBLIC_IP=<name> [AKS_PUBLIC_IP_DNS_LABEL=<label>]   a static public IP for an

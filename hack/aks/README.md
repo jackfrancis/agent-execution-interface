@@ -7,9 +7,13 @@ knows about Azure. `make create-aks` / `make delete-aks` ([aks.mk](aks.mk),
 
 ## Entra ID user credentials
 
-`create-aks` writes the cluster's local admin certificate. For a kubeconfig that signs
-in with your own Entra identity instead (for example on a cluster whose local accounts
-are disabled, where `create-aks` stops before changing anything), you need:
+On a cluster whose local accounts are disabled (the default for a new one,
+`AKS_DISABLE_LOCAL_ACCOUNTS`), `create-aks` writes a kubeconfig that signs in as your az
+account through kubelogin, after giving that account "Azure Kubernetes Service RBAC
+Cluster Admin" on the cluster (`AKS_GRANT_CREATOR_ADMIN`). It finds your account's
+object id in az's own access token, so it works where conditional access blocks the
+Azure CLI from Microsoft Graph. On a cluster with local accounts enabled it writes the
+local admin certificate. For a kubeconfig for someone else, or by hand, you need:
 
 - kubelogin (`az aks install-cli`, or your package manager);
 - permission to download the user kubeconfig, an Azure role on the cluster resource
@@ -30,13 +34,53 @@ Set `KUBECONFIG` on both: after fetching such a kubeconfig, Azure CLI runs
 may find nothing left to do), and kubelogin converts whatever `KUBECONFIG` names,
 which would otherwise be your own kubeconfig. The `azurecli` login signs kubectl in as
 az's active account, and works only with AKS-managed Entra ID, not the retired legacy
-integration. `create-aks` does not run these commands, and they have not been tested
-here.
+integration. These are the commands `create-aks` runs.
+
+Disabling local accounts on an existing cluster (`az aks update --disable-local-accounts`)
+does not revoke an admin certificate already issued: it kept working, as
+`system:masters`, until `az aks rotate-certs` (about 20 minutes; it replaces the
+cluster CA, so every kubeconfig must be fetched again, and restarts the nodes).
+
+## Hardening, as tested
+
+What the defaults do, and what was checked on AKS 1.36 (westus2, 2026-12) with a
+Pod Sandboxing pool:
+
+| Setting | When it applies | Checked |
+|---|---|---|
+| Azure CNI overlay + Cilium (`AKS_CILIUM`) | creation | NetworkPolicy enforced for Kata pods, ingress and egress, Kata to Kata and Kata to runc pods |
+| Encryption at host (`AKS_ENCRYPTION_AT_HOST`) | when each pool is created (no update path) | both pools, together with Kata; needs the subscription feature `Microsoft.Compute/EncryptionAtHost` |
+| Trusted Launch (`AKS_SYSTEM_TRUSTED_LAUNCH`) | system pool creation | refused on a Kata pool (`TrustedLaunchIncompatibleWithConfig`), so never set there |
+| Local accounts off (`AKS_DISABLE_LOCAL_ACCOUNTS`) | creation (an update exists; see above for what it leaves valid) | admin credentials refused; Entra sign-in through kubelogin works |
+| User-assigned control-plane identity (`AKS_IDENTITY_NAME`) | creation (a live cluster can switch, in about 6 minutes, no node replaced) | required by KMS: AKS refuses KMS with a system-assigned identity |
+| Standard tier, image cleaner | every run | about 7 minutes, no node replaced |
+| Maintenance windows (`AKS_MAINTENANCE_*`) | every run | seconds |
+| Key Vault KMS (`AKS_KMS`) | every run, once | about 7 minutes; Secrets still read and write |
+| Authorized IP ranges (`AKS_API_AUTHORIZED_IP_RANGES`) | every run, when set | about 2 minutes. A range from an IP-echo site locked out a machine whose secure-access client tunnels Azure traffic (the API server saw another address); `az aks command invoke` still worked |
+
+Also seen there, and worth knowing for AEI's runs:
+
+- With no NetworkPolicy, a Kata pod reaches the node's instance metadata endpoint
+  (169.254.169.254) and gets an ARM token for every managed identity on its node,
+  chosen by client id: the kubelet identity (AcrPull on the attached registry) and
+  the add-on identities. A NetworkPolicy blocks it, but with Cilium an `ipBlock` of
+  `0.0.0.0/0` covers only addresses outside the cluster, so a policy that should
+  allow everything else needs a separate rule for pods (`namespaceSelector: {}`).
+- AKS's own IMDS restriction (preview, `az aks update --enable-imds-restriction` with
+  the aks-preview extension; API field `networkProfile.podLinkLocalAccess`) is not
+  used: AKS refuses it while Defender for Containers' security agent extension
+  (`azuresecuritylinuxagent`) is installed, which a subscription's Defender policy
+  does on its own.
+- The wireserver (168.63.129.16) is already blocked for pods by AKS.
+- A Kata VM gets its memory from the pod's memory limit: about 470 MiB of guest
+  memory with no limit, about 975 MiB with a 1 GiB limit.
 
 ## Bicep instead of the script (prototype)
 
-[main.bicep](main.bicep) declares the same Azure resources `create-aks` creates, with
-the same defaults:
+[main.bicep](main.bicep) declares the Azure resources `create-aks` created before the
+hardening above, with the defaults it had then; it has none of that hardening yet
+(no Cilium, encryption at host, Trusted Launch, user-assigned identity, disabled local
+accounts, tier, image cleaner, maintenance windows or KMS):
 
 - the AKS cluster: system pool (`Standard_D2s_v7`, Azure Linux) and Kata pool
   (`workloadRuntime: KataVmIsolation`, `Standard_D4s_v7`, autoscaling 1-3, taint
