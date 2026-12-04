@@ -101,9 +101,11 @@ AKS_SYSTEM_TRUSTED_LAUNCH="${AKS_SYSTEM_TRUSTED_LAUNCH:-true}"
 # (below) requires a user-assigned identity. A reused cluster keeps its identity.
 AKS_IDENTITY_NAME="${AKS_IDENTITY_NAME:-${AKS_CLUSTER}-identity}"
 # Pricing tier: standard (a financially backed API server SLA, and the tier AKS
-# recommends for production) | free | premium. Re-applied on every run; changing it
-# restarts nothing.
-AKS_TIER="${AKS_TIER:-standard}"
+# recommends for production) | free. Re-applied on every run; changing it restarts
+# nothing. Empty leaves it as it is. Premium is not offered: entering or leaving it
+# also changes the cluster's support plan (AKSLongTermSupport), which create-aks
+# does not manage, so a reused Premium cluster needs AKS_TIER= (empty).
+AKS_TIER="${AKS_TIER-standard}"
 # Image cleaner: removes unused images with known vulnerabilities from the nodes,
 # every this many hours. Re-applied on every run. Empty leaves it as it is.
 AKS_IMAGE_CLEANER_HOURS="${AKS_IMAGE_CLEANER_HOURS-168}"
@@ -232,6 +234,7 @@ OWNER_TAG="${OWNER_TAG_KEY}=${OWNER_TAG_VALUE}"
 die() { echo "ERROR: $*" >&2; exit 1; }
 say() { echo "==> $*"; }
 dry() { [ -n "${AKS_DRY_RUN}" ]; }
+lower() { printf '%s' "$1" | tr '[:upper:]' '[:lower:]'; }
 
 # run executes a command that CHANGES something, echoing it first. Under
 # AKS_DRY_RUN it only echoes. Read-only queries call az directly.
@@ -384,8 +387,19 @@ creator_identity() {
 # ensure_role <object id> <User|ServicePrincipal> <role> <scope> <who, for messages>
 # assigns the role once. It names the principal by object id and never resolves it
 # through Microsoft Graph. A principal created moments ago can take a minute to be
-# visible to role assignment, so it retries.
+# visible to role assignment, so it retries. Both the principal and the scope are
+# checked first: az reads an empty --scope as the whole subscription, so a failed
+# lookup must never reach it. Every scope here is a resource in AKS_RESOURCE_GROUP.
 ensure_role() {
+	if ! dry; then
+		case "$1" in
+			*[!0-9a-fA-F-]*|"") die "refusing to assign '$3': '$1' is not an object id (for $5); nothing was assigned" ;;
+		esac
+		case "$(lower "$4")" in
+			"$(lower "/subscriptions/${SUB}/resourceGroups/${AKS_RESOURCE_GROUP}/providers/")"?*) ;;
+			*) die "refusing to assign '$3' to $5: scope '$4' is not a resource in resource group ${AKS_RESOURCE_GROUP} (a failed lookup?); nothing was assigned" ;;
+		esac
+	fi
 	if dry; then
 		run az role assignment create --subscription "${SUB}" --assignee-object-id "$1" --assignee-principal-type "$2" \
 			--role "$3" --scope "$4" --output none
@@ -474,78 +488,202 @@ public_ip() {
 }
 
 # maintenance sets (or updates) the two AKS-managed planned-maintenance windows, one
-# per upgrade channel, from the AKS_MAINTENANCE_* settings.
+# per upgrade channel, from the AKS_MAINTENANCE_* settings. A window that already
+# matches is left alone. `az aks maintenanceconfiguration update` replaces the whole
+# window from its flags, which would drop any blackout dates (notAllowedDates) set on
+# it, so a window that has them is updated from a file that carries them over.
 maintenance() {
 	[ -n "${AKS_MAINTENANCE_DAY}" ] || return 0
 	say "maintenance windows: weekly on ${AKS_MAINTENANCE_DAY}, ${AKS_MAINTENANCE_DURATION}h from ${AKS_MAINTENANCE_UPGRADE_START} (Kubernetes) and ${AKS_MAINTENANCE_NODE_OS_START} (node OS), UTC${AKS_MAINTENANCE_UTC_OFFSET}"
-	local pair name start verb
+	local pair name start want current dates cfg
 	for pair in "aksManagedAutoUpgradeSchedule ${AKS_MAINTENANCE_UPGRADE_START}" "aksManagedNodeOSUpgradeSchedule ${AKS_MAINTENANCE_NODE_OS_START}"; do
 		name="${pair% *}"
 		start="${pair#* }"
-		verb=add
-		if ! dry && [ -n "$(az aks maintenanceconfiguration list --subscription "${SUB}" -g "${AKS_RESOURCE_GROUP}" \
-			--cluster-name "${AKS_CLUSTER}" --query "[?name=='${name}'].name" -o tsv)" ]; then
-			verb=update
+		want="${AKS_MAINTENANCE_DAY} 1 ${start} ${AKS_MAINTENANCE_DURATION} ${AKS_MAINTENANCE_UTC_OFFSET}"
+		current=""
+		dry || current="$(az aks maintenanceconfiguration list --subscription "${SUB}" -g "${AKS_RESOURCE_GROUP}" \
+			--cluster-name "${AKS_CLUSTER}" -o tsv --query "[?name=='${name}'].join(' ', [
+				maintenanceWindow.schedule.weekly.dayOfWeek || '-', to_string(maintenanceWindow.schedule.weekly.intervalWeeks || \`0\`),
+				maintenanceWindow.startTime || '-', to_string(maintenanceWindow.durationHours || \`0\`), maintenanceWindow.utcOffset || '-'])")" \
+			|| die "could not read the cluster's maintenance windows; they were left as they are"
+		if [ -z "${current}" ]; then
+			run_when_idle az aks maintenanceconfiguration add --subscription "${SUB}" --resource-group "${AKS_RESOURCE_GROUP}" \
+				--cluster-name "${AKS_CLUSTER}" --name "${name}" --schedule-type Weekly --day-of-week "${AKS_MAINTENANCE_DAY}" \
+				--interval-weeks 1 --start-time "${start}" --duration "${AKS_MAINTENANCE_DURATION}" \
+				--utc-offset "${AKS_MAINTENANCE_UTC_OFFSET}" --output none
+			continue
 		fi
-		run_when_idle az aks maintenanceconfiguration "${verb}" --subscription "${SUB}" --resource-group "${AKS_RESOURCE_GROUP}" \
-			--cluster-name "${AKS_CLUSTER}" --name "${name}" --schedule-type Weekly --day-of-week "${AKS_MAINTENANCE_DAY}" \
-			--interval-weeks 1 --start-time "${start}" --duration "${AKS_MAINTENANCE_DURATION}" \
-			--utc-offset "${AKS_MAINTENANCE_UTC_OFFSET}" --output none
+		if [ "${current}" = "${want}" ]; then
+			echo "    ${name}: already so; left as it is"
+			continue
+		fi
+		dates="$(az aks maintenanceconfiguration list --subscription "${SUB}" -g "${AKS_RESOURCE_GROUP}" \
+			--cluster-name "${AKS_CLUSTER}" -o json --query "[?name=='${name}'] | [0].maintenanceWindow.notAllowedDates || \`[]\`")" \
+			|| die "could not read the blackout dates of maintenance window ${name}; it was left as it is"
+		if [ "$(printf '%s' "${dates}" | tr -d ' \t\n')" = "[]" ]; then
+			run_when_idle az aks maintenanceconfiguration update --subscription "${SUB}" --resource-group "${AKS_RESOURCE_GROUP}" \
+				--cluster-name "${AKS_CLUSTER}" --name "${name}" --schedule-type Weekly --day-of-week "${AKS_MAINTENANCE_DAY}" \
+				--interval-weeks 1 --start-time "${start}" --duration "${AKS_MAINTENANCE_DURATION}" \
+				--utc-offset "${AKS_MAINTENANCE_UTC_OFFSET}" --output none
+		else
+			echo "    ${name} has blackout dates; they are kept"
+			cfg="$(mktemp "${TMPDIR:-/tmp}/aei-maintenance.XXXXXX")"
+			printf '{"properties": {"maintenanceWindow": {"schedule": {"weekly": {"intervalWeeks": 1, "dayOfWeek": "%s"}}, "startTime": "%s", "durationHours": %s, "utcOffset": "%s", "notAllowedDates": %s}}}\n' \
+				"${AKS_MAINTENANCE_DAY}" "${start}" "${AKS_MAINTENANCE_DURATION}" "${AKS_MAINTENANCE_UTC_OFFSET}" "${dates}" >"${cfg}"
+			run_when_idle az aks maintenanceconfiguration update --subscription "${SUB}" --resource-group "${AKS_RESOURCE_GROUP}" \
+				--cluster-name "${AKS_CLUSTER}" --name "${name}" --config-file "${cfg}" --output none \
+				|| { rm -f "${cfg}"; die "could not update maintenance window ${name}"; }
+			rm -f "${cfg}"
+		fi
 	done
 }
 
 # kms turns on Key Vault KMS (AKS_KMS=true): a vault and key in the resource group,
 # the roles that let you create the key and the cluster use it, then the cluster
 # setting. A cluster that already has KMS keeps its key: create-aks never changes or
-# rotates it.
+# rotates it. Turning KMS on encrypts only what is written from then on; kms_migrate
+# (once the kubeconfig works) rewrites the Secrets written before.
 kms() {
 	[ "${AKS_KMS}" = true ] || return 0
 	local kv="${AKS_KMS_KEY_VAULT:-$(default_kv_name)}" key=etcd-kms
 	say "Key Vault KMS (vault '${kv}', key '${key}')"
-	if ! dry && [ "$(az aks show --subscription "${SUB}" -g "${AKS_RESOURCE_GROUP}" -n "${AKS_CLUSTER}" \
-		--query "securityProfile.azureKeyVaultKms.enabled == \`true\`" -o tsv)" = true ]; then
-		echo "    already on; left as it is (key $(az aks show --subscription "${SUB}" -g "${AKS_RESOURCE_GROUP}" -n "${AKS_CLUSTER}" \
-			--query securityProfile.azureKeyVaultKms.keyId -o tsv | sed 's#^https://##; s#/keys/#: #; s#/[^/]*$##'))"
-		return 0
+	if ! dry; then
+		# Only an explicit answer counts: a failed read must not pass for "off" and
+		# lead to replacing a key the cluster already uses.
+		local on
+		on="$(az aks show --subscription "${SUB}" -g "${AKS_RESOURCE_GROUP}" -n "${AKS_CLUSTER}" \
+			--query "to_string(securityProfile.azureKeyVaultKms.enabled == \`true\`)" -o tsv)" \
+			|| die "could not read whether cluster '${AKS_CLUSTER}' has KMS on; KMS was left as it is"
+		case "${on}" in
+			true)
+				echo "    already on; left as it is (key $(az aks show --subscription "${SUB}" -g "${AKS_RESOURCE_GROUP}" -n "${AKS_CLUSTER}" \
+					--query securityProfile.azureKeyVaultKms.keyId -o tsv | sed 's#^https://##; s#/keys/#: #; s#/[^/]*$##'))"
+				return 0 ;;
+			false) ;;
+			*) die "unexpected answer reading whether cluster '${AKS_CLUSTER}' has KMS on: '${on}'; KMS was left as it is" ;;
+		esac
 	fi
 	if kv_exists "${kv}"; then
 		echo "    vault exists; reusing"
-	elif ! dry && [ -n "$(az keyvault list-deleted --subscription "${SUB}" --resource-type vault --query "[?name=='${kv}'].name" -o tsv 2>/dev/null)" ]; then
-		# A delete-aks within the retention period leaves the vault soft-deleted, with
-		# the name taken; recovering it brings back the same vault and key.
-		echo "    a deleted vault with this name is still recoverable; recovering it"
-		run az keyvault recover --subscription "${SUB}" --name "${kv}" --output none
 	else
-		run az keyvault create --subscription "${SUB}" --resource-group "${AKS_RESOURCE_GROUP}" --name "${kv}" \
-			--location "${AKS_LOCATION}" --enable-rbac-authorization true --retention-days "${AKS_KMS_RETENTION_DAYS}" \
-			--tags "${OWNER_TAG}" --output none
+		# A delete-aks within the retention period leaves the vault soft-deleted, with
+		# the name taken; recovering it brings back the same vault and key. Only a vault
+		# deleted from THIS resource group is recovered (into it): a vault name is global,
+		# and a deleted vault of the same name from elsewhere is someone else's.
+		local deleted="" d_id="" d_loc=""
+		dry || deleted="$(az keyvault list-deleted --subscription "${SUB}" --resource-type vault \
+			--query "[?name=='${kv}'].[properties.vaultId, properties.location]" -o tsv)" \
+			|| die "could not list the subscription's deleted Key Vaults (to find a recoverable '${kv}'); KMS was left as it is"
+		if [ -n "${deleted}" ]; then
+			d_id="$(printf '%s\n' "${deleted}" | sed -n 1p | cut -f1)"
+			d_loc="$(printf '%s\n' "${deleted}" | sed -n 1p | cut -f2)"
+			[ "$(lower "${d_id}")" = "$(lower "/subscriptions/${SUB}/resourceGroups/${AKS_RESOURCE_GROUP}/providers/Microsoft.KeyVault/vaults/${kv}")" ] \
+				|| die "the Key Vault name '${kv}' is held by a deleted vault from elsewhere (${d_id}), which create-aks does not recover. KMS was left as it is. Choose another name (AKS_KMS_KEY_VAULT=<name>), or purge that vault if it is yours and no longer needed."
+			echo "    a vault of this name deleted from this resource group is still recoverable; recovering it"
+			run az keyvault recover --subscription "${SUB}" --name "${kv}" --resource-group "${AKS_RESOURCE_GROUP}" \
+				--location "${d_loc}" --output none
+		else
+			run az keyvault create --subscription "${SUB}" --resource-group "${AKS_RESOURCE_GROUP}" --name "${kv}" \
+				--location "${AKS_LOCATION}" --enable-rbac-authorization true --retention-days "${AKS_KMS_RETENTION_DAYS}" \
+				--tags "${OWNER_TAG}" --output none
+		fi
 	fi
-	local kv_id="<key vault id>" kid="<key id>"
+	local kv_id="<key vault id>" kid="<key id>" principal
 	dry || kv_id="$(az keyvault show --subscription "${SUB}" -g "${AKS_RESOURCE_GROUP}" -n "${kv}" --query id -o tsv)"
+	principal="$(cluster_principal)" || die "could not read the identity of cluster '${AKS_CLUSTER}'; KMS was left as it is"
 	creator_identity
 	# Creating a key in an RBAC vault needs a data-plane role, which an owner of the
 	# subscription does not have by default.
-	ensure_role "${CREATOR_OID}" "${CREATOR_TYPE}" "Key Vault Crypto Officer" "${kv_id}" "you"
-	ensure_role "$(cluster_principal)" ServicePrincipal "Key Vault Crypto User" "${kv_id}" "the cluster identity"
+	ensure_role "${CREATOR_OID}" "${CREATOR_TYPE}" "Key Vault Crypto Officer" "${kv_id}" "your az account"
+	ensure_role "${principal}" ServicePrincipal "Key Vault Crypto User" "${kv_id}" "the cluster identity"
 	if dry; then
-		run az keyvault key create --vault-name "${kv}" --name "${key}" --kty RSA --size 2048 --output none
+		run az keyvault key create --subscription "${SUB}" --vault-name "${kv}" --name "${key}" --kty RSA --size 2048 --output none
 	else
-		# A new role assignment takes a few minutes to reach the vault's data plane.
-		local i
+		# The key is created only when Key Vault says it is not there (KeyNotFound):
+		# creating a key that exists adds a version. Until the new role assignment
+		# reaches the vault's data plane (a few minutes), both calls are Forbidden.
+		local i out rc
 		for i in $(seq 1 20); do
-			kid="$(az keyvault key show --vault-name "${kv}" --name "${key}" --query key.kid -o tsv 2>/dev/null || true)"
-			[ -z "${kid}" ] || break
-			if run az keyvault key create --vault-name "${kv}" --name "${key}" --kty RSA --size 2048 --output none 2>/dev/null; then
-				continue
-			fi
-			[ "${i}" != 20 ] || die "could not create key '${key}' in vault '${kv}' (the Key Vault Crypto Officer role above may not have reached the vault yet; re-run in a few minutes)"
-			echo "    waiting for the role to reach the vault; retrying in 30s"
+			rc=0
+			out="$(az keyvault key show --subscription "${SUB}" --vault-name "${kv}" --name "${key}" --query key.kid -o tsv 2>&1)" || rc=$?
+			if [ "${rc}" = 0 ] && [ -n "${out}" ]; then kid="${out}"; break; fi
+			case "${rc} ${out}" in
+				"3 "*|*KeyNotFound*)
+					printf '+ az keyvault key create --subscription %s --vault-name %s --name %s --kty RSA --size 2048\n' "${SUB}" "${kv}" "${key}"
+					rc=0
+					out="$(az keyvault key create --subscription "${SUB}" --vault-name "${kv}" --name "${key}" --kty RSA --size 2048 \
+						--query key.kid -o tsv 2>&1)" || rc=$?
+					if [ "${rc}" = 0 ] && [ -n "${out}" ]; then kid="${out}"; break; fi ;;
+			esac
+			[ "${i}" != 20 ] || { printf '%s\n' "${out}" >&2; die "could not read or create key '${key}' in vault '${kv}'; re-run in a few minutes (a new role can take that long to reach the vault)"; }
+			case "${out}" in
+				*Forbidden*) echo "    waiting for the role to reach the vault; retrying in 30s" ;;
+				*) echo "    Key Vault did not answer as expected; retrying in 30s:"; printf '%s\n' "${out}" | grep -m1 -E "ERROR|Code:|Message:" | cut -c1-200 | sed 's/^/      /' || true ;;
+			esac
 			sleep 30
 		done
 	fi
 	run_when_idle az aks update --subscription "${SUB}" --resource-group "${AKS_RESOURCE_GROUP}" --name "${AKS_CLUSTER}" \
 		--enable-azure-keyvault-kms --azure-keyvault-kms-key-id "${kid}" \
 		--azure-keyvault-kms-key-vault-network-access Public --output none
+}
+
+# kms_migrate: KMS encrypts a Secret when it is written, so Secrets written before KMS
+# was turned on (or before its key changed) stay as they were until rewritten, which
+# turning it on does not do (https://learn.microsoft.com/azure/aks/use-kms-etcd-encryption).
+# This rewrites each Secret, unchanged, through the API server, on any cluster with
+# KMS on (whatever AKS_KMS says), then records the key it did this for in the
+# ConfigMap kube-system/aei-kms-secrets-migrated. Until that names the cluster's
+# current key, every run rewrites again, so a run that stopped part way is finished
+# by the next.
+KMS_MARKER=aei-kms-secrets-migrated
+kms_migrate() {
+	if dry; then
+		[ "${AKS_KMS}" = true ] || return 0
+		say "rewriting every Secret, so each is encrypted with the KMS key"
+		echo "+ kubectl get secret -n <namespace> <name> -o json | kubectl replace -f -   (each Secret, then ConfigMap kube-system/${KMS_MARKER} records the key)"
+		return 0
+	fi
+	local kid out rc=0
+	kid="$(az aks show --subscription "${SUB}" -g "${AKS_RESOURCE_GROUP}" -n "${AKS_CLUSTER}" \
+		--query "securityProfile.azureKeyVaultKms.enabled == \`true\` && securityProfile.azureKeyVaultKms.keyId || ''" -o tsv)" \
+		|| die "could not read the KMS key of cluster '${AKS_CLUSTER}', to tell whether its Secrets need rewriting; re-run create-aks"
+	[ -n "${kid}" ] || return 0
+	out="$(kc get configmap -n kube-system "${KMS_MARKER}" -o jsonpath='{.data.keyId}' 2>&1)" || rc=$?
+	if [ "${rc}" != 0 ]; then
+		case "${out}" in
+			*NotFound*) out="" ;;
+			*) printf '%s\n' "${out}" >&2; die "could not read ConfigMap kube-system/${KMS_MARKER}; re-run create-aks" ;;
+		esac
+	fi
+	if [ "${out}" = "${kid}" ]; then
+		say "Secrets: already rewritten for the current KMS key (ConfigMap kube-system/${KMS_MARKER})"
+		return 0
+	fi
+	say "rewriting every Secret, so each is encrypted with the KMS key (it encrypts only what is written)"
+	local list ns name try n=0 failed=0
+	list="$(kc get secrets --all-namespaces -o jsonpath='{range .items[*]}{.metadata.namespace}{" "}{.metadata.name}{"\n"}{end}')" \
+		|| die "could not list the cluster's Secrets; re-run create-aks to rewrite them"
+	while read -r ns name; do
+		[ -n "${name}" ] || continue
+		for try in 1 2 3 4 5; do
+			# The object read carries its resourceVersion, so a Secret changed in between
+			# is refused (Conflict) and read again, never overwritten with old data.
+			if out="$(kc get secret -n "${ns}" "${name}" -o json 2>&1)"; then
+				if out="$(printf '%s\n' "${out}" | kc replace -f - 2>&1)"; then n=$((n + 1)); break; fi
+			fi
+			case "${out}" in *NotFound*) break ;; esac # deleted meanwhile: nothing left to rewrite
+			if [ "${try}" = 5 ]; then
+				echo "    could not rewrite Secret ${ns}/${name}: $(printf '%s' "${out}" | head -1 | cut -c1-200)"
+				failed=$((failed + 1))
+			else
+				sleep 2
+			fi
+		done
+	done <<< "${list}"
+	[ "${failed}" = 0 ] || die "${failed} Secret(s) could not be rewritten (${n} were). Re-run create-aks: it rewrites them all again until a run finishes."
+	kc create configmap -n kube-system "${KMS_MARKER}" --from-literal=keyId="${kid}" --dry-run=client -o yaml | kc apply -f - >/dev/null
+	echo "    rewrote ${n} Secrets; recorded in ConfigMap kube-system/${KMS_MARKER}"
 }
 
 # public_ip_field prints one field of AKS_PUBLIC_IP: ipAddress or dnsSettings.fqdn.
@@ -598,27 +736,53 @@ create() {
 		AKS_SYSTEM_TRUSTED_LAUNCH AKS_KMS; do
 		case "$(eval echo "\${${flag}}")" in true|false) ;; *) die "${flag} must be true or false (got '$(eval echo "\${${flag}}")')" ;; esac
 	done
+	case "${AKS_TIER}" in
+		""|free|standard) ;;
+		*) die "AKS_TIER must be standard, free, or empty to leave the tier as it is (got '${AKS_TIER}'). Premium is not offered: it also needs a support plan change that create-aks does not make." ;;
+	esac
 	# For an existing cluster, read up front, before anything changes: whether it has
 	# Entra ID (aadProfile is present for either integration, AKS-managed or the
-	# retired legacy one), whether its local accounts are disabled (which decides the
-	# kind of kubeconfig this writes), and its identity type (KMS needs UserAssigned).
+	# retired legacy one), whether that is AKS-managed and authorizes with Azure RBAC,
+	# whether its local accounts are disabled (which decides the kind of kubeconfig
+	# this writes), its tier, and its identity type (KMS needs UserAssigned).
 	local exists="" cluster_entra="${AKS_ENTRA_ID}" cluster_local_disabled="${AKS_DISABLE_LOCAL_ACCOUNTS}"
-	local cluster_identity=UserAssigned state=""
+	local cluster_managed=true cluster_azure_rbac="${AKS_ENTRA_ID}" cluster_tier="" cluster_identity=UserAssigned
+	local state="" admin_groups="${AKS_ENTRA_ADMIN_GROUPS}"
 	if cluster_exists; then
 		exists=1
 		state="$(az aks show --subscription "${SUB}" -g "${AKS_RESOURCE_GROUP}" -n "${AKS_CLUSTER}" \
-			--query "join(' ', [to_string(aadProfile != null), to_string(disableLocalAccounts == \`true\`), identity.type || 'None'])" -o tsv)" \
+			--query "join(' ', [to_string(aadProfile != null), to_string(disableLocalAccounts == \`true\`),
+				to_string(aadProfile.managed == \`true\`), to_string(aadProfile.enableAzureRbac == \`true\`),
+				sku.tier || 'None', identity.type || 'None'])" -o tsv)" \
 			|| die "could not read the settings of cluster '${AKS_CLUSTER}' (az aks show failed above); nothing was changed"
-		case "${state}" in
-			"true true "*|"true false "*|"false true "*|"false false "*) ;;
-			*) die "unexpected answer reading the settings of cluster '${AKS_CLUSTER}': '${state}'; nothing was changed" ;;
-		esac
-		cluster_entra="${state%% *}"
-		state="${state#* }"
-		cluster_local_disabled="${state%% *}"
-		cluster_identity="${state#* }"
+		read -r cluster_entra cluster_local_disabled cluster_managed cluster_azure_rbac cluster_tier cluster_identity <<< "${state}"
+		for flag in "${cluster_entra}" "${cluster_local_disabled}" "${cluster_managed}" "${cluster_azure_rbac}"; do
+			case "${flag}" in true|false) ;; *) die "unexpected answer reading the settings of cluster '${AKS_CLUSTER}': '${state}'; nothing was changed" ;; esac
+		done
+		[ -n "${cluster_identity}" ] || die "unexpected answer reading the settings of cluster '${AKS_CLUSTER}': '${state}'; nothing was changed"
+		admin_groups="$(az aks show --subscription "${SUB}" -g "${AKS_RESOURCE_GROUP}" -n "${AKS_CLUSTER}" \
+			--query "join(',', aadProfile.adminGroupObjectIDs || \`[]\`)" -o tsv)" \
+			|| die "could not read the admin groups of cluster '${AKS_CLUSTER}'; nothing was changed"
+		if [ "$(lower "${cluster_tier}")" = premium ] && [ -n "${AKS_TIER}" ]; then
+			die "cluster '${AKS_CLUSTER}' is on the Premium tier. Leaving it also needs its support plan changed, which create-aks does not do, so it does not set the tier on it. Nothing was changed. Re-run with AKS_TIER= (empty) to leave the tier as it is."
+		fi
 	elif [ "${AKS_DISABLE_LOCAL_ACCOUNTS}" = true ] && [ "${AKS_ENTRA_ID}" != true ]; then
 		die "AKS_DISABLE_LOCAL_ACCOUNTS=true needs AKS_ENTRA_ID=true: without local accounts, Entra ID is the only way in. Nothing was changed."
+	fi
+	# Without local accounts, the kubeconfig signs in as your az account through
+	# AKS-managed Entra ID, and the role create-aks gives that account is an Azure RBAC
+	# role, which counts only on a cluster that authorizes with Azure RBAC.
+	local grant_admin="${AKS_GRANT_CREATOR_ADMIN}"
+	if [ "${cluster_local_disabled}" = true ]; then
+		if [ "${cluster_entra}" != true ] || [ "${cluster_managed}" != true ]; then
+			die "cluster '${AKS_CLUSTER}' has local accounts disabled and no AKS-managed Entra ID ($( [ "${cluster_entra}" = true ] && echo "the retired legacy integration" || echo "no Entra ID" )), so neither kind of kubeconfig create-aks writes could sign in. Nothing was changed."
+		fi
+		if [ "${cluster_azure_rbac}" != true ]; then
+			grant_admin=false
+			echo "NOTE: cluster '${AKS_CLUSTER}' authorizes with Kubernetes RBAC, not Azure RBAC, so an Azure role would give"
+			echo "      your az account nothing there, and none is assigned (AKS_GRANT_CREATOR_ADMIN is ignored). The kubeconfig"
+			echo "      works only if your account is in an admin group (${admin_groups:-none set}) or has a Kubernetes binding."
+		fi
 	fi
 	# A kubeconfig for a cluster without local accounts signs in through kubelogin.
 	if [ "${cluster_local_disabled}" = true ] && ! command -v kubelogin >/dev/null 2>&1; then
@@ -650,9 +814,14 @@ create() {
 	[ -z "${acr_create}" ] || require_provider Microsoft.ContainerRegistry "the container registry" \
 		"Or skip the registry (AKS_CREATE_ACR=false), or attach one you already have (AKS_ATTACH_ACR=<registry>)."
 	[ "${AKS_KMS}" != true ] || require_provider Microsoft.KeyVault "the Key Vault for KMS (AKS_KMS=true)"
-	# Checked whenever a pool may be created; a reused cluster whose pools all exist
-	# creates none, but whether the Kata pool exists is only known further down.
-	[ "${AKS_ENCRYPTION_AT_HOST}" != true ] || require_feature Microsoft.Compute EncryptionAtHost \
+	# Needed only when a pool will be created: a reused cluster has its system pool, and
+	# a reused Kata pool keeps what it has.
+	local pool_to_create=1
+	if [ -n "${exists}" ] && azure_has az aks nodepool show --subscription "${SUB}" -g "${AKS_RESOURCE_GROUP}" \
+		--cluster-name "${AKS_CLUSTER}" -n "${AKS_KATA_POOL}"; then
+		pool_to_create=""
+	fi
+	[ "${AKS_ENCRYPTION_AT_HOST}" != true ] || [ -z "${pool_to_create}" ] || require_feature Microsoft.Compute EncryptionAtHost \
 		"encryption at host (AKS_ENCRYPTION_AT_HOST=true)" "Or AKS_ENCRYPTION_AT_HOST=false."
 
 	say "resource group '${AKS_RESOURCE_GROUP}' (${AKS_LOCATION})"
@@ -729,6 +898,8 @@ create() {
 		dry || identity_id="$(az identity show --subscription "${SUB}" -g "${AKS_RESOURCE_GROUP}" -n "${AKS_IDENTITY_NAME}" --query id -o tsv)"
 		local version=()
 		[ -z "${AKS_KUBERNETES_VERSION}" ] || version=(--kubernetes-version "${AKS_KUBERNETES_VERSION}")
+		local tier=()
+		[ -z "${AKS_TIER}" ] || tier=(--tier "${AKS_TIER}")
 		local cleaner=()
 		[ -z "${AKS_IMAGE_CLEANER_HOURS}" ] || cleaner=(--enable-image-cleaner --image-cleaner-interval-hours "${AKS_IMAGE_CLEANER_HOURS}")
 		local ranges=()
@@ -736,7 +907,7 @@ create() {
 		# --no-ssh-key: nothing here needs node SSH, and it keeps az from writing a
 		# key pair into ~/.ssh.
 		run az aks create --subscription "${SUB}" --resource-group "${AKS_RESOURCE_GROUP}" --name "${AKS_CLUSTER}" \
-			--location "${AKS_LOCATION}" ${version[@]+"${version[@]}"} --tier "${AKS_TIER}" \
+			--location "${AKS_LOCATION}" ${version[@]+"${version[@]}"} ${tier[@]+"${tier[@]}"} \
 			--nodepool-name "${AKS_SYSTEM_POOL}" --node-count "${AKS_SYSTEM_NODE_COUNT}" \
 			--node-vm-size "${AKS_SYSTEM_VM_SIZE}" --os-sku AzureLinux ${system_pool[@]+"${system_pool[@]}"} \
 			--auto-upgrade-channel "${AKS_AUTO_UPGRADE_CHANNEL}" \
@@ -792,10 +963,11 @@ create() {
 	# gets them too) and attaching the registry are `az aks update` as well, so one
 	# call does them all; none of them restarts a node. --attach-acr creates a role
 	# assignment, which needs Owner (or User Access Administrator) on the registry.
-	local attach=() reconcile=(--tier "${AKS_TIER}")
+	local attach=() reconcile=()
+	[ -z "${AKS_TIER}" ] || reconcile+=(--tier "${AKS_TIER}")
 	[ -z "${AKS_IMAGE_CLEANER_HOURS}" ] || reconcile+=(--enable-image-cleaner --image-cleaner-interval-hours "${AKS_IMAGE_CLEANER_HOURS}")
 	[ -z "${AKS_API_AUTHORIZED_IP_RANGES}" ] || reconcile+=(--api-server-authorized-ip-ranges "${AKS_API_AUTHORIZED_IP_RANGES}")
-	local reconcile_desc="upgrade channels ${AKS_AUTO_UPGRADE_CHANNEL}/${AKS_NODE_OS_UPGRADE_CHANNEL}, tier ${AKS_TIER}${AKS_IMAGE_CLEANER_HOURS:+, image cleaner every ${AKS_IMAGE_CLEANER_HOURS}h}${AKS_API_AUTHORIZED_IP_RANGES:+, API server reachable only from ${AKS_API_AUTHORIZED_IP_RANGES}}"
+	local reconcile_desc="upgrade channels ${AKS_AUTO_UPGRADE_CHANNEL}/${AKS_NODE_OS_UPGRADE_CHANNEL}, tier ${AKS_TIER:-left as it is}${AKS_IMAGE_CLEANER_HOURS:+, image cleaner every ${AKS_IMAGE_CLEANER_HOURS}h}${AKS_API_AUTHORIZED_IP_RANGES:+, API server reachable only from ${AKS_API_AUTHORIZED_IP_RANGES}}"
 	if [ -n "${acr}" ]; then
 		attach=(--attach-acr "${acr}")
 		say "reconciling the cluster: ${reconcile_desc}, registry '${acr}'"
@@ -805,7 +977,7 @@ create() {
 	run_when_idle az aks update --subscription "${SUB}" --resource-group "${AKS_RESOURCE_GROUP}" --name "${AKS_CLUSTER}" \
 		--auto-upgrade-channel "${AKS_AUTO_UPGRADE_CHANNEL}" \
 		--node-os-upgrade-channel "${AKS_NODE_OS_UPGRADE_CHANNEL}" \
-		"${reconcile[@]}" ${attach[@]+"${attach[@]}"} --output none
+		${reconcile[@]+"${reconcile[@]}"} ${attach[@]+"${attach[@]}"} --output none
 
 	maintenance
 	kms
@@ -815,10 +987,12 @@ create() {
 	# needs a role on the cluster: give it the cluster-admin one (by object id).
 	local entra_kubeconfig=""
 	[ "${cluster_local_disabled}" != true ] || entra_kubeconfig=1
-	if [ -n "${entra_kubeconfig}" ] && [ "${AKS_GRANT_CREATOR_ADMIN}" = true ]; then
+	if [ -n "${entra_kubeconfig}" ] && [ "${grant_admin}" = true ]; then
 		say "giving your az account 'Azure Kubernetes Service RBAC Cluster Admin' on the cluster (AKS_GRANT_CREATOR_ADMIN)"
 		creator_identity
-		ensure_role "${CREATOR_OID}" "${CREATOR_TYPE}" "Azure Kubernetes Service RBAC Cluster Admin" "$(cluster_id)" "your az account"
+		local cid
+		cid="$(cluster_id)" || die "could not read the id of cluster '${AKS_CLUSTER}'; no role was assigned"
+		ensure_role "${CREATOR_OID}" "${CREATOR_TYPE}" "Azure Kubernetes Service RBAC Cluster Admin" "${cid}" "your az account"
 	fi
 
 	# Credentials go to a fresh temporary file that then replaces the target, so a
@@ -841,7 +1015,9 @@ create() {
 			--name "${AKS_CLUSTER}" --file "${tmp}" --only-show-errors --output none
 		# --login azurecli: kubectl gets its token from az's signed-in account (works
 		# with AKS-managed Entra ID, and where conditional access blocks other flows).
-		run env KUBECONFIG="${tmp}" kubelogin convert-kubeconfig --login azurecli --kubeconfig "${tmp}"
+		# --subscription: the token comes from the account az uses for THIS subscription
+		# (the one granted the role above), not whichever account az defaults to.
+		run env KUBECONFIG="${tmp}" kubelogin convert-kubeconfig --login azurecli --subscription "${SUB}" --kubeconfig "${tmp}"
 	else
 		run env KUBECONFIG="${tmp}" az aks get-credentials --subscription "${SUB}" --resource-group "${AKS_RESOURCE_GROUP}" \
 			--name "${AKS_CLUSTER}" --admin --file "${tmp}" --only-show-errors --output none
@@ -860,6 +1036,7 @@ create() {
 	fi
 
 	dry || verify
+	kms_migrate
 	next_steps "${acr}" "${login_server}" "${entra_kubeconfig}"
 }
 
@@ -1033,6 +1210,27 @@ delete() {
 		[ "$(identity_tag "${AKS_IDENTITY_NAME}")" != "${OWNER_TAG_VALUE}" ] || own_identity=1
 		[ "$(kv_tag "${kv}")" != "${OWNER_TAG_VALUE}" ] || own_kv=1
 	fi
+	# The ownership tag is not enough for the vault and the identity: a cluster that
+	# stays (create-aks did not create it, in a group it did not create) can use them,
+	# for instance after a run with AKS_KMS=true made a vault for a cluster it reused.
+	# Deleting the vault from under it would lose its Secrets. So each is kept while
+	# that cluster uses it.
+	local keep_kv="" keep_identity=""
+	if [ -z "${own_group}" ] && [ -z "${own_cluster}" ] && [ -n "${own_kv}${own_identity}" ] && cluster_exists; then
+		local uses
+		uses="$(az aks show --subscription "${SUB}" -g "${AKS_RESOURCE_GROUP}" -n "${AKS_CLUSTER}" -o tsv --query "join(' ', [
+			securityProfile.azureKeyVaultKms.keyId || '-', join(' ', keys(identity.userAssignedIdentities || \`{}\`)),
+			identityProfile.kubeletidentity.resourceId || '-'])")" \
+			|| die "could not read what cluster '${AKS_CLUSTER}' uses, so cannot tell whether it needs the Key Vault or identity; nothing was deleted"
+		uses=" $(lower "${uses}") "
+		case "${uses}" in
+			*" https://$(lower "${kv}").vault."*) [ -z "${own_kv}" ] || { own_kv=""; keep_kv=1; } ;;
+		esac
+		case "${uses}" in
+			*" $(lower "/subscriptions/${SUB}/resourceGroups/${AKS_RESOURCE_GROUP}/providers/Microsoft.ManagedIdentity/userAssignedIdentities/${AKS_IDENTITY_NAME}") "*)
+				[ -z "${own_identity}" ] || { own_identity=""; keep_identity=1; } ;;
+		esac
+	fi
 
 	say "delete plan for resource group '${AKS_RESOURCE_GROUP}'"
 	if [ -n "${own_group}" ]; then
@@ -1045,14 +1243,20 @@ delete() {
 		if [ -n "${own_acr}" ]; then echo "      - delete container registry '${acr}'"; else echo "      - keep container registry '${acr}' (absent, or not created by create-aks)"; fi
 		if [ -n "${own_ip}" ]; then echo "      - delete public IP '${AKS_PUBLIC_IP}'"
 		elif [ -n "${AKS_PUBLIC_IP}" ]; then echo "      - keep public IP '${AKS_PUBLIC_IP}' (absent, or not created by create-aks)"; fi
-		if [ -n "${own_identity}" ]; then echo "      - delete managed identity '${AKS_IDENTITY_NAME}'"; fi
-		if [ -n "${own_kv}" ]; then echo "      - delete Key Vault '${kv}'"; fi
+		if [ -n "${own_identity}" ]; then echo "      - delete managed identity '${AKS_IDENTITY_NAME}'"
+		elif [ -n "${keep_identity}" ]; then echo "      - keep managed identity '${AKS_IDENTITY_NAME}': cluster '${AKS_CLUSTER}', which is kept, uses it"; fi
+		if [ -n "${own_kv}" ]; then echo "      - delete Key Vault '${kv}'"
+		elif [ -n "${keep_kv}" ]; then echo "      - keep Key Vault '${kv}': cluster '${AKS_CLUSTER}', which is kept, encrypts its Secrets with a key in it (KMS)"; fi
 	fi
 	# A deleted Key Vault (and the KMS key in it) stays recoverable, and its name taken,
 	# for its retention period; create-aks recovers it if run again in that time.
 	local vaults=""
-	dry || vaults="$(az keyvault list --subscription "${SUB}" -g "${AKS_RESOURCE_GROUP}" \
-		--query "[?tags.\"${OWNER_TAG_KEY}\"=='${OWNER_TAG_VALUE}'].name" -o tsv 2>/dev/null | tr '\n' ' ' || true)"
+	if [ -n "${own_group}" ]; then
+		dry || vaults="$(az keyvault list --subscription "${SUB}" -g "${AKS_RESOURCE_GROUP}" \
+			--query "[?tags.\"${OWNER_TAG_KEY}\"=='${OWNER_TAG_VALUE}'].name" -o tsv 2>/dev/null | tr '\n' ' ' || true)"
+	elif [ -n "${own_kv}" ]; then
+		vaults="${kv} "
+	fi
 	if [ -n "${vaults}" ]; then
 		echo "    Key Vault ${vaults}stays soft-deleted for its retention period (AKS_KMS_RETENTION_DAYS when created),"
 		echo "    its name taken. To free it sooner, after this delete (the key is then gone for good):"

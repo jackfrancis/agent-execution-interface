@@ -23,7 +23,8 @@
 #     AKS_CILIUM=true                   Azure CNI overlay + Cilium, which enforces NetworkPolicy
 #     AKS_ENCRYPTION_AT_HOST=true       both pools (subscription feature EncryptionAtHost)
 #     AKS_SYSTEM_TRUSTED_LAUNCH=true    Secure Boot + vTPM on the system pool (never Kata)
-#     AKS_TIER=standard  AKS_IMAGE_CLEANER_HOURS=168
+#     AKS_TIER=standard                 or free; empty leaves it (Premium is not offered)
+#     AKS_IMAGE_CLEANER_HOURS=168
 #     AKS_MAINTENANCE_DAY=Sunday        weekly windows for both upgrade channels (empty: none)
 #     AKS_KMS=false                     true: Key Vault KMS for Secrets in etcd
 #     AKS_API_AUTHORIZED_IP_RANGES=     CIDRs allowed to reach the API server (default: any)

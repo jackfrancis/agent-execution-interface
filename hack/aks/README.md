@@ -26,15 +26,18 @@ local admin certificate. For a kubeconfig for someone else, or by hand, you need
 ```sh
 KC=~/.kube/aei-aks-aei-user.kubeconfig
 KUBECONFIG=$KC az aks get-credentials --subscription <subscription> -g aei -n aei --file $KC
-KUBECONFIG=$KC kubelogin convert-kubeconfig --login azurecli --kubeconfig $KC
+KUBECONFIG=$KC kubelogin convert-kubeconfig --login azurecli --subscription <subscription> --kubeconfig $KC
 ```
 
 Set `KUBECONFIG` on both: after fetching such a kubeconfig, Azure CLI runs
 `kubelogin convert-kubeconfig` itself, without `--kubeconfig` (so the second command
 may find nothing left to do), and kubelogin converts whatever `KUBECONFIG` names,
 which would otherwise be your own kubeconfig. The `azurecli` login signs kubectl in as
-az's active account, and works only with AKS-managed Entra ID, not the retired legacy
-integration. These are the commands `create-aks` runs.
+the account az uses for `--subscription` (without it, az's default account), and works
+only with AKS-managed Entra ID, not the retired legacy integration. An Azure RBAC role
+counts only on a cluster that authorizes with Azure RBAC (`aadProfile.enableAzureRbac`);
+on one that uses Kubernetes RBAC, access comes from an admin group or a Kubernetes
+binding. These are the commands `create-aks` runs.
 
 Disabling local accounts on an existing cluster (`az aks update --disable-local-accounts`)
 does not revoke an admin certificate already issued: it kept working, as
@@ -53,10 +56,42 @@ Pod Sandboxing pool:
 | Trusted Launch (`AKS_SYSTEM_TRUSTED_LAUNCH`) | system pool creation | refused on a Kata pool (`TrustedLaunchIncompatibleWithConfig`), so never set there |
 | Local accounts off (`AKS_DISABLE_LOCAL_ACCOUNTS`) | creation (an update exists; see above for what it leaves valid) | admin credentials refused; Entra sign-in through kubelogin works |
 | User-assigned control-plane identity (`AKS_IDENTITY_NAME`) | creation (a live cluster can switch, in about 6 minutes, no node replaced) | required by KMS: AKS refuses KMS with a system-assigned identity |
-| Standard tier, image cleaner | every run | about 7 minutes, no node replaced |
+| Standard tier, image cleaner (`AKS_TIER`, `AKS_IMAGE_CLEANER_HOURS`) | every run | about 7 minutes, no node replaced |
 | Maintenance windows (`AKS_MAINTENANCE_*`) | every run | seconds |
 | Key Vault KMS (`AKS_KMS`) | every run, once | about 7 minutes; Secrets still read and write |
 | Authorized IP ranges (`AKS_API_AUTHORIZED_IP_RANGES`) | every run, when set | about 2 minutes. A range from an IP-echo site locked out a machine whose secure-access client tunnels Azure traffic (the API server saw another address); `az aks command invoke` still worked |
+
+Changed after that test, in review, and so far checked only with a stubbed az and
+kubectl and `AKS_DRY_RUN` (not yet on a live cluster):
+
+- KMS encrypts a Secret only when it is written, so once the kubeconfig works,
+  create-aks rewrites every Secret, unchanged, on any cluster with KMS on, and records
+  the key it did this for in the ConfigMap `kube-system/aei-kms-secrets-migrated`.
+  Until that names the cluster's current key, each run rewrites again, so a run that
+  stopped part way is finished by the next.
+- A window that already matches the `AKS_MAINTENANCE_*` settings is left alone. One that
+  differs and has blackout dates (`notAllowedDates`) is updated from a file that keeps
+  them, because `az aks maintenanceconfiguration update` rebuilds the window from its
+  flags and would drop them.
+- Every Azure role assignment checks its principal and its scope first (az reads an
+  empty `--scope` as the whole subscription); the KMS state and the KMS key are acted on
+  only when Azure answers clearly (an existing key is never given a new version); a
+  soft-deleted vault is recovered only if it was deleted from this resource group, and
+  back into it.
+- On a reused cluster with local accounts disabled, create-aks stops before changing
+  anything if the cluster has no AKS-managed Entra ID, and assigns no Azure role if it
+  authorizes with Kubernetes RBAC (where such a role gives nothing).
+- The kubeconfig's kubelogin entry names the subscription (`--subscription`), so kubectl
+  gets its token from the account the role was given to; the Key Vault key commands
+  name it too.
+- The `Microsoft.Compute/EncryptionAtHost` feature is required only when a pool will be
+  created.
+- `AKS_TIER` takes `standard`, `free`, or empty (leave it). Premium is refused, and so is
+  setting a tier on a Premium cluster: entering or leaving Premium also changes the
+  support plan, which create-aks does not manage.
+- `delete-aks` keeps the Key Vault and the identity, even when create-aks made them,
+  while a cluster that stays (one it did not create, in a group it did not create) uses
+  them.
 
 Also seen there, and worth knowing for AEI's runs:
 
