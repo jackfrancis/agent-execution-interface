@@ -462,23 +462,11 @@ provider: ## install ONE provider's default class: PROVIDER=<k8s-job|agent-sandb
 .PHONY: install-agent-sandbox
 install-agent-sandbox: check-cluster ## install upstream agent-sandbox (core + extensions) at AGENT_SANDBOX_VERSION
 	@echo "installing agent-sandbox $(AGENT_SANDBOX_VERSION) (core + extensions) on $(TARGET)..."
-	@# Upstream's controller meets the Pod Security "baseline" profile, not "restricted"
-	@# (no runAsNonRoot or seccomp); run pods live elsewhere. Upstream's manifest makes
-	@# an unlabelled namespace, which a cluster defaulting to "restricted" would refuse
-	@# the controller in, so make and label the namespace first. An admin's own enforce
-	@# label stays, but "restricted" stops here: the controller could never start.
-	$(KUBECTL) create namespace agent-sandbox-system --dry-run=client -o yaml | $(KUBECTL) apply -f -
-	@enforce=$$($(KUBECTL) get namespace agent-sandbox-system -o jsonpath='{.metadata.labels.pod-security\.kubernetes\.io/enforce}') || exit 1; \
-	case "$$enforce" in \
-		"") $(KUBECTL) label namespace agent-sandbox-system --overwrite \
-			pod-security.kubernetes.io/enforce=baseline pod-security.kubernetes.io/audit=restricted;; \
-		restricted) echo "ERROR: namespace agent-sandbox-system enforces Pod Security \"restricted\", which upstream's" >&2; \
-			echo "  agent-sandbox controller does not meet (it meets \"baseline\"). Label it baseline, then re-run:" >&2; \
-			echo "  kubectl label namespace agent-sandbox-system --overwrite pod-security.kubernetes.io/enforce=baseline" >&2; \
-			exit 1;; \
-		*) echo "namespace agent-sandbox-system keeps its own Pod Security label enforce=$$enforce";; \
-	esac
-	$(KUBECTL) apply -f https://github.com/kubernetes-sigs/agent-sandbox/releases/download/$(AGENT_SANDBOX_VERSION)/sandbox-with-extensions.yaml
+	@# hack/agentsandbox/install.sh applies upstream's manifest with agent-sandbox-system
+	@# labelled first: Pod Security "baseline", which upstream's controller meets (run
+	@# pods live elsewhere). It keeps an admin's own enforce label, stops on
+	@# "restricted", and puts back any label the apply's three-way merge drops.
+	KUBECTL="$(KUBECTL)" hack/agentsandbox/install.sh https://github.com/kubernetes-sigs/agent-sandbox/releases/download/$(AGENT_SANDBOX_VERSION)/sandbox-with-extensions.yaml
 	@echo "waiting for the Sandbox CRD to be established..."
 	$(KUBECTL) wait --for=condition=established --timeout=60s crd/sandboxes.agents.x-k8s.io
 	@# Upstream's post-upgrade cleanup for a cluster that had a pre-1.0 release: the

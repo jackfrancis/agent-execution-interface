@@ -7,7 +7,7 @@
 //   - the isolation class (defaultIsolationClass, and the class's advertised
 //     "ISOLATION:" capability, so the two cannot drift) from ISOLATION_CLASS, else
 //     the live class's, else the sample's (gvisor). An empty ISOLATION_CLASS counts
-//     as not given.
+//     as not given, and a value that is not a RuntimeClass name is an error.
 //   - each parameter in settings from its environment variable when that is set,
 //     even to "" (which clears it), else the live class's value, else the sample's.
 //
@@ -22,6 +22,7 @@ import (
 	"fmt"
 	"io"
 	"os"
+	"regexp"
 	"strings"
 )
 
@@ -38,6 +39,11 @@ var settings = []struct{ env, param string }{
 
 // sampleIsolation is the isolation class the sample names.
 const sampleIsolation = "gvisor"
+
+// runtimeClassName is a RuntimeClass name: a DNS subdomain (RFC 1123), at most 253
+// characters. The CRD takes any string, so render checks it: apply.sh passes the
+// name to kubectl, which must not read it as a flag.
+var runtimeClassName = regexp.MustCompile(`^[a-z0-9]([-a-z0-9]*[a-z0-9])?(\.[a-z0-9]([-a-z0-9]*[a-z0-9])?)*$`)
 
 func main() {
 	if len(os.Args) != 2 {
@@ -85,6 +91,9 @@ func render(sample, live []byte, env func(string) (string, bool)) ([]byte, error
 	}
 	if iso == "" {
 		iso = sampleIsolation
+	}
+	if len(iso) > 253 || !runtimeClassName.MatchString(iso) {
+		return nil, fmt.Errorf("isolation class %q is not a RuntimeClass name (a DNS subdomain: lowercase letters, digits, '-' and '.')", iso)
 	}
 	out := string(sample)
 	var err error

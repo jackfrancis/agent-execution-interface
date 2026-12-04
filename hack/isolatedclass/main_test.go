@@ -117,13 +117,13 @@ func TestRenderKeepsLiveAndOverrides(t *testing.T) {
 // TestRenderQuotesHostileValues: a value from the cluster or the caller comes out as
 // one quoted YAML string, not as extra YAML or anything else.
 func TestRenderQuotesHostileValues(t *testing.T) {
-	out, err := render(sample(t), liveJSON(t, hostile, map[string]string{"tolerations": hostile}),
+	out, err := render(sample(t), liveJSON(t, "gvisor", map[string]string{"tolerations": hostile}),
 		envOf(map[string]string{"RUNTIME_LIMITS": hostile}))
 	if err != nil {
 		t.Fatal(err)
 	}
 	m := string(out)
-	for _, prefix := range []string{"  defaultIsolationClass", "    tolerations", "    limits"} {
+	for _, prefix := range []string{"    tolerations", "    limits"} {
 		if got := field(t, m, prefix); got != hostile {
 			t.Errorf("%s = %q, want the value verbatim", prefix, got)
 		}
@@ -133,9 +133,22 @@ func TestRenderQuotesHostileValues(t *testing.T) {
 	}
 }
 
-// TestRenderRejectsBadInput: a live class that is not JSON, or a sample missing a
-// setting's line, is an error rather than a silently dropped setting.
+// TestRenderRejectsBadInput: a live class that is not JSON, a sample missing a
+// setting's line, or an isolation class that is not a RuntimeClass name (from the
+// cluster or the caller; one starting with "-" would reach kubectl as a flag) is an
+// error rather than a silently dropped setting.
 func TestRenderRejectsBadInput(t *testing.T) {
+	for _, iso := range []string{"--kubeconfig=/tmp/x", "-o", "Gvisor", hostile, strings.Repeat("a", 254)} {
+		if _, err := render(sample(t), liveJSON(t, iso, nil), envOf(nil)); err == nil {
+			t.Errorf("live isolation class %q accepted", iso)
+		}
+		if _, err := render(sample(t), nil, envOf(map[string]string{"ISOLATION_CLASS": iso})); err == nil {
+			t.Errorf("ISOLATION_CLASS=%q accepted", iso)
+		}
+	}
+	if _, err := render(sample(t), liveJSON(t, "kata-vm-isolation", nil), envOf(nil)); err != nil {
+		t.Errorf("kata-vm-isolation rejected: %v", err)
+	}
 	if _, err := render(sample(t), []byte("Error from server"), envOf(nil)); err == nil {
 		t.Error("non-JSON live class accepted")
 	}
@@ -152,22 +165,28 @@ d=$FAKE_DIR
 args="$*"
 echo "$args" >> "$d/calls"
 case "$args" in
-  *"get agentproviderclass isolated"*"-o json"*)
+  *"get agentproviderclass isolated"*"--ignore-not-found -o json")
     [ -f "$d/live" ] && cat "$d/live"
     exit "$(cat "$d/live.code" 2>/dev/null || echo 0)";;
   *"apply -f -"*) cat > "$d/applied";;
-  *"get agentproviderclass isolated"*jsonpath*) echo -n gvisor;;
+  *"get agentproviderclass isolated"*jsonpath*) if [ -f "$d/iso" ]; then cat "$d/iso"; else printf gvisor; fi;;
   *"get runtimeclass"*) exit 0;;
   *) echo "fake kubectl: unexpected call: $args" >&2; exit 99;;
 esac
 `
 
 type applyRun struct {
-	out, applied, dir string
-	err               error
+	out, applied, dir, calls string
+	err                      error
 }
 
 func runApply(t *testing.T, live string, liveCode string, env ...string) applyRun {
+	return runApplyIso(t, "", live, liveCode, env...)
+}
+
+// runApplyIso is runApply with the isolation class the fake reports after the apply
+// (as if the class changed under it); "" means gvisor.
+func runApplyIso(t *testing.T, iso, live, liveCode string, env ...string) applyRun {
 	t.Helper()
 	dir := t.TempDir()
 	bin := filepath.Join(dir, "isolatedclass")
@@ -184,6 +203,9 @@ func runApply(t *testing.T, live string, liveCode string, env ...string) applyRu
 	if liveCode != "" {
 		os.WriteFile(filepath.Join(dir, "live.code"), []byte(liveCode), 0o644)
 	}
+	if iso != "" {
+		os.WriteFile(filepath.Join(dir, "iso"), []byte(iso), 0o644)
+	}
 	sampleAbs, _ := filepath.Abs(samplePath)
 	script, _ := filepath.Abs("apply.sh")
 	cmd := exec.Command(script, sampleAbs)
@@ -191,7 +213,8 @@ func runApply(t *testing.T, live string, liveCode string, env ...string) applyRu
 	cmd.Env = append([]string{"PATH=" + os.Getenv("PATH"), "HOME=" + dir, "FAKE_DIR=" + dir, "KUBECTL=" + kubectl, "RENDER=" + bin}, env...)
 	out, err := cmd.CombinedOutput()
 	applied, _ := os.ReadFile(filepath.Join(dir, "applied"))
-	return applyRun{out: string(out), applied: string(applied), dir: dir, err: err}
+	calls, _ := os.ReadFile(filepath.Join(dir, "calls"))
+	return applyRun{out: string(out), applied: string(applied), dir: dir, calls: string(calls), err: err}
 }
 
 // TestApplyStopsWhenLiveClassUnreadable: a read failure other than NotFound (a
@@ -229,5 +252,29 @@ func TestApplyFirstInstallAndHostileValues(t *testing.T) {
 		if got := field(t, r.applied, prefix); got != want {
 			t.Errorf("%s = %q, want %q", prefix, got, want)
 		}
+	}
+}
+
+// TestApplyRuntimeClassNameIsAnOperand: the isolation class read back from the
+// cluster goes to kubectl after "--", and one that is not a RuntimeClass name (here
+// a flag) never reaches kubectl at all.
+func TestApplyRuntimeClassNameIsAnOperand(t *testing.T) {
+	r := runApply(t, "", "")
+	if r.err != nil {
+		t.Fatalf("apply: %v\n%s", r.err, r.out)
+	}
+	if !strings.Contains(r.calls, "get runtimeclass -- gvisor") {
+		t.Errorf("RuntimeClass lookup not after --:\n%s", r.calls)
+	}
+
+	r = runApplyIso(t, "--kubeconfig=/tmp/evil", "", "")
+	if r.err != nil {
+		t.Fatalf("apply: %v\n%s", r.err, r.out)
+	}
+	if strings.Contains(r.calls, "evil") || strings.Contains(r.calls, "get runtimeclass") {
+		t.Errorf("a flag-shaped isolation class reached kubectl:\n%s", r.calls)
+	}
+	if !strings.Contains(r.out, "not a RuntimeClass name") {
+		t.Errorf("no warning for a bad isolation class:\n%s", r.out)
 	}
 }

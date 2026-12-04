@@ -31,7 +31,12 @@ printf '%s\n' "$manifest" | $KUBECTL apply -f -
 # cluster has no such handler the provider fails every dispatch (by design: it will
 # not run unisolated under an isolated class), so say so up front.
 iso=$($KUBECTL get agentproviderclass isolated --request-timeout=10s -o jsonpath='{.spec.defaultIsolationClass}')
-if ! $KUBECTL get runtimeclass "$iso" >/dev/null 2>&1; then
+# The name comes from the cluster: check it is a RuntimeClass name (a DNS subdomain)
+# and end kubectl's options before it, so it cannot be read as a flag.
+name='^[a-z0-9]([-a-z0-9]*[a-z0-9])?(\.[a-z0-9]([-a-z0-9]*[a-z0-9])?)*$'
+if [ "${#iso}" -gt 253 ] || ! [[ $iso =~ $name ]]; then
+	echo "WARNING: the 'isolated' class's defaultIsolationClass is not a RuntimeClass name, so its runs will FAIL at dispatch."
+elif ! $KUBECTL get runtimeclass -- "$iso" >/dev/null 2>&1; then
 	echo "WARNING: the 'isolated' class sets defaultIsolationClass: $iso, but no such RuntimeClass"
 	echo "  exists, so its runs will FAIL at dispatch until one is installed:"
 	echo "    make install-gvisor KIND_CLUSTER=${KIND_CLUSTER:-<cluster>}   (kind only; elsewhere install a '$iso' RuntimeClass yourself)"

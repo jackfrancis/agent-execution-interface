@@ -6,6 +6,7 @@ import (
 	"strings"
 	"testing"
 
+	corev1 "k8s.io/api/core/v1"
 	networkingv1 "k8s.io/api/networking/v1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/client-go/kubernetes/fake"
@@ -55,6 +56,7 @@ func TestEnsureRuntimeNamespace(t *testing.T) {
 	}
 	for k, v := range map[string]string{
 		"app.kubernetes.io/managed-by":       "aei",
+		EgressOwnerLabel:                     EgressOwnerAEI,
 		"pod-security.kubernetes.io/enforce": "restricted",
 		"pod-security.kubernetes.io/warn":    "restricted",
 		"pod-security.kubernetes.io/audit":   "restricted",
@@ -103,12 +105,13 @@ func TestEnsureRuntimeNamespace(t *testing.T) {
 	}
 }
 
-// adminEgress is a policy an admin put in a runtime namespace that restricts its
-// pods' egress (here to DNS only).
+// adminEgress is a policy an admin put in a runtime namespace that restricts egress
+// for the pods it selects (only monitoring pods here, to DNS).
 func adminEgress(ns string) *networkingv1.NetworkPolicy {
 	return &networkingv1.NetworkPolicy{
-		ObjectMeta: metav1.ObjectMeta{Name: "dns-only", Namespace: ns},
+		ObjectMeta: metav1.ObjectMeta{Name: "monitoring-dns-only", Namespace: ns},
 		Spec: networkingv1.NetworkPolicySpec{
+			PodSelector: metav1.LabelSelector{MatchLabels: map[string]string{"app": "monitoring"}},
 			PolicyTypes: []networkingv1.PolicyType{networkingv1.PolicyTypeEgress},
 			Egress: []networkingv1.NetworkPolicyEgressRule{{
 				To: []networkingv1.NetworkPolicyPeer{{NamespaceSelector: &metav1.LabelSelector{
@@ -119,50 +122,107 @@ func adminEgress(ns string) *networkingv1.NetworkPolicy {
 	}
 }
 
-// TestEnsureRuntimeNamespaceLeavesAdminEgress verifies AEI does not add its egress
-// policy where an admin already restricts egress: NetworkPolicies add up, so it would
-// widen the admin's policy. A policy that only governs ingress does not count.
-func TestEnsureRuntimeNamespaceLeavesAdminEgress(t *testing.T) {
+func namespaceObj(name string, labels map[string]string) *corev1.Namespace {
+	return &corev1.Namespace{ObjectMeta: metav1.ObjectMeta{Name: name, Labels: labels}}
+}
+
+var egressOwned = map[string]string{EgressOwnerLabel: EgressOwnerAEI}
+
+// TestEnsureRuntimeNamespaceUnlabelledLeavesEgress: an existing namespace AEI was not
+// given egress in (one an older AEI made, or an admin's) gets the deny-ingress policy
+// but no egress policy, since AEI cannot see every engine's policies there and its
+// own could widen them. Its labels are not touched.
+func TestEnsureRuntimeNamespaceUnlabelledLeavesEgress(t *testing.T) {
+	ctx := context.Background()
+	kube := fake.NewSimpleClientset(namespaceObj("gofer-runtime", map[string]string{"app.kubernetes.io/managed-by": "aei"}))
+	if err := EnsureRuntimeNamespace(ctx, kube, "gofer-runtime"); err != nil {
+		t.Fatalf("ensure: %v", err)
+	}
+	if _, err := kube.NetworkingV1().NetworkPolicies("gofer-runtime").Get(ctx, egressPolicy, metav1.GetOptions{}); err == nil {
+		t.Errorf("%s added to a namespace whose egress is not AEI's", egressPolicy)
+	}
+	if _, err := kube.NetworkingV1().NetworkPolicies("gofer-runtime").Get(ctx, denyIngressPolicy, metav1.GetOptions{}); err != nil {
+		t.Errorf("deny-ingress policy not created: %v", err)
+	}
+	ns, _ := kube.CoreV1().Namespaces().Get(ctx, "gofer-runtime", metav1.GetOptions{})
+	if len(ns.Labels) != 1 {
+		t.Errorf("existing namespace's labels changed: %v", ns.Labels)
+	}
+}
+
+// TestEnsureRuntimeNamespaceOptIn: an admin's label hands an existing namespace's
+// egress to AEI, and a policy that only governs ingress is no conflict.
+func TestEnsureRuntimeNamespaceOptIn(t *testing.T) {
 	ctx := context.Background()
 	ingressOnly := &networkingv1.NetworkPolicy{
 		ObjectMeta: metav1.ObjectMeta{Name: "ingress-only", Namespace: "gofer-runtime"},
 		Spec:       networkingv1.NetworkPolicySpec{PolicyTypes: []networkingv1.PolicyType{networkingv1.PolicyTypeIngress}},
 	}
-	kube := fake.NewSimpleClientset(ingressOnly, adminEgress("gofer-runtime"))
-	if err := EnsureRuntimeNamespace(ctx, kube, "gofer-runtime"); err != nil {
-		t.Fatalf("ensure: %v", err)
-	}
-	if _, err := kube.NetworkingV1().NetworkPolicies("gofer-runtime").Get(ctx, egressPolicy, metav1.GetOptions{}); err == nil {
-		t.Fatalf("%s was added beside the admin's egress policy, widening it", egressPolicy)
-	}
-	if _, err := kube.NetworkingV1().NetworkPolicies("gofer-runtime").Get(ctx, denyIngressPolicy, metav1.GetOptions{}); err != nil {
-		t.Errorf("deny-ingress policy not created: %v", err)
-	}
-
-	// Only an ingress policy: AEI's egress policy goes in.
-	kube = fake.NewSimpleClientset(ingressOnly)
+	kube := fake.NewSimpleClientset(namespaceObj("gofer-runtime", egressOwned), ingressOnly)
 	if err := EnsureRuntimeNamespace(ctx, kube, "gofer-runtime"); err != nil {
 		t.Fatalf("ensure: %v", err)
 	}
 	if _, err := kube.NetworkingV1().NetworkPolicies("gofer-runtime").Get(ctx, egressPolicy, metav1.GetOptions{}); err != nil {
-		t.Errorf("%s not created beside an ingress-only policy: %v", egressPolicy, err)
+		t.Errorf("%s not created in a namespace labelled to AEI: %v", egressPolicy, err)
 	}
 }
 
-// TestEnsureRuntimeNamespaceEgressConflict verifies a namespace holding both AEI's
-// egress policy and an admin's (added after AEI's) fails instead of running with the
-// admin's restriction silently overridden.
+// TestEnsureRuntimeNamespaceEgressConflict: where egress is AEI's, any other policy
+// that governs egress fails dispatch, even one that selects only some pods (which
+// would leave the run pods unrestricted if AEI stood aside), and whether or not AEI's
+// policy is there yet.
 func TestEnsureRuntimeNamespaceEgressConflict(t *testing.T) {
 	ctx := context.Background()
-	kube := fake.NewSimpleClientset()
+	kube := fake.NewSimpleClientset(namespaceObj("gofer-runtime", egressOwned), adminEgress("gofer-runtime"))
+	err := EnsureRuntimeNamespace(ctx, kube, "gofer-runtime")
+	if err == nil || !strings.Contains(err.Error(), "monitoring-dns-only") {
+		t.Fatalf("ensure beside an admin egress policy = %v, want an error naming it", err)
+	}
+	if _, err := kube.NetworkingV1().NetworkPolicies("gofer-runtime").Get(ctx, egressPolicy, metav1.GetOptions{}); err == nil {
+		t.Errorf("%s was added beside the admin's egress policy", egressPolicy)
+	}
+
+	// Added after AEI's.
+	kube = fake.NewSimpleClientset()
 	if err := EnsureRuntimeNamespace(ctx, kube, "gofer-runtime"); err != nil {
 		t.Fatalf("first ensure: %v", err)
 	}
 	if _, err := kube.NetworkingV1().NetworkPolicies("gofer-runtime").Create(ctx, adminEgress("gofer-runtime"), metav1.CreateOptions{}); err != nil {
 		t.Fatal(err)
 	}
-	err := EnsureRuntimeNamespace(ctx, kube, "gofer-runtime")
-	if err == nil || !strings.Contains(err.Error(), "dns-only") || !strings.Contains(err.Error(), egressPolicy) {
-		t.Fatalf("ensure with both egress policies = %v, want an error naming both", err)
+	if err := EnsureRuntimeNamespace(ctx, kube, "gofer-runtime"); err == nil || !strings.Contains(err.Error(), "monitoring-dns-only") {
+		t.Fatalf("ensure with both egress policies = %v, want an error naming the admin's", err)
+	}
+}
+
+// TestEnsureRuntimeNamespaceUpdatesStalePolicy: AEI's own policy from an older AEI
+// (without GCP's IPv6 endpoint) is brought up to date; a policy by that name that
+// AEI did not create is an error, not overwritten.
+func TestEnsureRuntimeNamespaceUpdatesStalePolicy(t *testing.T) {
+	ctx := context.Background()
+	stale := RuntimeEgressPolicy("gofer-runtime")
+	stale.Spec.Egress[1].To[1].IPBlock.Except = []string{"fd00:ec2::254/128"}
+	kube := fake.NewSimpleClientset(namespaceObj("gofer-runtime", egressOwned), stale)
+	if err := EnsureRuntimeNamespace(ctx, kube, "gofer-runtime"); err != nil {
+		t.Fatalf("ensure: %v", err)
+	}
+	got, err := kube.NetworkingV1().NetworkPolicies("gofer-runtime").Get(ctx, egressPolicy, metav1.GetOptions{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !reflect.DeepEqual(got.Spec, RuntimeEgressPolicy("gofer-runtime").Spec) {
+		t.Errorf("stale policy not updated: %+v", got.Spec.Egress)
+	}
+
+	foreign := RuntimeEgressPolicy("gofer-runtime")
+	foreign.Labels = nil
+	foreign.Spec.Egress = foreign.Spec.Egress[:1]
+	kube = fake.NewSimpleClientset(namespaceObj("gofer-runtime", egressOwned), foreign)
+	if err := EnsureRuntimeNamespace(ctx, kube, "gofer-runtime"); err == nil || !strings.Contains(err.Error(), "did not create") {
+		t.Fatalf("ensure with a foreign %s = %v, want an error", egressPolicy, err)
+	}
+	got, _ = kube.NetworkingV1().NetworkPolicies("gofer-runtime").Get(ctx, egressPolicy, metav1.GetOptions{})
+	if len(got.Spec.Egress) != 1 {
+		t.Error("a policy AEI did not create was overwritten")
 	}
 }
