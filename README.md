@@ -104,12 +104,25 @@ make public-key KUBECONFIG=/path/to/kubeconfig
   `RUNTIME_TOLERATIONS`; the class sample documents each.
 - A runtime namespace AEI creates (`{app}-runtime`) enforces `restricted`, denies all
   ingress, and has an egress NetworkPolicy, `aei-runtime-egress`, that allows every
-  pod and every outside address except the cloud instance metadata endpoint
-  (169.254.169.254), from which a pod could otherwise take the node's cloud
-  credentials. NetworkPolicies need a policy engine (Cilium on AKS: `make create-aks`
-  sets it up). A namespace AEI created before this keeps its labels (AEI only
-  creates) but gets the egress policy on the next run; label it yourself:
+  pod and every outside address except the cloud instance metadata endpoints
+  (169.254.169.254; on IPv6, AWS's fd00:ec2::254 and GCP's fd20:ce::254), from which
+  a pod could otherwise take the node's cloud credentials. A namespace AEI created
+  before this keeps its labels (AEI only creates) but gets the egress policy on the
+  next run; label it yourself:
   `kubectl label ns <app>-runtime pod-security.kubernetes.io/enforce=restricted`.
+  - NetworkPolicies add up: a pod may send whatever any policy selecting it allows.
+    So if the namespace already has an egress policy of its own, AEI adds none, since
+    it would widen yours; keep the metadata endpoints out of yours. A namespace with
+    both (yours added after AEI's) fails its runs until one is deleted. For a deny
+    that no namespace policy can undo, use your engine's cluster-wide policy (with
+    Cilium, a CiliumClusterwideNetworkPolicy).
+  - NetworkPolicies do nothing without a policy engine: the cluster accepts them and
+    nothing enforces them. On AKS the engine is chosen when the cluster is created
+    (Azure CNI powered by Cilium is one); `make create-aks` reports a cluster's engine
+    but does not set one, and a reused cluster keeps the one it has
+    (`az aks show --query networkProfile.networkPolicy`).
+  - The `k8s-job` class runs in `aei-system`, which an admin owns, so its runs get the
+    pod restrictions above but not this egress policy.
 
 ### Example: an AKS cluster
 

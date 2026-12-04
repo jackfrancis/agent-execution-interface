@@ -155,37 +155,27 @@ GVISOR_RELEASE ?= release/latest
 # class's isolation, and only a cluster without one gets gvisor. Several targets
 # re-apply the class (agent-sandbox-enable, agent-sandbox-smoke, provider), and
 # without this a later run of one of them would quietly reset a Kata cluster to gvisor.
-ISOLATION_CLASS ?= $(or $(shell $(KUBECTL) get agentproviderclass isolated --request-timeout=5s -o jsonpath='{.spec.defaultIsolationClass}' 2>/dev/null),gvisor)
+#
 # The taints the 'isolated' class's runs tolerate, as the class's `tolerations`
 # parameter: "key=value:NoSchedule[,…]", the form `kubectl taint` uses. Set it to the
 # taint on a node pool reserved for agent runs, e.g. the one create-aks puts on the
-# Kata pool. Like ISOLATION_CLASS, when it is not given a cluster that already has the
-# class keeps the class's value. The controller reads a class when it first uses it,
-# so after CHANGING this on a running install, restart the controller
+# Kata pool. The controller reads a class when it first uses it, so after CHANGING
+# this on a running install, restart the controller
 # (kubectl -n aei-system rollout restart deploy/aei-controller).
-RUNTIME_TOLERATIONS ?= $(shell $(KUBECTL) get agentproviderclass isolated --request-timeout=5s -o jsonpath='{.spec.parameters.tolerations}' 2>/dev/null)
+#
 # The 'isolated' class's run-pod shape, its parameters of the same name (see the
 # class sample): RUNTIME_RUN_AS_USER (runAsUser, default 65532), RUNTIME_READ_ONLY_ROOT
 # (readOnlyRootFilesystem, true|false), RUNTIME_SCRATCH (scratchSize, e.g. 2Gi: a
 # writable /tmp), RUNTIME_REQUESTS and RUNTIME_LIMITS (requests / limits,
-# "cpu=250m,memory=1Gi"). Under Kata the memory limit sizes each run's VM. Like
-# RUNTIME_TOLERATIONS, each keeps the live class's value when not given.
-class_param = $(shell $(KUBECTL) get agentproviderclass isolated --request-timeout=5s -o jsonpath='{.spec.parameters.$(1)}' 2>/dev/null)
-RUNTIME_RUN_AS_USER ?= $(call class_param,runAsUser)
-RUNTIME_READ_ONLY_ROOT ?= $(call class_param,readOnlyRootFilesystem)
-RUNTIME_SCRATCH ?= $(call class_param,scratchSize)
-RUNTIME_REQUESTS ?= $(call class_param,requests)
-RUNTIME_LIMITS ?= $(call class_param,limits)
-# Apply the 'isolated' (agent-sandbox) class with ISOLATION_CLASS as both its default
-# isolation and its advertised ISOLATION: capability, so the two cannot drift.
-APPLY_ISOLATED_CLASS = sed -e 's|^  defaultIsolationClass: gvisor$$|  defaultIsolationClass: $(ISOLATION_CLASS)|' \
-	-e 's|"ISOLATION:gvisor"|"ISOLATION:$(ISOLATION_CLASS)"|' \
-	-e 's|^    tolerations: ""$$|    tolerations: "$(RUNTIME_TOLERATIONS)"|' \
-	-e 's|^    runAsUser: ""$$|    runAsUser: "$(RUNTIME_RUN_AS_USER)"|' \
-	-e 's|^    readOnlyRootFilesystem: ""$$|    readOnlyRootFilesystem: "$(RUNTIME_READ_ONLY_ROOT)"|' \
-	-e 's|^    scratchSize: ""$$|    scratchSize: "$(RUNTIME_SCRATCH)"|' \
-	-e 's|^    requests: ""$$|    requests: "$(RUNTIME_REQUESTS)"|' \
-	-e 's|^    limits: ""$$|    limits: "$(RUNTIME_LIMITS)"|' $(SAMPLES)/agentproviderclass-agent-sandbox.yaml | $(KUBECTL) apply -f -
+# "cpu=250m,memory=1Gi"). Under Kata the memory limit sizes each run's VM.
+#
+# Like ISOLATION_CLASS, each keeps the live class's value when not given; set to ""
+# (e.g. RUNTIME_LIMITS=) it clears it. None is a make variable with a default: make
+# passes them through as given (command line or environment) to
+# hack/isolatedclass/apply.sh, which reads the live class once as data, stops if it
+# cannot (anything but NotFound), and renders the sample without putting any value
+# into shell source.
+APPLY_ISOLATED_CLASS = KUBECTL="$(KUBECTL)" KIND_CLUSTER="$(KIND_CLUSTER)" hack/isolatedclass/apply.sh $(SAMPLES)/agentproviderclass-agent-sandbox.yaml
 # The local registry the durable substrate pulls actor images from (stood up by
 # install-agent-substrate). agent-substrate-enable builds the ateom-gvisor image here
 # and pins the durable class's ateomImage to the pushed digest.
@@ -448,9 +438,7 @@ providers: check-cluster ## wire default AgentProviderClasses for PROVIDERS=<nam
 		case "$$p" in \
 			k8s-job) $(KUBECTL) apply -f $(SAMPLES)/agentproviderclass-k8s-job.yaml;; \
 			agent-sandbox) $(KUBECTL) apply -f controller/config/rbac/agent-sandbox.yaml; \
-				$(APPLY_ISOLATED_CLASS); \
-				$(KUBECTL) get runtimeclass $(ISOLATION_CLASS) >/dev/null 2>&1 || \
-					echo "  WARNING: no '$(ISOLATION_CLASS)' RuntimeClass yet — isolated runs fail at dispatch until: make install-gvisor KIND_CLUSTER=$(KIND_CLUSTER) (kind only; elsewhere install a '$(ISOLATION_CLASS)' RuntimeClass yourself)";; \
+				$(APPLY_ISOLATED_CLASS) || exit 1;; \
 			agent-substrate) $(KUBECTL) apply -f controller/config/rbac/agent-substrate.yaml; \
 				$(KUBECTL) apply -f $(SAMPLES)/agentproviderclass-agent-substrate.yaml; \
 				$(MAKE) durable-class-hints KIND_CLUSTER=$(KIND_CLUSTER);; \
@@ -474,6 +462,22 @@ provider: ## install ONE provider's default class: PROVIDER=<k8s-job|agent-sandb
 .PHONY: install-agent-sandbox
 install-agent-sandbox: check-cluster ## install upstream agent-sandbox (core + extensions) at AGENT_SANDBOX_VERSION
 	@echo "installing agent-sandbox $(AGENT_SANDBOX_VERSION) (core + extensions) on $(TARGET)..."
+	@# Upstream's controller meets the Pod Security "baseline" profile, not "restricted"
+	@# (no runAsNonRoot or seccomp); run pods live elsewhere. Upstream's manifest makes
+	@# an unlabelled namespace, which a cluster defaulting to "restricted" would refuse
+	@# the controller in, so make and label the namespace first. An admin's own enforce
+	@# label stays, but "restricted" stops here: the controller could never start.
+	$(KUBECTL) create namespace agent-sandbox-system --dry-run=client -o yaml | $(KUBECTL) apply -f -
+	@enforce=$$($(KUBECTL) get namespace agent-sandbox-system -o jsonpath='{.metadata.labels.pod-security\.kubernetes\.io/enforce}') || exit 1; \
+	case "$$enforce" in \
+		"") $(KUBECTL) label namespace agent-sandbox-system --overwrite \
+			pod-security.kubernetes.io/enforce=baseline pod-security.kubernetes.io/audit=restricted;; \
+		restricted) echo "ERROR: namespace agent-sandbox-system enforces Pod Security \"restricted\", which upstream's" >&2; \
+			echo "  agent-sandbox controller does not meet (it meets \"baseline\"). Label it baseline, then re-run:" >&2; \
+			echo "  kubectl label namespace agent-sandbox-system --overwrite pod-security.kubernetes.io/enforce=baseline" >&2; \
+			exit 1;; \
+		*) echo "namespace agent-sandbox-system keeps its own Pod Security label enforce=$$enforce";; \
+	esac
 	$(KUBECTL) apply -f https://github.com/kubernetes-sigs/agent-sandbox/releases/download/$(AGENT_SANDBOX_VERSION)/sandbox-with-extensions.yaml
 	@echo "waiting for the Sandbox CRD to be established..."
 	$(KUBECTL) wait --for=condition=established --timeout=60s crd/sandboxes.agents.x-k8s.io
@@ -484,10 +488,6 @@ install-agent-sandbox: check-cluster ## install upstream agent-sandbox (core + e
 		secret/agent-sandbox-webhook-certs role/agent-sandbox-controller \
 		rolebinding/agent-sandbox-controller --ignore-not-found
 	$(KUBECTL) -n agent-sandbox-system rollout status deploy/agent-sandbox-controller --timeout=180s
-	@# Upstream's controller meets the Pod Security "baseline" profile, not "restricted"
-	@# (no runAsNonRoot or seccomp). Enforce what it meets; run pods live elsewhere.
-	$(KUBECTL) label namespace agent-sandbox-system --overwrite \
-		pod-security.kubernetes.io/enforce=baseline pod-security.kubernetes.io/audit=restricted
 	@echo "agent-sandbox $(AGENT_SANDBOX_VERSION) installed on $(TARGET). Enable the AEI-side delta with:"
 	@echo "  make agent-sandbox-enable $(TARGET_ARG)   (or wire a class via PROVIDERS=agent-sandbox on make dev-up / make deploy)"
 
@@ -521,13 +521,6 @@ agent-sandbox-enable: ## grant the controller Sandbox RBAC + a sample class (nee
 		exit 1; }
 	$(KUBECTL) apply -f controller/config/rbac/agent-sandbox.yaml
 	$(APPLY_ISOLATED_CLASS)
-	@# The class asks for ISOLATION_CLASS isolation, which resolves to a pod RuntimeClass. If
-	@# the cluster has no such handler the provider fails every dispatch (by design —
-	@# it will not run unisolated under an isolated class), so say so up front.
-	@$(KUBECTL) get runtimeclass $(ISOLATION_CLASS) >/dev/null 2>&1 || { \
-		echo "WARNING: this class sets defaultIsolationClass: $(ISOLATION_CLASS), but no such"; \
-		echo "  RuntimeClass exists — runs will FAIL at dispatch until you install it:"; \
-		echo "    make install-gvisor KIND_CLUSTER=$(KIND_CLUSTER)"; }
 	@echo "agent-sandbox enabled. RBAC is evaluated server-side per request, so a"
 	@echo "running controller picks up the new Sandbox permission with no restart."
 

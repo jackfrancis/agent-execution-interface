@@ -151,6 +151,7 @@ func TestParsePodShapeRejectsMalformed(t *testing.T) {
 		{"runAsUser", "0"},
 		{"runAsUser", "-1"},
 		{"runAsUser", "nobody"},
+		{"runAsUser", "2147483648"}, // above Kubernetes' UID range
 		{"readOnlyRootFilesystem", "yes"},
 		{"automountServiceAccountToken", "1"},
 		{"scratchSize", "lots"},
@@ -165,6 +166,9 @@ func TestParsePodShapeRejectsMalformed(t *testing.T) {
 		if err == nil || !strings.Contains(err.Error(), tc.param) {
 			t.Errorf("%s=%q: err = %v, want an error naming %s", tc.param, tc.value, err, tc.param)
 		}
+	}
+	if s, err := ParsePodShape(params(map[string]string{"runAsUser": "2147483647"})); err != nil || s.RunAsUser != 2147483647 {
+		t.Errorf("runAsUser at Kubernetes' maximum UID: shape %+v, err %v", s, err)
 	}
 	if _, err := ParsePodShape(params(map[string]string{"requests": "memory=2Gi", "limits": "memory=1Gi"})); err == nil {
 		t.Error("a request above its limit was accepted")

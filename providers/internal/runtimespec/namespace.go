@@ -70,10 +70,11 @@ const egressPolicy = "aei-runtime-egress"
 // metadataEndpoints are the cloud instance metadata addresses a runtime pod must not
 // reach: from there a pod can obtain the NODE's cloud credentials (on AKS, a token
 // for every managed identity on the node, the kubelet's AcrPull identity included).
-// 169.254.169.254 is Azure's, AWS's IPv4 and GCP's; fd00:ec2::254 is AWS's IPv6 one.
+// 169.254.169.254 is Azure's, AWS's and GCP's IPv4 one; fd00:ec2::254 is AWS's IPv6
+// one and fd20:ce::254 GCP's (Azure has none on IPv6).
 var metadataEndpoints = struct{ v4, v6 []string }{
 	v4: []string{"169.254.169.254/32"},
-	v6: []string{"fd00:ec2::254/128"},
+	v6: []string{"fd00:ec2::254/128", "fd20:ce::254/128"},
 }
 
 // PodSecurityLabels are the Pod Security Admission labels on a namespace AEI creates
@@ -90,16 +91,24 @@ var PodSecurityLabels = map[string]string{
 //     "restricted" profile (PodSecurityLabels);
 //   - a default-deny-INGRESS NetworkPolicy, so a runtime pod cannot be connected to
 //     by other tenants' workloads;
-//   - an EGRESS NetworkPolicy that allows everything (every pod in the cluster, and
-//     any address outside it) except the cloud instance metadata endpoints. The
-//     runtime must reach its app's callback plane and external model/tool APIs, so
-//     egress stays open otherwise.
+//   - an EGRESS NetworkPolicy, RuntimeEgressPolicy, that allows everything (every
+//     pod in the cluster, and any address outside it) except the cloud instance
+//     metadata endpoints. The runtime must reach its app's callback plane and
+//     external model/tool APIs, so egress stays open otherwise.
 //
 // Both policies take effect only on a cluster with a NetworkPolicy engine. Pods are
 // allowed by a namespaceSelector rule, not by the ipBlock: some engines (Cilium) apply
 // an ipBlock only to addresses outside the cluster, so 0.0.0.0/0 alone would cut a
 // runtime off from DNS and every in-cluster service. Endpoints on the host network
 // (a node, a hostNetwork pod) are neither, and under such an engine stay unreachable.
+//
+// NetworkPolicies add up: a pod may send whatever ANY policy selecting it allows. So
+// the egress policy is installed only in a namespace with no egress policy of its
+// own. If an admin already restricts egress there (say to DNS and the broker), adding
+// RuntimeEgressPolicy would widen that to almost everything; egress is left to the
+// admin's policy instead, which must then keep the metadata endpoints out itself. If
+// the namespace has both (an admin's policy added after AEI's), it is an error, and
+// no run starts there until one of them is deleted.
 //
 // It is idempotent and only creates: an existing namespace or policy is left as-is,
 // so a namespace AEI created before this change keeps its labels (it still gets any
@@ -128,25 +137,64 @@ func EnsureRuntimeNamespace(ctx context.Context, kube kubernetes.Interface, ns s
 		return fmt.Errorf("ensure runtime namespace %q: %w", ns, err)
 	}
 
-	for _, np := range []*networkingv1.NetworkPolicy{
-		{
+	policies := kube.NetworkingV1().NetworkPolicies(ns)
+	if _, err := policies.Get(ctx, denyIngressPolicy, metav1.GetOptions{}); apierrors.IsNotFound(err) {
+		np := &networkingv1.NetworkPolicy{
 			ObjectMeta: metav1.ObjectMeta{Name: denyIngressPolicy, Namespace: ns, Labels: managedBy},
 			Spec: networkingv1.NetworkPolicySpec{
 				PodSelector: metav1.LabelSelector{},                                    // all pods in the namespace
 				PolicyTypes: []networkingv1.PolicyType{networkingv1.PolicyTypeIngress}, // no Ingress rules → deny all ingress
 			},
-		},
-		RuntimeEgressPolicy(ns),
-	} {
-		if _, err := kube.NetworkingV1().NetworkPolicies(ns).Get(ctx, np.Name, metav1.GetOptions{}); apierrors.IsNotFound(err) {
-			if _, err := kube.NetworkingV1().NetworkPolicies(ns).Create(ctx, np, metav1.CreateOptions{}); err != nil && !apierrors.IsAlreadyExists(err) {
-				return fmt.Errorf("ensure %s in %q: %w", np.Name, ns, err)
-			}
-		} else if err != nil {
-			return fmt.Errorf("ensure %s in %q: %w", np.Name, ns, err)
+		}
+		if _, err := policies.Create(ctx, np, metav1.CreateOptions{}); err != nil && !apierrors.IsAlreadyExists(err) {
+			return fmt.Errorf("ensure %s in %q: %w", denyIngressPolicy, ns, err)
+		}
+	} else if err != nil {
+		return fmt.Errorf("ensure %s in %q: %w", denyIngressPolicy, ns, err)
+	}
+
+	list, err := policies.List(ctx, metav1.ListOptions{})
+	if err != nil {
+		if apierrors.IsForbidden(err) {
+			return fmt.Errorf("ensure %s in %q: the controller may not list NetworkPolicies; re-apply controller/config/rbac/agent-sandbox.yaml: %w", egressPolicy, ns, err)
+		}
+		return fmt.Errorf("ensure %s in %q: %w", egressPolicy, ns, err)
+	}
+	ours, others := false, []string{}
+	for _, np := range list.Items {
+		switch {
+		case np.Name == egressPolicy:
+			ours = true
+		case governsEgress(np):
+			others = append(others, np.Name)
 		}
 	}
+	switch {
+	case ours && len(others) > 0:
+		return fmt.Errorf("runtime namespace %q has AEI's egress NetworkPolicy %s and its own (%s); NetworkPolicies add up, so %s overrides their restrictions: delete one",
+			ns, egressPolicy, strings.Join(others, ", "), egressPolicy)
+	case ours || len(others) > 0:
+		return nil // AEI's policy is in place, or egress is the admin's
+	}
+	if _, err := policies.Create(ctx, RuntimeEgressPolicy(ns), metav1.CreateOptions{}); err != nil && !apierrors.IsAlreadyExists(err) {
+		return fmt.Errorf("ensure %s in %q: %w", egressPolicy, ns, err)
+	}
 	return nil
+}
+
+// governsEgress reports whether np restricts egress for the pods it selects. The API
+// server sets policyTypes on every stored policy; a policy without them restricts
+// egress only if it has egress rules.
+func governsEgress(np networkingv1.NetworkPolicy) bool {
+	if len(np.Spec.PolicyTypes) == 0 {
+		return len(np.Spec.Egress) > 0
+	}
+	for _, t := range np.Spec.PolicyTypes {
+		if t == networkingv1.PolicyTypeEgress {
+			return true
+		}
+	}
+	return false
 }
 
 // RuntimeEgressPolicy is the egress NetworkPolicy for a runtime namespace (see

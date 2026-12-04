@@ -2,6 +2,7 @@ package runtimespec
 
 import (
 	"fmt"
+	"math"
 	"strconv"
 	"strings"
 
@@ -28,8 +29,8 @@ const (
 // The zero value is the default: UID DefaultRunAsUser, a writable root filesystem,
 // no scratch volume, no requests or limits, and no ServiceAccount token mounted.
 type PodShape struct {
-	// RunAsUser is the UID and GID the container runs as; 0 means DefaultRunAsUser
-	// (root is not allowed). Class parameter "runAsUser".
+	// RunAsUser is the UID and GID the container runs as, at most 2147483647; 0
+	// means DefaultRunAsUser (root is not allowed). Class parameter "runAsUser".
 	RunAsUser int64
 	// ReadOnlyRootFilesystem makes the image's filesystem read-only; pair it with
 	// Scratch for somewhere to write. Class parameter "readOnlyRootFilesystem".
@@ -55,9 +56,10 @@ type PodShape struct {
 func ParsePodShape(param func(string) string) (PodShape, error) {
 	var s PodShape
 	if v := strings.TrimSpace(param("runAsUser")); v != "" {
-		uid, err := strconv.ParseInt(v, 10, 64)
+		// Kubernetes takes UIDs and GIDs from 0 to 2147483647 (a signed 32-bit int).
+		uid, err := strconv.ParseInt(v, 10, 32)
 		if err != nil || uid <= 0 {
-			return PodShape{}, fmt.Errorf("parameter runAsUser: %q is not a UID above 0 (run pods never run as root)", v)
+			return PodShape{}, fmt.Errorf("parameter runAsUser: %q is not a UID from 1 to %d (run pods never run as root)", v, math.MaxInt32)
 		}
 		s.RunAsUser = uid
 	}

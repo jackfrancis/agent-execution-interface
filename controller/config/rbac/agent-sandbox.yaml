@@ -15,14 +15,15 @@ rules:
     verbs: ["create", "get", "list", "watch", "delete"]
   # Per-app runtime placement ("{app}-runtime" on the class) has the controller
   # provision each app's runtime namespace on demand with a default-deny-ingress
-  # NetworkPolicy. Omit these two rules if every class pins runs to a single,
+  # NetworkPolicy and a metadata-blocking egress one (list: it adds the egress one
+  # only where no other policy restricts egress). Omit these two rules if every class pins runs to a single,
   # admin-pre-provisioned namespace (a plain literal, not an {app} template).
   - apiGroups: [""]
     resources: ["namespaces"]
     verbs: ["get", "create"]
   - apiGroups: ["networking.k8s.io"]
     resources: ["networkpolicies"]
-    verbs: ["get", "create"]
+    verbs: ["get", "list", "create"]
 ---
 apiVersion: rbac.authorization.k8s.io/v1
 kind: ClusterRoleBinding

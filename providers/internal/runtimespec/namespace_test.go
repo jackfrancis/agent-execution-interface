@@ -3,6 +3,7 @@ package runtimespec
 import (
 	"context"
 	"reflect"
+	"strings"
 	"testing"
 
 	networkingv1 "k8s.io/api/networking/v1"
@@ -69,19 +70,23 @@ func TestEnsureRuntimeNamespace(t *testing.T) {
 	if !reflect.DeepEqual(eg.Spec, RuntimeEgressPolicy("gofer-runtime").Spec) {
 		t.Errorf("egress policy spec = %+v", eg.Spec)
 	}
-	allPods, metadataBlocked := false, false
+	allPods, v4Blocked, v6Blocked := false, false, false
 	for _, r := range eg.Spec.Egress {
 		for _, p := range r.To {
 			if p.NamespaceSelector != nil && len(p.NamespaceSelector.MatchLabels) == 0 && len(p.NamespaceSelector.MatchExpressions) == 0 && p.PodSelector == nil {
 				allPods = true
 			}
 			if p.IPBlock != nil && p.IPBlock.CIDR == "0.0.0.0/0" && reflect.DeepEqual(p.IPBlock.Except, []string{"169.254.169.254/32"}) {
-				metadataBlocked = true
+				v4Blocked = true
+			}
+			// AWS's and GCP's IPv6 metadata endpoints.
+			if p.IPBlock != nil && p.IPBlock.CIDR == "::/0" && reflect.DeepEqual(p.IPBlock.Except, []string{"fd00:ec2::254/128", "fd20:ce::254/128"}) {
+				v6Blocked = true
 			}
 		}
 	}
-	if !allPods || !metadataBlocked {
-		t.Errorf("egress policy must allow every pod in its own rule and block only 169.254.169.254 outside the cluster: %+v", eg.Spec.Egress)
+	if !allPods || !v4Blocked || !v6Blocked {
+		t.Errorf("egress policy must allow every pod in its own rule and block only the metadata endpoints outside the cluster: %+v", eg.Spec.Egress)
 	}
 	np, err := kube.NetworkingV1().NetworkPolicies("gofer-runtime").Get(ctx, denyIngressPolicy, metav1.GetOptions{})
 	if err != nil {
@@ -95,5 +100,69 @@ func TestEnsureRuntimeNamespace(t *testing.T) {
 	}
 	if err := EnsureRuntimeNamespace(ctx, kube, "gofer-runtime"); err != nil {
 		t.Fatalf("second ensure is not idempotent: %v", err)
+	}
+}
+
+// adminEgress is a policy an admin put in a runtime namespace that restricts its
+// pods' egress (here to DNS only).
+func adminEgress(ns string) *networkingv1.NetworkPolicy {
+	return &networkingv1.NetworkPolicy{
+		ObjectMeta: metav1.ObjectMeta{Name: "dns-only", Namespace: ns},
+		Spec: networkingv1.NetworkPolicySpec{
+			PolicyTypes: []networkingv1.PolicyType{networkingv1.PolicyTypeEgress},
+			Egress: []networkingv1.NetworkPolicyEgressRule{{
+				To: []networkingv1.NetworkPolicyPeer{{NamespaceSelector: &metav1.LabelSelector{
+					MatchLabels: map[string]string{"kubernetes.io/metadata.name": "kube-system"},
+				}}},
+			}},
+		},
+	}
+}
+
+// TestEnsureRuntimeNamespaceLeavesAdminEgress verifies AEI does not add its egress
+// policy where an admin already restricts egress: NetworkPolicies add up, so it would
+// widen the admin's policy. A policy that only governs ingress does not count.
+func TestEnsureRuntimeNamespaceLeavesAdminEgress(t *testing.T) {
+	ctx := context.Background()
+	ingressOnly := &networkingv1.NetworkPolicy{
+		ObjectMeta: metav1.ObjectMeta{Name: "ingress-only", Namespace: "gofer-runtime"},
+		Spec:       networkingv1.NetworkPolicySpec{PolicyTypes: []networkingv1.PolicyType{networkingv1.PolicyTypeIngress}},
+	}
+	kube := fake.NewSimpleClientset(ingressOnly, adminEgress("gofer-runtime"))
+	if err := EnsureRuntimeNamespace(ctx, kube, "gofer-runtime"); err != nil {
+		t.Fatalf("ensure: %v", err)
+	}
+	if _, err := kube.NetworkingV1().NetworkPolicies("gofer-runtime").Get(ctx, egressPolicy, metav1.GetOptions{}); err == nil {
+		t.Fatalf("%s was added beside the admin's egress policy, widening it", egressPolicy)
+	}
+	if _, err := kube.NetworkingV1().NetworkPolicies("gofer-runtime").Get(ctx, denyIngressPolicy, metav1.GetOptions{}); err != nil {
+		t.Errorf("deny-ingress policy not created: %v", err)
+	}
+
+	// Only an ingress policy: AEI's egress policy goes in.
+	kube = fake.NewSimpleClientset(ingressOnly)
+	if err := EnsureRuntimeNamespace(ctx, kube, "gofer-runtime"); err != nil {
+		t.Fatalf("ensure: %v", err)
+	}
+	if _, err := kube.NetworkingV1().NetworkPolicies("gofer-runtime").Get(ctx, egressPolicy, metav1.GetOptions{}); err != nil {
+		t.Errorf("%s not created beside an ingress-only policy: %v", egressPolicy, err)
+	}
+}
+
+// TestEnsureRuntimeNamespaceEgressConflict verifies a namespace holding both AEI's
+// egress policy and an admin's (added after AEI's) fails instead of running with the
+// admin's restriction silently overridden.
+func TestEnsureRuntimeNamespaceEgressConflict(t *testing.T) {
+	ctx := context.Background()
+	kube := fake.NewSimpleClientset()
+	if err := EnsureRuntimeNamespace(ctx, kube, "gofer-runtime"); err != nil {
+		t.Fatalf("first ensure: %v", err)
+	}
+	if _, err := kube.NetworkingV1().NetworkPolicies("gofer-runtime").Create(ctx, adminEgress("gofer-runtime"), metav1.CreateOptions{}); err != nil {
+		t.Fatal(err)
+	}
+	err := EnsureRuntimeNamespace(ctx, kube, "gofer-runtime")
+	if err == nil || !strings.Contains(err.Error(), "dns-only") || !strings.Contains(err.Error(), egressPolicy) {
+		t.Fatalf("ensure with both egress policies = %v, want an error naming both", err)
 	}
 }

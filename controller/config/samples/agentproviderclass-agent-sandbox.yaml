@@ -34,7 +34,7 @@ spec:
     # the controller restarts). Every run pod meets the Pod Security "restricted"
     # profile whatever is set here: non-root, RuntimeDefault seccomp, no privilege
     # escalation, no capabilities, and no ServiceAccount token.
-    #   runAsUser: UID and GID the runtime runs as ("" = 65532; never 0).
+    #   runAsUser: UID and GID the runtime runs as, 1 to 2147483647 ("" = 65532).
     #   readOnlyRootFilesystem: "true" makes the image read-only; give it scratch.
     #   scratchSize: a writable emptyDir of at most this size at /tmp, e.g. "2Gi".
     #   requests / limits: "cpu=250m,memory=1Gi[,ephemeral-storage=…]". Under a VM
