@@ -271,3 +271,27 @@ func TestActiveDeadlineCoversFractionalStart(t *testing.T) {
 		})
 	}
 }
+
+// TestPodShapeFromClassParameters: the class's pod-shape parameters reach the Job's
+// pod, which is non-root and mounts no ServiceAccount token.
+func TestPodShapeFromClassParameters(t *testing.T) {
+	opts, err := optionsFromConfig(aei.Config{Params: map[string]string{"requests": "cpu=100m", "runAsUser": "1234"}})
+	if err != nil {
+		t.Fatalf("optionsFromConfig: %v", err)
+	}
+	l := testLauncher()
+	l.opts.Shape = opts.Shape
+	ps := l.job(aei.RunSpec{ID: "r"}, aei.Credential{Value: "tok"}, l.now()).Spec.Template.Spec
+	if sc := ps.SecurityContext; sc == nil || *sc.RunAsUser != 1234 || !*sc.RunAsNonRoot {
+		t.Errorf("pod securityContext = %+v, want non-root UID 1234", sc)
+	}
+	if ps.AutomountServiceAccountToken == nil || *ps.AutomountServiceAccountToken {
+		t.Errorf("automountServiceAccountToken = %v, want false", ps.AutomountServiceAccountToken)
+	}
+	if got := ps.Containers[0].Resources.Requests.Cpu().String(); got != "100m" {
+		t.Errorf("cpu request = %s, want 100m", got)
+	}
+	if _, err := optionsFromConfig(aei.Config{Params: map[string]string{"limits": "memory=lots"}}); err == nil {
+		t.Error("a malformed limits parameter must be an error")
+	}
+}

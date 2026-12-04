@@ -92,6 +92,24 @@ make public-key KUBECONFIG=/path/to/kubeconfig
   off those nodes. It is kept across re-applies like `ISOLATION_CLASS`. After
   changing it on a running install, restart the controller, which reads a class
   when it first uses it.
+- Every run's pod meets the Kubernetes Pod Security `restricted` profile: it runs as
+  UID/GID 65532 (the class's `runAsUser` parameter, `RUNTIME_RUN_AS_USER`; never
+  root), with the runtime's default seccomp profile, no privilege escalation, no
+  Linux capabilities, and no ServiceAccount token. An image that must write outside
+  `/tmp` as root needs changing (or a `runAsUser` that owns what it writes). Size runs
+  with `RUNTIME_REQUESTS` / `RUNTIME_LIMITS` (`cpu=250m,memory=1Gi`); under Kata the
+  memory limit also sizes each run's VM, which otherwise gets about 470 MiB on AKS.
+  `RUNTIME_READ_ONLY_ROOT=true` makes the image read-only, and `RUNTIME_SCRATCH=2Gi`
+  gives it a writable `/tmp` of that size. All are kept across re-applies like
+  `RUNTIME_TOLERATIONS`; the class sample documents each.
+- A runtime namespace AEI creates (`{app}-runtime`) enforces `restricted`, denies all
+  ingress, and has an egress NetworkPolicy, `aei-runtime-egress`, that allows every
+  pod and every outside address except the cloud instance metadata endpoint
+  (169.254.169.254), from which a pod could otherwise take the node's cloud
+  credentials. NetworkPolicies need a policy engine (Cilium on AKS: `make create-aks`
+  sets it up). A namespace AEI created before this keeps its labels (AEI only
+  creates) but gets the egress policy on the next run; label it yourself:
+  `kubectl label ns <app>-runtime pod-security.kubernetes.io/enforce=restricted`.
 
 ### Example: an AKS cluster
 

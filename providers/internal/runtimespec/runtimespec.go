@@ -81,6 +81,9 @@ type Options struct {
 	// Tolerations are put on every run's pod (see ParseTolerations): the admin's
 	// placement policy for the class, e.g. onto a node pool tainted for agent runs.
 	Tolerations []corev1.Toleration
+	// Shape is the admin's security and sizing policy for the class's run pods
+	// (see ParsePodShape). Its zero value is a restricted, non-root pod.
+	Shape PodShape
 }
 
 // EnvVars adapts the substrate-neutral aei.Injection map (docs/runtime-abi.md §1)
@@ -112,7 +115,9 @@ func Container(opts Options, spec aei.RunSpec, cred aei.Credential, dispatchedAt
 }
 
 // PodSpec is the runtime pod every provider runs: one runtime container, no
-// restart (a run executes once), under the configured ServiceAccount.
+// restart (a run executes once), under the configured ServiceAccount, shaped by
+// opts.Shape (see PodShape): it always meets the Pod Security "restricted" profile,
+// and mounts no ServiceAccount token unless the class asks for one.
 //
 // The run's IsolationClass becomes the pod's RuntimeClassName — the named-selector
 // resolution docs/design.md specifies. Naming a RuntimeClass the cluster does not
@@ -129,5 +134,6 @@ func PodSpec(opts Options, spec aei.RunSpec, cred aei.Credential, dispatchedAt t
 	if iso := spec.Isolation; iso != "" {
 		ps.RuntimeClassName = &iso
 	}
+	opts.Shape.apply(&ps)
 	return ps
 }

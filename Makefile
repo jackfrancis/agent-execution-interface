@@ -164,11 +164,28 @@ ISOLATION_CLASS ?= $(or $(shell $(KUBECTL) get agentproviderclass isolated --req
 # so after CHANGING this on a running install, restart the controller
 # (kubectl -n aei-system rollout restart deploy/aei-controller).
 RUNTIME_TOLERATIONS ?= $(shell $(KUBECTL) get agentproviderclass isolated --request-timeout=5s -o jsonpath='{.spec.parameters.tolerations}' 2>/dev/null)
+# The 'isolated' class's run-pod shape, its parameters of the same name (see the
+# class sample): RUNTIME_RUN_AS_USER (runAsUser, default 65532), RUNTIME_READ_ONLY_ROOT
+# (readOnlyRootFilesystem, true|false), RUNTIME_SCRATCH (scratchSize, e.g. 2Gi: a
+# writable /tmp), RUNTIME_REQUESTS and RUNTIME_LIMITS (requests / limits,
+# "cpu=250m,memory=1Gi"). Under Kata the memory limit sizes each run's VM. Like
+# RUNTIME_TOLERATIONS, each keeps the live class's value when not given.
+class_param = $(shell $(KUBECTL) get agentproviderclass isolated --request-timeout=5s -o jsonpath='{.spec.parameters.$(1)}' 2>/dev/null)
+RUNTIME_RUN_AS_USER ?= $(call class_param,runAsUser)
+RUNTIME_READ_ONLY_ROOT ?= $(call class_param,readOnlyRootFilesystem)
+RUNTIME_SCRATCH ?= $(call class_param,scratchSize)
+RUNTIME_REQUESTS ?= $(call class_param,requests)
+RUNTIME_LIMITS ?= $(call class_param,limits)
 # Apply the 'isolated' (agent-sandbox) class with ISOLATION_CLASS as both its default
 # isolation and its advertised ISOLATION: capability, so the two cannot drift.
 APPLY_ISOLATED_CLASS = sed -e 's|^  defaultIsolationClass: gvisor$$|  defaultIsolationClass: $(ISOLATION_CLASS)|' \
 	-e 's|"ISOLATION:gvisor"|"ISOLATION:$(ISOLATION_CLASS)"|' \
-	-e 's|^    tolerations: ""$$|    tolerations: "$(RUNTIME_TOLERATIONS)"|' $(SAMPLES)/agentproviderclass-agent-sandbox.yaml | $(KUBECTL) apply -f -
+	-e 's|^    tolerations: ""$$|    tolerations: "$(RUNTIME_TOLERATIONS)"|' \
+	-e 's|^    runAsUser: ""$$|    runAsUser: "$(RUNTIME_RUN_AS_USER)"|' \
+	-e 's|^    readOnlyRootFilesystem: ""$$|    readOnlyRootFilesystem: "$(RUNTIME_READ_ONLY_ROOT)"|' \
+	-e 's|^    scratchSize: ""$$|    scratchSize: "$(RUNTIME_SCRATCH)"|' \
+	-e 's|^    requests: ""$$|    requests: "$(RUNTIME_REQUESTS)"|' \
+	-e 's|^    limits: ""$$|    limits: "$(RUNTIME_LIMITS)"|' $(SAMPLES)/agentproviderclass-agent-sandbox.yaml | $(KUBECTL) apply -f -
 # The local registry the durable substrate pulls actor images from (stood up by
 # install-agent-substrate). agent-substrate-enable builds the ateom-gvisor image here
 # and pins the durable class's ateomImage to the pushed digest.
@@ -467,6 +484,10 @@ install-agent-sandbox: check-cluster ## install upstream agent-sandbox (core + e
 		secret/agent-sandbox-webhook-certs role/agent-sandbox-controller \
 		rolebinding/agent-sandbox-controller --ignore-not-found
 	$(KUBECTL) -n agent-sandbox-system rollout status deploy/agent-sandbox-controller --timeout=180s
+	@# Upstream's controller meets the Pod Security "baseline" profile, not "restricted"
+	@# (no runAsNonRoot or seccomp). Enforce what it meets; run pods live elsewhere.
+	$(KUBECTL) label namespace agent-sandbox-system --overwrite \
+		pod-security.kubernetes.io/enforce=baseline pod-security.kubernetes.io/audit=restricted
 	@echo "agent-sandbox $(AGENT_SANDBOX_VERSION) installed on $(TARGET). Enable the AEI-side delta with:"
 	@echo "  make agent-sandbox-enable $(TARGET_ARG)   (or wire a class via PROVIDERS=agent-sandbox on make dev-up / make deploy)"
 

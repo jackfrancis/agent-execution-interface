@@ -63,15 +63,21 @@ type Options struct {
 	BrokerURL      string
 	// Tolerations go on every run's pod; see runtimespec.ParseTolerations.
 	Tolerations []corev1.Toleration
+	// Shape is the run pods' security and sizing policy; see runtimespec.ParsePodShape.
+	Shape runtimespec.PodShape
 }
 
 // optionsFromConfig reads the provider class parameters. It fails on a malformed
-// "tolerations" value, so a typo stops the class from loading instead of leaving
-// its runs Pending.
+// "tolerations" or pod-shape value (runtimespec.ParsePodShape), so a typo stops the
+// class from loading instead of leaving its runs Pending.
 func optionsFromConfig(cfg aei.Config) (Options, error) {
 	tolerations, err := runtimespec.ParseTolerations(cfg.Param("tolerations"))
 	if err != nil {
 		return Options{}, fmt.Errorf("agent-sandbox: parameter tolerations: %w", err)
+	}
+	shape, err := runtimespec.ParsePodShape(cfg.Param)
+	if err != nil {
+		return Options{}, fmt.Errorf("agent-sandbox: %w", err)
 	}
 	ns := cfg.Param("namespace")
 	if ns == "" {
@@ -84,6 +90,7 @@ func optionsFromConfig(cfg aei.Config) (Options, error) {
 		ControlURL:     cfg.Param("controlURL"),
 		BrokerURL:      cfg.Param("brokerURL"),
 		Tolerations:    tolerations,
+		Shape:          shape,
 	}, nil
 }
 
@@ -254,6 +261,7 @@ func (l *Launcher) sandbox(spec aei.RunSpec, cred aei.Credential, dispatchedAt t
 		ControlURL:     l.opts.ControlURL,
 		BrokerURL:      l.opts.BrokerURL,
 		Tolerations:    l.opts.Tolerations,
+		Shape:          l.opts.Shape,
 	}, spec, cred, dispatchedAt)
 	podMap, _ := runtime.DefaultUnstructuredConverter.ToUnstructured(&pod)
 

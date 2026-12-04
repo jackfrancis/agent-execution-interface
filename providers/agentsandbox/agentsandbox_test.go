@@ -295,3 +295,39 @@ func TestShutdownFollowsPlaneCutoff(t *testing.T) {
 		t.Errorf("spec.shutdownTime = %q, want %q (plane cutoff + grace)", shutdown, want)
 	}
 }
+
+// TestPodShapeFromClassParameters: the class's pod-shape parameters reach the
+// Sandbox's pod template, which is non-root and mounts no ServiceAccount token.
+func TestPodShapeFromClassParameters(t *testing.T) {
+	opts, err := optionsFromConfig(aei.Config{Params: map[string]string{
+		"limits": "memory=2Gi", "scratchSize": "3Gi", "readOnlyRootFilesystem": "true",
+	}})
+	if err != nil {
+		t.Fatalf("optionsFromConfig: %v", err)
+	}
+	l := testLauncher()
+	l.opts.Shape = opts.Shape
+	u := l.sandbox(aei.RunSpec{ID: "r"}, aei.Credential{Value: "tok"}, l.now())
+
+	nonRoot, _, _ := unstructured.NestedBool(u.Object, "spec", "podTemplate", "spec", "securityContext", "runAsNonRoot")
+	automount, found, _ := unstructured.NestedBool(u.Object, "spec", "podTemplate", "spec", "automountServiceAccountToken")
+	if !nonRoot || !found || automount {
+		t.Errorf("runAsNonRoot=%v automountServiceAccountToken=%v (found %v), want true/false", nonRoot, automount, found)
+	}
+	limit, _, _ := unstructured.NestedString(u.Object, "spec", "podTemplate", "spec", "containers", "0", "resources", "limits", "memory")
+	containers, _, _ := unstructured.NestedSlice(u.Object, "spec", "podTemplate", "spec", "containers")
+	if len(containers) == 1 {
+		limit, _, _ = unstructured.NestedString(containers[0].(map[string]any), "resources", "limits", "memory")
+	}
+	if limit != "2Gi" {
+		t.Errorf("memory limit = %q, want 2Gi", limit)
+	}
+	vols, _, _ := unstructured.NestedSlice(u.Object, "spec", "podTemplate", "spec", "volumes")
+	if len(vols) != 1 {
+		t.Errorf("volumes = %v, want the scratch emptyDir", vols)
+	}
+
+	if _, err := optionsFromConfig(aei.Config{Params: map[string]string{"runAsUser": "0"}}); err == nil {
+		t.Error("runAsUser 0 must be an error")
+	}
+}

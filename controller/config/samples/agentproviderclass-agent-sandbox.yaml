@@ -30,6 +30,25 @@ spec:
     # Empty means none. `make` sets it from RUNTIME_TOLERATIONS. A change reaches
     # runs once the controller restarts: it reads a class when it first uses it.
     tolerations: ""
+    # The run pods' security and sizing (all optional; a change reaches runs once
+    # the controller restarts). Every run pod meets the Pod Security "restricted"
+    # profile whatever is set here: non-root, RuntimeDefault seccomp, no privilege
+    # escalation, no capabilities, and no ServiceAccount token.
+    #   runAsUser: UID and GID the runtime runs as ("" = 65532; never 0).
+    #   readOnlyRootFilesystem: "true" makes the image read-only; give it scratch.
+    #   scratchSize: a writable emptyDir of at most this size at /tmp, e.g. "2Gi".
+    #   requests / limits: "cpu=250m,memory=1Gi[,ephemeral-storage=…]". Under a VM
+    #     RuntimeClass (Kata) the memory limit also sizes the run's VM: with none,
+    #     an AKS Kata run gets about 470 MiB of memory.
+    #   automountServiceAccountToken: "true" mounts the ServiceAccount token (the
+    #     AEI runtime never needs it; a cloud workload identity might).
+    # `make` sets the first five from RUNTIME_RUN_AS_USER, RUNTIME_READ_ONLY_ROOT,
+    # RUNTIME_SCRATCH, RUNTIME_REQUESTS and RUNTIME_LIMITS.
+    runAsUser: ""
+    readOnlyRootFilesystem: ""
+    scratchSize: ""
+    requests: ""
+    limits: ""
   # Every run of this class gets gVisor isolation: the provider puts it on the
   # sandbox pod as runtimeClassName, so the cluster MUST have a RuntimeClass named
   # "gvisor" (`make install-gvisor` installs one on kind). Without it the run fails
