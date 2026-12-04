@@ -448,3 +448,78 @@ func TestEnsureRuntimeNamespaceHandbackMidDispatch(t *testing.T) {
 		})
 	}
 }
+
+// TestEnsureRuntimeNamespaceRecheckReadFails: a failed read of the namespace after
+// the create says nothing about ownership, so the policy stays (another run may rely
+// on it). Every try failing fails the dispatch; one failure is retried.
+func TestEnsureRuntimeNamespaceRecheckReadFails(t *testing.T) {
+	ctx := context.Background()
+	for _, tc := range []struct {
+		name     string
+		failures int // namespace reads that fail after the policy is created
+		wantErr  bool
+	}{
+		{"every try fails", egressAttempts, true},
+		{"one transient failure", 1, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			kube := fake.NewSimpleClientset(namespaceObj("gofer-runtime", egressOwned))
+			created, failed := false, 0
+			kube.PrependReactor("create", "networkpolicies", func(a k8stesting.Action) (bool, runtime.Object, error) {
+				if a.(k8stesting.CreateAction).GetObject().(*networkingv1.NetworkPolicy).Name == egressPolicy {
+					created = true
+				}
+				return false, nil, nil
+			})
+			kube.PrependReactor("get", "namespaces", func(k8stesting.Action) (bool, runtime.Object, error) {
+				if created && failed < tc.failures {
+					failed++
+					return true, nil, apierrors.NewServiceUnavailable("etcd is busy")
+				}
+				return false, nil, nil
+			})
+			kube.PrependReactor("delete", "networkpolicies", func(k8stesting.Action) (bool, runtime.Object, error) {
+				t.Error("AEI's policy was deleted on a failed read")
+				return false, nil, nil
+			})
+			err := EnsureRuntimeNamespace(ctx, kube, "gofer-runtime", EgressAEI)
+			if (err != nil) != tc.wantErr {
+				t.Fatalf("ensure = %v, want error %v", err, tc.wantErr)
+			}
+			if _, err := kube.NetworkingV1().NetworkPolicies("gofer-runtime").Get(ctx, egressPolicy, metav1.GetOptions{}); err != nil {
+				t.Errorf("%s not left in place: %v", egressPolicy, err)
+			}
+		})
+	}
+}
+
+// TestEnsureRuntimeNamespaceRollbackPreconditions: the rollback deletes only the
+// policy this dispatch created, as created: its UID and resourceVersion.
+func TestEnsureRuntimeNamespaceRollbackPreconditions(t *testing.T) {
+	ctx := context.Background()
+	kube := fake.NewSimpleClientset(namespaceObj("gofer-runtime", egressOwned))
+	npGVR := schema.GroupVersionResource{Group: "networking.k8s.io", Version: "v1", Resource: "networkpolicies"}
+	kube.PrependReactor("create", "networkpolicies", func(a k8stesting.Action) (bool, runtime.Object, error) {
+		np := a.(k8stesting.CreateAction).GetObject().(*networkingv1.NetworkPolicy).DeepCopy()
+		if np.Name != egressPolicy {
+			return false, nil, nil
+		}
+		np.UID, np.ResourceVersion = "uid-1", "7"
+		if err := kube.Tracker().Create(npGVR, np, np.Namespace); err != nil {
+			return true, nil, err
+		}
+		dropEgressLabel(t, kube, "gofer-runtime")
+		return true, np, nil
+	})
+	var pre *metav1.Preconditions
+	kube.PrependReactor("delete", "networkpolicies", func(a k8stesting.Action) (bool, runtime.Object, error) {
+		pre = a.(k8stesting.DeleteActionImpl).DeleteOptions.Preconditions
+		return false, nil, nil
+	})
+	if err := EnsureRuntimeNamespace(ctx, kube, "gofer-runtime", EgressAEI); err == nil {
+		t.Fatal("dispatch succeeded after the handback")
+	}
+	if pre == nil || pre.UID == nil || *pre.UID != "uid-1" || pre.ResourceVersion == nil || *pre.ResourceVersion != "7" {
+		t.Errorf("rollback preconditions = %+v, want UID uid-1 and resourceVersion 7", pre)
+	}
+}

@@ -254,10 +254,13 @@ func EnsureRuntimeNamespace(ctx context.Context, kube kubernetes.Interface, ns s
 // hand egress back (remove the label, delete AEI's policy) between EnsureRuntime-
 // Namespace's ownership check and the create here. To keep that dispatch from
 // putting AEI's policy back, ownership is checked again just before each create,
-// and once more after it: if it was withdrawn meanwhile, the policy just created
-// (by UID) is deleted and the dispatch fails. That leaves a window of one API call
-// in which the policy exists; the README asks admins to pause runs while handing
-// egress back.
+// and once more after it. Only a successful read showing the label gone rolls the
+// create back: the policy just created is deleted, preconditioned on its UID and
+// resourceVersion so a newer edit is never removed, and the dispatch fails. A read
+// that fails (after egressAttempts tries) fails the dispatch but deletes nothing:
+// AEI may still own egress, and another run may already rely on the policy. That
+// leaves a window of one API call in which the policy exists after a handback; the
+// README asks admins to pause runs while handing egress back.
 func ensureEgressPolicy(ctx context.Context, kube kubernetes.Interface, ns string) error {
 	policies := kube.NetworkingV1().NetworkPolicies(ns)
 	want := RuntimeEgressPolicy(ns)
@@ -265,8 +268,10 @@ func ensureEgressPolicy(ctx context.Context, kube kubernetes.Interface, ns strin
 		ours, err := policies.Get(ctx, egressPolicy, metav1.GetOptions{})
 		switch {
 		case apierrors.IsNotFound(err):
-			if err := egressStillAEIs(ctx, kube, ns); err != nil {
+			if owned, err := egressOwnedByAEI(ctx, kube, ns); err != nil {
 				return err
+			} else if !owned {
+				return errEgressWithdrawn(ns)
 			}
 			created, err := policies.Create(ctx, want, metav1.CreateOptions{})
 			if apierrors.IsAlreadyExists(err) {
@@ -274,12 +279,17 @@ func ensureEgressPolicy(ctx context.Context, kube kubernetes.Interface, ns strin
 			} else if err != nil {
 				return fmt.Errorf("ensure %s in %q: %w", egressPolicy, ns, err)
 			}
-			if err := egressStillAEIs(ctx, kube, ns); err != nil {
-				uid := created.UID
-				if derr := policies.Delete(ctx, egressPolicy, metav1.DeleteOptions{Preconditions: &metav1.Preconditions{UID: &uid}}); derr != nil && !apierrors.IsNotFound(derr) && !apierrors.IsConflict(derr) {
-					return fmt.Errorf("%w; and removing the %s this dispatch had just created failed, so delete it yourself (kubectl -n %s delete networkpolicy %s): %v%s", err, egressPolicy, ns, egressPolicy, derr, rbacHint(derr))
+			owned, err := egressOwnedByAEI(ctx, kube, ns)
+			if err != nil {
+				return fmt.Errorf("%w (AEI's %s was created and is left in place)", err, egressPolicy)
+			}
+			if !owned {
+				uid, rv := created.UID, created.ResourceVersion
+				pre := metav1.Preconditions{UID: &uid, ResourceVersion: &rv}
+				if derr := policies.Delete(ctx, egressPolicy, metav1.DeleteOptions{Preconditions: &pre}); derr != nil && !apierrors.IsNotFound(derr) && !apierrors.IsConflict(derr) {
+					return fmt.Errorf("%w; and removing the %s this dispatch had just created failed, so delete it yourself (kubectl -n %s delete networkpolicy %s): %v%s", errEgressWithdrawn(ns), egressPolicy, ns, egressPolicy, derr, rbacHint(derr))
 				}
-				return err
+				return errEgressWithdrawn(ns)
 			}
 			return nil
 		case err != nil:
@@ -300,17 +310,27 @@ func ensureEgressPolicy(ctx context.Context, kube kubernetes.Interface, ns strin
 	return fmt.Errorf("ensure %s in %q: it changed under each of %d attempts; retry", egressPolicy, ns, egressAttempts)
 }
 
-// egressStillAEIs re-reads ns and fails if its egress is no longer AEI's (the label
-// was removed while this dispatch ran).
-func egressStillAEIs(ctx context.Context, kube kubernetes.Interface, ns string) error {
-	cur, err := kube.CoreV1().Namespaces().Get(ctx, ns, metav1.GetOptions{})
-	if err != nil {
-		return fmt.Errorf("re-check egress owner of %q: %w", ns, err)
+// egressOwnedByAEI re-reads ns and reports whether its egress is still AEI's. A
+// failed read is retried, up to egressAttempts tries, and then returned as an error:
+// it says nothing about ownership.
+func egressOwnedByAEI(ctx context.Context, kube kubernetes.Interface, ns string) (bool, error) {
+	var err error
+	for attempt := 0; attempt < egressAttempts; attempt++ {
+		var cur *corev1.Namespace
+		if cur, err = kube.CoreV1().Namespaces().Get(ctx, ns, metav1.GetOptions{}); err == nil {
+			return cur.Labels[EgressOwnerLabel] == EgressOwnerAEI, nil
+		}
+		if ctx.Err() != nil {
+			break
+		}
 	}
-	if cur.Labels[EgressOwnerLabel] != EgressOwnerAEI {
-		return fmt.Errorf("runtime namespace %q stopped leaving egress to AEI (%s=%s removed) during this dispatch, so AEI did not install %s; retry the run", ns, EgressOwnerLabel, EgressOwnerAEI, egressPolicy)
-	}
-	return nil
+	return false, fmt.Errorf("re-check egress owner of %q: %w", ns, err)
+}
+
+// errEgressWithdrawn is the error for a dispatch during which an admin took the
+// namespace's egress back.
+func errEgressWithdrawn(ns string) error {
+	return fmt.Errorf("runtime namespace %q stopped leaving egress to AEI (%s=%s removed) during this dispatch, so AEI did not install %s; retry the run", ns, EgressOwnerLabel, EgressOwnerAEI, egressPolicy)
 }
 
 // createdByAEI reports whether AEI created np (its managed-by label).
