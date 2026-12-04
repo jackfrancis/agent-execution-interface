@@ -64,15 +64,22 @@ Pod Sandboxing pool:
 Changed after that test, in review, and so far checked only with a stubbed az and
 kubectl and `AKS_DRY_RUN` (not yet on a live cluster):
 
-- KMS encrypts a Secret only when it is written, so once the kubeconfig works,
-  create-aks rewrites every Secret, unchanged, on any cluster with KMS on, and records
-  the key it did this for in the ConfigMap `kube-system/aei-kms-secrets-migrated`.
-  Until that names the cluster's current key, each run rewrites again, so a run that
-  stopped part way is finished by the next.
-- A window that already matches the `AKS_MAINTENANCE_*` settings is left alone. One that
-  differs and has blackout dates (`notAllowedDates`) is updated from a file that keeps
-  them, because `az aks maintenanceconfiguration update` rebuilds the window from its
-  flags and would drop them.
+- KMS encrypts a Secret only when it is written. So when create-aks turns KMS on (now
+  after the kubeconfig works, not before), it first records `state=pending` in the
+  ConfigMap `kube-system/aei-kms-secrets-migrated`, then rewrites every Secret and
+  records `state=done`. A run that stopped in between leaves `pending`, and the next
+  run finishes it; turning KMS on again later starts a new `pending`. Each Secret is
+  rewritten with a raw GET and a raw PUT of the same object (`kubectl get --raw` into
+  `kubectl replace --raw`), which keeps its `last-applied-configuration` annotation as
+  it is (plain `kubectl replace` regenerates it) and keeps the resourceVersion check.
+  This needs read and update on Secrets in every namespace. On a cluster whose KMS was
+  turned on some other way, create-aks rewrites nothing unless
+  `AKS_KMS_REWRITE_SECRETS=true`.
+- A window that already matches the `AKS_MAINTENANCE_*` settings is left alone.
+  `az aks maintenanceconfiguration update` rebuilds the whole window from what it is
+  given, so a window that differs keeps its effective date (`startDate`, passed as
+  `--start-date`) and its blackout dates (`notAllowedDates`, which have no flag, so the
+  window is then updated from a file).
 - Every Azure role assignment checks its principal and its scope first (az reads an
   empty `--scope` as the whole subscription); the KMS state and the KMS key are acted on
   only when Azure answers clearly (an existing key is never given a new version); a
@@ -89,9 +96,13 @@ kubectl and `AKS_DRY_RUN` (not yet on a live cluster):
 - `AKS_TIER` takes `standard`, `free`, or empty (leave it). Premium is refused, and so is
   setting a tier on a Premium cluster: entering or leaving Premium also changes the
   support plan, which create-aks does not manage.
-- `delete-aks` keeps the Key Vault and the identity, even when create-aks made them,
-  while a cluster that stays (one it did not create, in a group it did not create) uses
-  them.
+- `delete-aks` checks every cluster in the subscription that the delete leaves in
+  place. It keeps the Key Vault and the identity, even when create-aks made them, while
+  any such cluster uses them. When the whole group would go and a cluster outside it
+  uses a vault or identity in it, it deletes nothing. Clusters in other subscriptions
+  are not seen.
+- az's warnings and errors are kept apart from the values passed on (the KMS key id,
+  each Secret's JSON).
 
 Also seen there, and worth knowing for AEI's runs:
 

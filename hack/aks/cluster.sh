@@ -133,6 +133,11 @@ AKS_MAINTENANCE_UTC_OFFSET="${AKS_MAINTENANCE_UTC_OFFSET:-+00:00}"
 AKS_KMS="${AKS_KMS:-false}"
 AKS_KMS_KEY_VAULT="${AKS_KMS_KEY_VAULT:-}"
 AKS_KMS_RETENTION_DAYS="${AKS_KMS_RETENTION_DAYS:-90}"
+# Turning KMS on encrypts only what is written from then on, so after create-aks turns
+# it on, it rewrites every Secret in the cluster, unchanged (which needs read and
+# update on Secrets in every namespace). On a cluster whose KMS was turned on some other
+# way it does not, unless this is true.
+AKS_KMS_REWRITE_SECRETS="${AKS_KMS_REWRITE_SECRETS:-false}"
 # API server authorized IP ranges: only these CIDRs (comma-separated) reach the
 # public API server. Empty (the default): any address, with Entra ID deciding who
 # gets in. Re-applied on every run when set; never cleared by create-aks. CAUTION:
@@ -490,12 +495,15 @@ public_ip() {
 # maintenance sets (or updates) the two AKS-managed planned-maintenance windows, one
 # per upgrade channel, from the AKS_MAINTENANCE_* settings. A window that already
 # matches is left alone. `az aks maintenanceconfiguration update` replaces the whole
-# window from its flags, which would drop any blackout dates (notAllowedDates) set on
-# it, so a window that has them is updated from a file that carries them over.
+# window from what it is given, so the window's effective date (startDate) and any
+# blackout dates (notAllowedDates) are read first and passed on: the date as
+# --start-date, the blackout dates (which have no flag) in a file that holds the
+# whole window.
 maintenance() {
 	[ -n "${AKS_MAINTENANCE_DAY}" ] || return 0
 	say "maintenance windows: weekly on ${AKS_MAINTENANCE_DAY}, ${AKS_MAINTENANCE_DURATION}h from ${AKS_MAINTENANCE_UPGRADE_START} (Kubernetes) and ${AKS_MAINTENANCE_NODE_OS_START} (node OS), UTC${AKS_MAINTENANCE_UTC_OFFSET}"
-	local pair name start want current dates cfg
+	local pair name start want current dates since cfg since_json
+	local since_arg=()
 	for pair in "aksManagedAutoUpgradeSchedule ${AKS_MAINTENANCE_UPGRADE_START}" "aksManagedNodeOSUpgradeSchedule ${AKS_MAINTENANCE_NODE_OS_START}"; do
 		name="${pair% *}"
 		start="${pair#* }"
@@ -517,19 +525,28 @@ maintenance() {
 			echo "    ${name}: already so; left as it is"
 			continue
 		fi
+		since="$(az aks maintenanceconfiguration list --subscription "${SUB}" -g "${AKS_RESOURCE_GROUP}" \
+			--cluster-name "${AKS_CLUSTER}" -o tsv --query "[?name=='${name}'] | [0].maintenanceWindow.startDate || ''")" \
+			|| die "could not read the effective date of maintenance window ${name}; it was left as it is"
 		dates="$(az aks maintenanceconfiguration list --subscription "${SUB}" -g "${AKS_RESOURCE_GROUP}" \
 			--cluster-name "${AKS_CLUSTER}" -o json --query "[?name=='${name}'] | [0].maintenanceWindow.notAllowedDates || \`[]\`")" \
 			|| die "could not read the blackout dates of maintenance window ${name}; it was left as it is"
+		case "${since}" in
+			"") since_arg=(); since_json="" ;;
+			[0-9][0-9][0-9][0-9]-[0-9][0-9]-[0-9][0-9]) since_arg=(--start-date "${since}"); since_json=", \"startDate\": \"${since}\""
+				echo "    ${name} takes effect on ${since}; that is kept" ;;
+			*) die "unexpected effective date '${since}' on maintenance window ${name}; it was left as it is" ;;
+		esac
 		if [ "$(printf '%s' "${dates}" | tr -d ' \t\n')" = "[]" ]; then
 			run_when_idle az aks maintenanceconfiguration update --subscription "${SUB}" --resource-group "${AKS_RESOURCE_GROUP}" \
 				--cluster-name "${AKS_CLUSTER}" --name "${name}" --schedule-type Weekly --day-of-week "${AKS_MAINTENANCE_DAY}" \
 				--interval-weeks 1 --start-time "${start}" --duration "${AKS_MAINTENANCE_DURATION}" \
-				--utc-offset "${AKS_MAINTENANCE_UTC_OFFSET}" --output none
+				--utc-offset "${AKS_MAINTENANCE_UTC_OFFSET}" ${since_arg[@]+"${since_arg[@]}"} --output none
 		else
 			echo "    ${name} has blackout dates; they are kept"
 			cfg="$(mktemp "${TMPDIR:-/tmp}/aei-maintenance.XXXXXX")"
-			printf '{"properties": {"maintenanceWindow": {"schedule": {"weekly": {"intervalWeeks": 1, "dayOfWeek": "%s"}}, "startTime": "%s", "durationHours": %s, "utcOffset": "%s", "notAllowedDates": %s}}}\n' \
-				"${AKS_MAINTENANCE_DAY}" "${start}" "${AKS_MAINTENANCE_DURATION}" "${AKS_MAINTENANCE_UTC_OFFSET}" "${dates}" >"${cfg}"
+			printf '{"properties": {"maintenanceWindow": {"schedule": {"weekly": {"intervalWeeks": 1, "dayOfWeek": "%s"}}, "startTime": "%s", "durationHours": %s, "utcOffset": "%s"%s, "notAllowedDates": %s}}}\n' \
+				"${AKS_MAINTENANCE_DAY}" "${start}" "${AKS_MAINTENANCE_DURATION}" "${AKS_MAINTENANCE_UTC_OFFSET}" "${since_json}" "${dates}" >"${cfg}"
 			run_when_idle az aks maintenanceconfiguration update --subscription "${SUB}" --resource-group "${AKS_RESOURCE_GROUP}" \
 				--cluster-name "${AKS_CLUSTER}" --name "${name}" --config-file "${cfg}" --output none \
 				|| { rm -f "${cfg}"; die "could not update maintenance window ${name}"; }
@@ -542,7 +559,8 @@ maintenance() {
 # the roles that let you create the key and the cluster use it, then the cluster
 # setting. A cluster that already has KMS keeps its key: create-aks never changes or
 # rotates it. Turning KMS on encrypts only what is written from then on; kms_migrate
-# (once the kubeconfig works) rewrites the Secrets written before.
+# rewrites the Secrets written before. Both run once the kubeconfig works, since
+# kms_mark records the pending rewrite in the cluster.
 kms() {
 	[ "${AKS_KMS}" = true ] || return 0
 	local kv="${AKS_KMS_KEY_VAULT:-$(default_kv_name)}" key=etcd-kms
@@ -602,87 +620,133 @@ kms() {
 		# The key is created only when Key Vault says it is not there (KeyNotFound):
 		# creating a key that exists adds a version. Until the new role assignment
 		# reaches the vault's data plane (a few minutes), both calls are Forbidden.
-		local i out rc
+		# az's diagnostics go to a file of their own: only stdout is the key id.
+		local i out rc err msg
+		err="$(mktemp "${TMPDIR:-/tmp}/aei-kms.XXXXXX")"
 		for i in $(seq 1 20); do
 			rc=0
-			out="$(az keyvault key show --subscription "${SUB}" --vault-name "${kv}" --name "${key}" --query key.kid -o tsv 2>&1)" || rc=$?
-			if [ "${rc}" = 0 ] && [ -n "${out}" ]; then kid="${out}"; break; fi
-			case "${rc} ${out}" in
+			out="$(az keyvault key show --subscription "${SUB}" --vault-name "${kv}" --name "${key}" --query key.kid -o tsv 2>"${err}")" || rc=$?
+			msg="$(cat "${err}")"
+			if [ "${rc}" = 0 ]; then kid="${out}"; break; fi
+			case "${rc} ${msg}" in
 				"3 "*|*KeyNotFound*)
 					printf '+ az keyvault key create --subscription %s --vault-name %s --name %s --kty RSA --size 2048\n' "${SUB}" "${kv}" "${key}"
 					rc=0
 					out="$(az keyvault key create --subscription "${SUB}" --vault-name "${kv}" --name "${key}" --kty RSA --size 2048 \
-						--query key.kid -o tsv 2>&1)" || rc=$?
-					if [ "${rc}" = 0 ] && [ -n "${out}" ]; then kid="${out}"; break; fi ;;
+						--query key.kid -o tsv 2>"${err}")" || rc=$?
+					msg="$(cat "${err}")"
+					if [ "${rc}" = 0 ]; then kid="${out}"; break; fi ;;
 			esac
-			[ "${i}" != 20 ] || { printf '%s\n' "${out}" >&2; die "could not read or create key '${key}' in vault '${kv}'; re-run in a few minutes (a new role can take that long to reach the vault)"; }
-			case "${out}" in
+			[ "${i}" != 20 ] || { rm -f "${err}"; printf '%s\n' "${msg}" >&2; die "could not read or create key '${key}' in vault '${kv}'; re-run in a few minutes (a new role can take that long to reach the vault)"; }
+			case "${msg}" in
 				*Forbidden*) echo "    waiting for the role to reach the vault; retrying in 30s" ;;
-				*) echo "    Key Vault did not answer as expected; retrying in 30s:"; printf '%s\n' "${out}" | grep -m1 -E "ERROR|Code:|Message:" | cut -c1-200 | sed 's/^/      /' || true ;;
+				*) echo "    Key Vault did not answer as expected; retrying in 30s:"; printf '%s\n' "${msg}" | grep -m1 -E "ERROR|Code:|Message:" | cut -c1-200 | sed 's/^/      /' || true ;;
 			esac
 			sleep 30
 		done
+		rm -f "${err}"
+		case "$(lower "${kid}")" in
+			"https://$(lower "${kv}").vault."*"/keys/${key}/"?*) ;;
+			*) die "Key Vault answered with '${kid}', not a key id for '${key}' in vault '${kv}'; KMS was left as it is" ;;
+		esac
 	fi
+	# Recorded before KMS goes on, so a run that stops after this is known, by the next
+	# run, to owe the Secrets their rewrite (kms_migrate).
+	kms_mark pending "${kid}"
 	run_when_idle az aks update --subscription "${SUB}" --resource-group "${AKS_RESOURCE_GROUP}" --name "${AKS_CLUSTER}" \
 		--enable-azure-keyvault-kms --azure-keyvault-kms-key-id "${kid}" \
 		--azure-keyvault-kms-key-vault-network-access Public --output none
 }
 
-# kms_migrate: KMS encrypts a Secret when it is written, so Secrets written before KMS
-# was turned on (or before its key changed) stay as they were until rewritten, which
-# turning it on does not do (https://learn.microsoft.com/azure/aks/use-kms-etcd-encryption).
-# This rewrites each Secret, unchanged, through the API server, on any cluster with
-# KMS on (whatever AKS_KMS says), then records the key it did this for in the
-# ConfigMap kube-system/aei-kms-secrets-migrated. Until that names the cluster's
-# current key, every run rewrites again, so a run that stopped part way is finished
-# by the next.
+# KMS encrypts a Secret when it is written, so Secrets written before KMS was turned
+# on stay as they were until rewritten, which turning it on does not do
+# (https://learn.microsoft.com/azure/aks/use-kms-etcd-encryption). create-aks owes
+# that rewrite only for KMS it turned on itself: kms records "pending" in the
+# ConfigMap kube-system/aei-kms-secrets-migrated before it turns KMS on, and
+# kms_migrate rewrites the Secrets and records "done". A run that stopped in between
+# leaves "pending", and the next run finishes the rewrite. A cluster whose KMS was
+# turned on some other way is left alone unless AKS_KMS_REWRITE_SECRETS=true.
 KMS_MARKER=aei-kms-secrets-migrated
-kms_migrate() {
+kms_mark() {
 	if dry; then
-		[ "${AKS_KMS}" = true ] || return 0
-		say "rewriting every Secret, so each is encrypted with the KMS key"
-		echo "+ kubectl get secret -n <namespace> <name> -o json | kubectl replace -f -   (each Secret, then ConfigMap kube-system/${KMS_MARKER} records the key)"
+		echo "+ kubectl apply: ConfigMap kube-system/${KMS_MARKER} state=$1 keyId=$2"
 		return 0
 	fi
-	local kid out rc=0
+	kc create configmap -n kube-system "${KMS_MARKER}" --from-literal=state="$1" --from-literal=keyId="$2" \
+		--dry-run=client -o yaml | kc apply -f - >/dev/null \
+		|| die "could not record state '$1' in ConfigMap kube-system/${KMS_MARKER}"
+}
+
+# kms_migrate rewrites each Secret exactly as the API server holds it: a raw GET and a
+# raw PUT of that same object. kubectl replace would not do: it regenerates a Secret's
+# last-applied-configuration annotation from the live object, so a later
+# `kubectl apply` of the original manifest could delete data it never managed. The
+# object carries its resourceVersion, so a Secret changed in between is refused
+# (Conflict) and read again, never overwritten with old data.
+kms_migrate() {
+	if dry; then
+		[ "${AKS_KMS}" = true ] || [ "${AKS_KMS_REWRITE_SECRETS}" = true ] || return 0
+		say "rewriting every Secret, so each is encrypted with the KMS key"
+		echo "+ kubectl get --raw /api/v1/namespaces/<namespace>/secrets/<name> | kubectl replace --raw <same> -f -   (each Secret)"
+		kms_mark done "<key id>"
+		return 0
+	fi
+	local kid state="" marked="" out rc=0
 	kid="$(az aks show --subscription "${SUB}" -g "${AKS_RESOURCE_GROUP}" -n "${AKS_CLUSTER}" \
 		--query "securityProfile.azureKeyVaultKms.enabled == \`true\` && securityProfile.azureKeyVaultKms.keyId || ''" -o tsv)" \
 		|| die "could not read the KMS key of cluster '${AKS_CLUSTER}', to tell whether its Secrets need rewriting; re-run create-aks"
 	[ -n "${kid}" ] || return 0
-	out="$(kc get configmap -n kube-system "${KMS_MARKER}" -o jsonpath='{.data.keyId}' 2>&1)" || rc=$?
+	out="$(kc get configmap -n kube-system "${KMS_MARKER}" -o jsonpath='{.data.state} {.data.keyId}' 2>&1)" || rc=$?
 	if [ "${rc}" != 0 ]; then
 		case "${out}" in
 			*NotFound*) out="" ;;
 			*) printf '%s\n' "${out}" >&2; die "could not read ConfigMap kube-system/${KMS_MARKER}; re-run create-aks" ;;
 		esac
 	fi
-	if [ "${out}" = "${kid}" ]; then
-		say "Secrets: already rewritten for the current KMS key (ConfigMap kube-system/${KMS_MARKER})"
-		return 0
+	state="${out%% *}"
+	marked="${out#* }"
+	if [ "${AKS_KMS_REWRITE_SECRETS}" != true ]; then
+		case "${state}" in
+			pending) ;;
+			done)
+				if [ "${marked}" = "${kid}" ]; then
+					say "Secrets: already rewritten for the current KMS key (ConfigMap kube-system/${KMS_MARKER})"
+				else
+					say "Secrets: the KMS key changed after create-aks last rewrote them; they are not rewritten again on their own (AKS_KMS_REWRITE_SECRETS=true does it)"
+				fi
+				return 0 ;;
+			*)
+				say "Secrets: KMS is on, but create-aks did not turn it on, so it does not rewrite them on its own (AKS_KMS_REWRITE_SECRETS=true does it)"
+				return 0 ;;
+		esac
 	fi
 	say "rewriting every Secret, so each is encrypted with the KMS key (it encrypts only what is written)"
-	local list ns name try n=0 failed=0
+	kms_mark pending "${kid}"
+	local list ns name path obj try err n=0 failed=0
 	list="$(kc get secrets --all-namespaces -o jsonpath='{range .items[*]}{.metadata.namespace}{" "}{.metadata.name}{"\n"}{end}')" \
 		|| die "could not list the cluster's Secrets; re-run create-aks to rewrite them"
+	err="$(mktemp "${TMPDIR:-/tmp}/aei-kms.XXXXXX")"
 	while read -r ns name; do
 		[ -n "${name}" ] || continue
+		path="/api/v1/namespaces/${ns}/secrets/${name}"
 		for try in 1 2 3 4 5; do
-			# The object read carries its resourceVersion, so a Secret changed in between
-			# is refused (Conflict) and read again, never overwritten with old data.
-			if out="$(kc get secret -n "${ns}" "${name}" -o json 2>&1)"; then
-				if out="$(printf '%s\n' "${out}" | kc replace -f - 2>&1)"; then n=$((n + 1)); break; fi
+			if obj="$(kc get --raw "${path}" 2>"${err}")" \
+				&& printf '%s\n' "${obj}" | kc replace --raw "${path}" -f - >/dev/null 2>"${err}"; then
+				n=$((n + 1))
+				break
 			fi
-			case "${out}" in *NotFound*) break ;; esac # deleted meanwhile: nothing left to rewrite
+			case "$(cat "${err}")" in *NotFound*) break ;; esac # deleted meanwhile: nothing left to rewrite
 			if [ "${try}" = 5 ]; then
-				echo "    could not rewrite Secret ${ns}/${name}: $(printf '%s' "${out}" | head -1 | cut -c1-200)"
+				echo "    could not rewrite Secret ${ns}/${name}: $(head -1 "${err}" | cut -c1-200)"
 				failed=$((failed + 1))
 			else
 				sleep 2
 			fi
 		done
 	done <<< "${list}"
-	[ "${failed}" = 0 ] || die "${failed} Secret(s) could not be rewritten (${n} were). Re-run create-aks: it rewrites them all again until a run finishes."
-	kc create configmap -n kube-system "${KMS_MARKER}" --from-literal=keyId="${kid}" --dry-run=client -o yaml | kc apply -f - >/dev/null
+	rm -f "${err}"
+	[ "${failed}" = 0 ] || die "${failed} Secret(s) could not be rewritten (${n} were). Re-run create-aks: the rewrite stays pending until a run finishes it."
+	kms_mark done "${kid}"
 	echo "    rewrote ${n} Secrets; recorded in ConfigMap kube-system/${KMS_MARKER}"
 }
 
@@ -733,7 +797,7 @@ create() {
 	esac
 	local flag
 	for flag in AKS_ENTRA_ID AKS_DISABLE_LOCAL_ACCOUNTS AKS_GRANT_CREATOR_ADMIN AKS_CILIUM AKS_ENCRYPTION_AT_HOST \
-		AKS_SYSTEM_TRUSTED_LAUNCH AKS_KMS; do
+		AKS_SYSTEM_TRUSTED_LAUNCH AKS_KMS AKS_KMS_REWRITE_SECRETS; do
 		case "$(eval echo "\${${flag}}")" in true|false) ;; *) die "${flag} must be true or false (got '$(eval echo "\${${flag}}")')" ;; esac
 	done
 	case "${AKS_TIER}" in
@@ -980,7 +1044,6 @@ create() {
 		${reconcile[@]+"${reconcile[@]}"} ${attach[@]+"${attach[@]}"} --output none
 
 	maintenance
-	kms
 	public_ip
 
 	# Without local accounts the kubeconfig signs in as your az account, which then
@@ -1036,7 +1099,9 @@ create() {
 	fi
 
 	dry || verify
+	kms
 	kms_migrate
+	dry || security_summary
 	next_steps "${acr}" "${login_server}" "${entra_kubeconfig}"
 }
 
@@ -1132,9 +1197,11 @@ EOF
 		*)
 			echo "    ${policy}" ;;
 	esac
+}
 
-	# What the cluster actually has, whatever this run asked for (a reused cluster
-	# keeps its creation-time settings).
+# security_summary: what the cluster actually has, whatever this run asked for (a
+# reused cluster keeps its creation-time settings).
+security_summary() {
 	say "security settings"
 	az aks show --subscription "${SUB}" -g "${AKS_RESOURCE_GROUP}" -n "${AKS_CLUSTER}" -o tsv --query "join('', [
 		'    tier ', sku.tier, ', Entra ID ', to_string(aadProfile != null), ', local accounts ',
@@ -1210,26 +1277,57 @@ delete() {
 		[ "$(identity_tag "${AKS_IDENTITY_NAME}")" != "${OWNER_TAG_VALUE}" ] || own_identity=1
 		[ "$(kv_tag "${kv}")" != "${OWNER_TAG_VALUE}" ] || own_kv=1
 	fi
-	# The ownership tag is not enough for the vault and the identity: a cluster that
-	# stays (create-aks did not create it, in a group it did not create) can use them,
-	# for instance after a run with AKS_KMS=true made a vault for a cluster it reused.
-	# Deleting the vault from under it would lose its Secrets. So each is kept while
-	# that cluster uses it.
-	local keep_kv="" keep_identity=""
-	if [ -z "${own_group}" ] && [ -z "${own_cluster}" ] && [ -n "${own_kv}${own_identity}" ] && cluster_exists; then
-		local uses
-		uses="$(az aks show --subscription "${SUB}" -g "${AKS_RESOURCE_GROUP}" -n "${AKS_CLUSTER}" -o tsv --query "join(' ', [
+	# The ownership tag is not enough for the vault and the identity: any cluster this
+	# delete leaves in place may use them (its KMS key, its control-plane or kubelet
+	# identity), for instance a second cluster in a group create-aks did not create, or
+	# one that a run with AKS_KMS=true reused. Deleting the vault from under it would
+	# lose its Secrets. So every cluster in the subscription is checked, except those
+	# this delete removes (the whole group's, or just AKS_CLUSTER), and whatever one of
+	# them uses is kept (in a group create-aks did not create) or stops the delete (in
+	# one it did, since the whole group goes). Clusters in other subscriptions cannot
+	# be seen from here.
+	local keep_kv="" keep_identity="" users_kv="" users_identity=""
+	if ! dry && [ -n "${own_group}${own_kv}${own_identity}" ]; then
+		local all line cid refs gone_prefix gone_id kv_l id_l group_l vaults_l v
+		all="$(az aks list --subscription "${SUB}" -o tsv --query "[].join(' ', [id,
 			securityProfile.azureKeyVaultKms.keyId || '-', join(' ', keys(identity.userAssignedIdentities || \`{}\`)),
 			identityProfile.kubeletidentity.resourceId || '-'])")" \
-			|| die "could not read what cluster '${AKS_CLUSTER}' uses, so cannot tell whether it needs the Key Vault or identity; nothing was deleted"
-		uses=" $(lower "${uses}") "
-		case "${uses}" in
-			*" https://$(lower "${kv}").vault."*) [ -z "${own_kv}" ] || { own_kv=""; keep_kv=1; } ;;
-		esac
-		case "${uses}" in
-			*" $(lower "/subscriptions/${SUB}/resourceGroups/${AKS_RESOURCE_GROUP}/providers/Microsoft.ManagedIdentity/userAssignedIdentities/${AKS_IDENTITY_NAME}") "*)
-				[ -z "${own_identity}" ] || { own_identity=""; keep_identity=1; } ;;
-		esac
+			|| die "could not list the subscription's clusters, so cannot tell whether one still uses the Key Vault or identity; nothing was deleted"
+		group_l="$(lower "/subscriptions/${SUB}/resourceGroups/${AKS_RESOURCE_GROUP}/")"
+		gone_prefix=""; gone_id=""
+		if [ -n "${own_group}" ]; then gone_prefix="${group_l}"
+		elif [ -n "${own_cluster}" ]; then gone_id="${group_l}providers/microsoft.containerservice/managedclusters/$(lower "${AKS_CLUSTER}")"
+		fi
+		kv_l="$(lower "${kv}")"
+		id_l="${group_l}providers/microsoft.managedidentity/userassignedidentities/$(lower "${AKS_IDENTITY_NAME}")"
+		vaults_l=""
+		if [ -n "${own_group}" ]; then
+			vaults_l="$(az keyvault list --subscription "${SUB}" -g "${AKS_RESOURCE_GROUP}" --query '[].name' -o tsv)" \
+				|| die "could not list the Key Vaults in '${AKS_RESOURCE_GROUP}'; nothing was deleted"
+			vaults_l="$(lower "${vaults_l}")"
+		fi
+		while read -r cid refs; do
+			[ -n "${cid}" ] || continue
+			cid="$(lower "${cid}")"
+			if [ -n "${gone_prefix}" ]; then case "${cid}" in "${gone_prefix}"*) continue ;; esac; fi
+			[ "${cid}" != "${gone_id}" ] || continue
+			refs=" $(lower "${refs}") "
+			if [ -n "${own_group}" ]; then
+				# The whole group goes: any identity or vault in it that this cluster uses.
+				case "${refs}" in *" ${group_l}providers/microsoft.managedidentity/"*) users_identity="${users_identity} ${cid##*/}" ;; esac
+				for v in ${vaults_l}; do
+					case "${refs}" in *" https://${v}.vault."*) users_kv="${users_kv} ${cid##*/}" ;; esac
+				done
+			else
+				case "${refs}" in *" https://${kv_l}.vault."*) [ -z "${own_kv}" ] || keep_kv="${keep_kv} ${cid##*/}" ;; esac
+				case "${refs}" in *" ${id_l} "*) [ -z "${own_identity}" ] || keep_identity="${keep_identity} ${cid##*/}" ;; esac
+			fi
+		done <<< "${all}"
+		if [ -n "${users_kv}${users_identity}" ]; then
+			die "cluster(s)${users_kv}${users_identity} outside resource group '${AKS_RESOURCE_GROUP}' use a Key Vault or managed identity in it, and the whole group would be deleted. Nothing was deleted."
+		fi
+		[ -z "${keep_kv}" ] || own_kv=""
+		[ -z "${keep_identity}" ] || own_identity=""
 	fi
 
 	say "delete plan for resource group '${AKS_RESOURCE_GROUP}'"
@@ -1244,9 +1342,9 @@ delete() {
 		if [ -n "${own_ip}" ]; then echo "      - delete public IP '${AKS_PUBLIC_IP}'"
 		elif [ -n "${AKS_PUBLIC_IP}" ]; then echo "      - keep public IP '${AKS_PUBLIC_IP}' (absent, or not created by create-aks)"; fi
 		if [ -n "${own_identity}" ]; then echo "      - delete managed identity '${AKS_IDENTITY_NAME}'"
-		elif [ -n "${keep_identity}" ]; then echo "      - keep managed identity '${AKS_IDENTITY_NAME}': cluster '${AKS_CLUSTER}', which is kept, uses it"; fi
+		elif [ -n "${keep_identity}" ]; then echo "      - keep managed identity '${AKS_IDENTITY_NAME}': cluster(s)${keep_identity}, which stay, use it"; fi
 		if [ -n "${own_kv}" ]; then echo "      - delete Key Vault '${kv}'"
-		elif [ -n "${keep_kv}" ]; then echo "      - keep Key Vault '${kv}': cluster '${AKS_CLUSTER}', which is kept, encrypts its Secrets with a key in it (KMS)"; fi
+		elif [ -n "${keep_kv}" ]; then echo "      - keep Key Vault '${kv}': cluster(s)${keep_kv}, which stay, encrypt their Secrets with a key in it (KMS)"; fi
 	fi
 	# A deleted Key Vault (and the KMS key in it) stays recoverable, and its name taken,
 	# for its retention period; create-aks recovers it if run again in that time.

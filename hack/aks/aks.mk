@@ -26,7 +26,9 @@
 #     AKS_TIER=standard                 or free; empty leaves it (Premium is not offered)
 #     AKS_IMAGE_CLEANER_HOURS=168
 #     AKS_MAINTENANCE_DAY=Sunday        weekly windows for both upgrade channels (empty: none)
-#     AKS_KMS=false                     true: Key Vault KMS for Secrets in etcd
+#     AKS_KMS=false                     true: Key Vault KMS for Secrets in etcd; then every Secret
+#                                       is rewritten once (needs update on all Secrets)
+#     AKS_KMS_REWRITE_SECRETS=false     true: rewrite them on a cluster whose KMS create-aks did not turn on
 #     AKS_API_AUTHORIZED_IP_RANGES=     CIDRs allowed to reach the API server (default: any)
 #     AKS_KUBECONFIG=~/.kube/aei-aks-<cluster>.kubeconfig
 #     AKS_CREATE_ACR=true | AKS_ATTACH_ACR=<existing registry> | AKS_ACR_NAME=<name>
