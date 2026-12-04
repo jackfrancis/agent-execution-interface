@@ -2,3 +2,9 @@ apiVersion: v1
 kind: Namespace
 metadata:
   name: aei-system
+  labels:
+    # The controller meets the Pod Security "restricted" profile, and so do the run
+    # pods the k8s-job class puts here (providers/internal/runtimespec PodShape).
+    pod-security.kubernetes.io/enforce: restricted
+    pod-security.kubernetes.io/warn: restricted
+    pod-security.kubernetes.io/audit: restricted
