@@ -154,7 +154,10 @@ make create-aks                   # needs az (2.80.0+) logged in; shows the subs
 
 Before creating anything it checks that the subscription has the
 `Microsoft.ContainerService` and (for the registry) `Microsoft.ContainerRegistry`
-resource providers registered, and prints the command to register one that is not.
+resource providers registered (and `Microsoft.KeyVault` with `AKS_KMS=true`), and the
+`Microsoft.Compute/EncryptionAtHost` feature for encryption at host, and prints the
+command to register one that is not. With local accounts disabled it needs kubelogin
+on your PATH.
 
 It creates, or reuses if they exist:
 
@@ -165,16 +168,23 @@ It creates, or reuses if they exist:
   A new cluster gets Microsoft Entra ID sign-in with Azure RBAC, which some
   subscriptions' Azure Policy requires (`AKS_ENTRA_ID=false` turns it off;
   `AKS_ENTRA_ADMIN_GROUPS=<group ids>` names admin groups). A reused cluster keeps
-  what it has: create-aks never turns Entra ID on for one, since that cannot be undone;
+  what it has: create-aks never turns Entra ID on for one, since that cannot be undone.
+  A new cluster is also hardened by default, each setting an `AKS_*` variable:
+  local accounts disabled, Azure CNI overlay with Cilium (which enforces
+  NetworkPolicy, Kata pods included), encryption at host on both pools, Trusted Launch
+  on the system pool, a user-assigned control-plane identity, the Standard tier, the
+  image cleaner and weekly maintenance windows; Key Vault KMS (`AKS_KMS=true`) and
+  API server authorized IP ranges are opt-in. What each does, which apply only at
+  creation, and what was tested, is in [hack/aks/README.md](hack/aks/README.md#hardening-as-tested);
 - an Azure Container Registry attached to the cluster, so nodes pull without pull
   secrets (`AKS_CREATE_ACR=false` skips it, `AKS_ATTACH_ACR=<registry>` attaches one
   you already have);
 - a kubeconfig file of its own (`AKS_KUBECONFIG`, default
-  `~/.kube/aei-aks-<cluster>.kubeconfig`). Your default kubeconfig is not touched. It
-  holds the cluster's local admin certificate, which needs no kubelogin and no role
-  on the cluster (a reused cluster with local accounts disabled is refused before
-  anything changes; [hack/aks/README.md](hack/aks/README.md#entra-id-user-credentials)
-  shows how to get a kubeconfig with your Entra identity instead);
+  `~/.kube/aei-aks-<cluster>.kubeconfig`). Your default kubeconfig is not touched. On
+  a cluster with local accounts disabled it signs in as your az account through
+  kubelogin (which you then need), and create-aks gives that account the cluster-admin
+  role; on one with them enabled it holds the cluster's local admin certificate
+  ([hack/aks/README.md](hack/aks/README.md#entra-id-user-credentials) has the details);
 - only with `AKS_PUBLIC_IP=<name>`: a static public IP for an app that must be
   reachable at an address that does not change (a DNS record, an OAuth callback, a
   webhook). `AKS_PUBLIC_IP_DNS_LABEL=<label>` also gives it the name
