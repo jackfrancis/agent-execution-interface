@@ -124,9 +124,12 @@ make public-key KUBECONFIG=/path/to/kubeconfig
     (whatever pods it selects) fails the namespace's runs. AEI does not look for an
     engine's own policies: don't add them there. AEI keeps its own policy current,
     e.g. adding a metadata endpoint a later AEI blocks.
-  - To take egress back, install your own policy, then remove both the label and
-    `aei-runtime-egress`, whose allow rules apply with or without the label. Runs
-    fail while the label is gone and AEI's policy is still there.
+  - To take egress back, pause the namespace's runs, install your own policy, then
+    remove both the label and `aei-runtime-egress`, whose allow rules apply with or
+    without the label. Runs fail while the label is gone and AEI's policy is still
+    there. A run dispatched during the handback re-checks the label just before and
+    after creating AEI's policy, and fails (removing what it created) if the label
+    went in between; pausing closes the moment between that create and its removal.
   - For a deny that no namespace policy can undo, use your engine's cluster-wide
     policy (with Cilium, a CiliumClusterwideNetworkPolicy).
   - NetworkPolicies do nothing without a policy engine: the cluster accepts them and

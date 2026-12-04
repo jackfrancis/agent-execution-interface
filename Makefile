@@ -439,11 +439,11 @@ providers: check-cluster ## wire default AgentProviderClasses for PROVIDERS=<nam
 	@for p in $$(echo "$(PROVIDERS)" | tr ',' ' '); do \
 		echo "wiring provider class for '$$p'"; \
 		case "$$p" in \
-			k8s-job) $(KUBECTL) apply -f $(SAMPLES)/agentproviderclass-k8s-job.yaml;; \
-			agent-sandbox) $(KUBECTL) apply -f controller/config/rbac/agent-sandbox.yaml; \
+			k8s-job) $(KUBECTL) apply -f $(SAMPLES)/agentproviderclass-k8s-job.yaml || exit 1;; \
+			agent-sandbox) $(KUBECTL) apply -f controller/config/rbac/agent-sandbox.yaml || exit 1; \
 				$(APPLY_ISOLATED_CLASS) || exit 1;; \
-			agent-substrate) $(KUBECTL) apply -f controller/config/rbac/agent-substrate.yaml; \
-				$(KUBECTL) apply -f $(SAMPLES)/agentproviderclass-agent-substrate.yaml; \
+			agent-substrate) $(KUBECTL) apply -f controller/config/rbac/agent-substrate.yaml || exit 1; \
+				$(KUBECTL) apply -f $(SAMPLES)/agentproviderclass-agent-substrate.yaml || exit 1; \
 				$(MAKE) durable-class-hints KIND_CLUSTER=$(KIND_CLUSTER);; \
 			"") ;; \
 			*) echo "  unknown provider '$$p' (known: k8s-job, agent-sandbox, agent-substrate)"; exit 1;; \

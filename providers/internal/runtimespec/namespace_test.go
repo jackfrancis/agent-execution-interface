@@ -389,3 +389,62 @@ func TestEnsureRuntimeNamespaceConcurrentUpdate(t *testing.T) {
 		t.Fatalf("ensure conflicting every time = %v, want a bounded failure", err)
 	}
 }
+
+// dropEgressLabel removes the egress label from ns behind EnsureRuntimeNamespace's
+// back, as an admin handing egress back mid-dispatch would.
+func dropEgressLabel(t *testing.T, kube *fake.Clientset, ns string) {
+	t.Helper()
+	obj, err := kube.Tracker().Get(schema.GroupVersionResource{Version: "v1", Resource: "namespaces"}, "", ns)
+	if err != nil {
+		t.Fatal(err)
+	}
+	cur := obj.(*corev1.Namespace).DeepCopy()
+	delete(cur.Labels, EgressOwnerLabel)
+	if err := kube.Tracker().Update(schema.GroupVersionResource{Version: "v1", Resource: "namespaces"}, cur, ""); err != nil {
+		t.Fatal(err)
+	}
+}
+
+// TestEnsureRuntimeNamespaceHandbackMidDispatch: an admin handing egress back while a
+// dispatch is between its ownership check and its create does not get AEI's policy
+// put back: the dispatch re-checks just before creating, and again after (deleting
+// what it just created if ownership went in between).
+func TestEnsureRuntimeNamespaceHandbackMidDispatch(t *testing.T) {
+	ctx := context.Background()
+	for _, tc := range []struct {
+		name string
+		// hook installs a reactor that drops the label at one point in the dispatch.
+		hook func(t *testing.T, kube *fake.Clientset)
+	}{
+		{"after the check, before the create", func(t *testing.T, kube *fake.Clientset) {
+			kube.PrependReactor("list", "networkpolicies", func(k8stesting.Action) (bool, runtime.Object, error) {
+				dropEgressLabel(t, kube, "gofer-runtime")
+				return false, nil, nil
+			})
+		}},
+		{"during the create", func(t *testing.T, kube *fake.Clientset) {
+			kube.PrependReactor("create", "networkpolicies", func(a k8stesting.Action) (bool, runtime.Object, error) {
+				if a.(k8stesting.CreateAction).GetObject().(*networkingv1.NetworkPolicy).Name == egressPolicy {
+					dropEgressLabel(t, kube, "gofer-runtime")
+				}
+				return false, nil, nil // the create itself goes through
+			})
+		}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			kube := fake.NewSimpleClientset(namespaceObj("gofer-runtime", egressOwned))
+			tc.hook(t, kube)
+			err := EnsureRuntimeNamespace(ctx, kube, "gofer-runtime", EgressAEI)
+			if err == nil || !strings.Contains(err.Error(), "stopped leaving egress to AEI") {
+				t.Fatalf("ensure = %v, want the dispatch to fail on the withdrawn label", err)
+			}
+			if _, err := kube.NetworkingV1().NetworkPolicies("gofer-runtime").Get(ctx, egressPolicy, metav1.GetOptions{}); !apierrors.IsNotFound(err) {
+				t.Errorf("%s exists after the handback (err %v)", egressPolicy, err)
+			}
+			// The next dispatch sees an admin-owned namespace with nothing of AEI's.
+			if err := EnsureRuntimeNamespace(ctx, kube, "gofer-runtime", EgressAEI); err != nil {
+				t.Errorf("next dispatch: %v", err)
+			}
+		})
+	}
+}

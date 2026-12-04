@@ -49,16 +49,57 @@ func TestFilterDropsOnlyTheNamespace(t *testing.T) {
 	}
 }
 
-// TestFilterRefusesUnrecognizedNamespace: a Namespace the filter cannot match (quoted
-// kind, another layout, another name) fails instead of being applied.
-func TestFilterRefusesUnrecognizedNamespace(t *testing.T) {
-	for _, m := range []string{
-		strings.Replace(upstreamShaped, "kind: Namespace", `kind: "Namespace"`, 1),
-		strings.Replace(upstreamShaped, "  name: agent-sandbox-system", "  name:   agent-sandbox-system", 1),
-		upstreamShaped + "---\napiVersion: v1\nkind: Namespace\nmetadata:\n  name: other\n",
+// listWithNamespace is the same objects as a v1 List: kubectl would apply its
+// items, the Namespace among them.
+const listWithNamespace = `apiVersion: v1
+kind: List
+items:
+- apiVersion: v1
+  kind: Namespace
+  metadata:
+    name: agent-sandbox-system
+- apiVersion: apps/v1
+  kind: Deployment
+  metadata:
+    name: agent-sandbox-controller
+    namespace: agent-sandbox-system
+`
+
+// TestFilterDecodesObjects: the Namespace is recognized however it is written (quoted
+// kind, other spacing, JSON), and other objects pass through byte for byte.
+func TestFilterDecodesObjects(t *testing.T) {
+	for name, m := range map[string]string{
+		"quoted kind":       strings.Replace(upstreamShaped, "kind: Namespace", `kind: "Namespace"`, 1),
+		"other spacing":     strings.Replace(upstreamShaped, "  name: agent-sandbox-system\n---", "  name:    agent-sandbox-system   \n---", 1),
+		"JSON":              strings.Replace(upstreamShaped, "apiVersion: v1\nkind: Namespace\nmetadata:\n  name: agent-sandbox-system\n", `{"apiVersion": "v1", "kind": "Namespace", "metadata": {"name": "agent-sandbox-system"}}`+"\n", 1),
+		"separator comment": strings.Replace(upstreamShaped, "---\napiVersion: apps/v1", "--- # controller\napiVersion: apps/v1", 1),
+	} {
+		out, err := withoutNamespace(m)
+		if err != nil {
+			t.Errorf("%s: %v", name, err)
+			continue
+		}
+		if strings.Contains(out, "Namespace") || !strings.Contains(out, "kind: Deployment") || !strings.Contains(out, "kind: CustomResourceDefinition") {
+			t.Errorf("%s: filtered to:\n%s", name, out)
+		}
+	}
+}
+
+// TestFilterRefusesWhatItCannotCheck: a List (whose items kubectl would apply),
+// another Namespace, an undecodable document, a document without a kind, or a bad
+// separator fails instead of being passed on.
+func TestFilterRefusesWhatItCannotCheck(t *testing.T) {
+	for name, m := range map[string]string{
+		"List":            listWithNamespace,
+		"List after":      upstreamShaped + "---\n" + listWithNamespace,
+		"other Namespace": upstreamShaped + "---\napiVersion: v1\nkind: Namespace\nmetadata:\n  name: other\n",
+		"two Namespaces":  upstreamShaped + "---\napiVersion: v1\nkind: Namespace\nmetadata:\n  name: agent-sandbox-system\n",
+		"undecodable":     upstreamShaped + "---\nkind: [Namespace\n",
+		"no kind":         upstreamShaped + "---\napiVersion: v1\nmetadata:\n  name: x\n",
+		"bad separator":   strings.Replace(upstreamShaped, "---\napiVersion: apps/v1", "---x\napiVersion: apps/v1", 1),
 	} {
 		if out, err := withoutNamespace(m); err == nil {
-			t.Errorf("filter let a Namespace through:\n%s", out)
+			t.Errorf("%s: filter passed:\n%s", name, out)
 		}
 	}
 }
@@ -184,7 +225,7 @@ func TestInstallKeepsAdminEnforce(t *testing.T) {
 // TestInstallStopsOnUnfilterableManifest: if the filter cannot take the Namespace out,
 // nothing is created, labelled or applied.
 func TestInstallStopsOnUnfilterableManifest(t *testing.T) {
-	r := run(t, state{}, strings.Replace(upstreamShaped, "kind: Namespace", `kind: "Namespace"`, 1))
+	r := run(t, state{}, listWithNamespace)
 	if r.err == nil || r.calls != "" {
 		t.Fatalf("err=%v calls:\n%s", r.err, r.calls)
 	}

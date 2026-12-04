@@ -11,7 +11,6 @@ import (
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/client-go/kubernetes"
-	networkingv1client "k8s.io/client-go/kubernetes/typed/networking/v1"
 
 	"github.com/jackfrancis/agent-execution-interface/aei"
 )
@@ -244,22 +243,43 @@ func EnsureRuntimeNamespace(ctx context.Context, kube kubernetes.Interface, ns s
 		return fmt.Errorf("runtime namespace %q leaves egress to AEI (%s=%s), but NetworkPolicy %s also governs egress there; allow rules add up, so %s would widen it: delete it, or take egress back by removing both the label and %s",
 			ns, EgressOwnerLabel, EgressOwnerAEI, strings.Join(others, ", "), egressPolicy, egressPolicy)
 	}
-	return ensureEgressPolicy(ctx, policies, ns)
+	return ensureEgressPolicy(ctx, kube, ns)
 }
 
 // ensureEgressPolicy makes AEI's egress policy in ns match RuntimeEgressPolicy. A
 // write that loses to another dispatch's (AlreadyExists on create, Conflict on
 // update) re-reads the policy and checks it again, up to egressAttempts times.
-func ensureEgressPolicy(ctx context.Context, policies networkingv1client.NetworkPolicyInterface, ns string) error {
+//
+// Kubernetes cannot make a create conditional on another object, so an admin can
+// hand egress back (remove the label, delete AEI's policy) between EnsureRuntime-
+// Namespace's ownership check and the create here. To keep that dispatch from
+// putting AEI's policy back, ownership is checked again just before each create,
+// and once more after it: if it was withdrawn meanwhile, the policy just created
+// (by UID) is deleted and the dispatch fails. That leaves a window of one API call
+// in which the policy exists; the README asks admins to pause runs while handing
+// egress back.
+func ensureEgressPolicy(ctx context.Context, kube kubernetes.Interface, ns string) error {
+	policies := kube.NetworkingV1().NetworkPolicies(ns)
 	want := RuntimeEgressPolicy(ns)
 	for attempt := 0; attempt < egressAttempts; attempt++ {
 		ours, err := policies.Get(ctx, egressPolicy, metav1.GetOptions{})
 		switch {
 		case apierrors.IsNotFound(err):
-			if _, err := policies.Create(ctx, want, metav1.CreateOptions{}); apierrors.IsAlreadyExists(err) {
+			if err := egressStillAEIs(ctx, kube, ns); err != nil {
+				return err
+			}
+			created, err := policies.Create(ctx, want, metav1.CreateOptions{})
+			if apierrors.IsAlreadyExists(err) {
 				continue // another dispatch created it: check what it wrote
 			} else if err != nil {
 				return fmt.Errorf("ensure %s in %q: %w", egressPolicy, ns, err)
+			}
+			if err := egressStillAEIs(ctx, kube, ns); err != nil {
+				uid := created.UID
+				if derr := policies.Delete(ctx, egressPolicy, metav1.DeleteOptions{Preconditions: &metav1.Preconditions{UID: &uid}}); derr != nil && !apierrors.IsNotFound(derr) && !apierrors.IsConflict(derr) {
+					return fmt.Errorf("%w; and removing the %s this dispatch had just created failed, so delete it yourself (kubectl -n %s delete networkpolicy %s): %v%s", err, egressPolicy, ns, egressPolicy, derr, rbacHint(derr))
+				}
+				return err
 			}
 			return nil
 		case err != nil:
@@ -278,6 +298,19 @@ func ensureEgressPolicy(ctx context.Context, policies networkingv1client.Network
 		return nil
 	}
 	return fmt.Errorf("ensure %s in %q: it changed under each of %d attempts; retry", egressPolicy, ns, egressAttempts)
+}
+
+// egressStillAEIs re-reads ns and fails if its egress is no longer AEI's (the label
+// was removed while this dispatch ran).
+func egressStillAEIs(ctx context.Context, kube kubernetes.Interface, ns string) error {
+	cur, err := kube.CoreV1().Namespaces().Get(ctx, ns, metav1.GetOptions{})
+	if err != nil {
+		return fmt.Errorf("re-check egress owner of %q: %w", ns, err)
+	}
+	if cur.Labels[EgressOwnerLabel] != EgressOwnerAEI {
+		return fmt.Errorf("runtime namespace %q stopped leaving egress to AEI (%s=%s removed) during this dispatch, so AEI did not install %s; retry the run", ns, EgressOwnerLabel, EgressOwnerAEI, egressPolicy)
+	}
+	return nil
 }
 
 // createdByAEI reports whether AEI created np (its managed-by label).

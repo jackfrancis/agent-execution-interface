@@ -17,7 +17,8 @@ rules:
   # provision each app's runtime namespace on demand with a default-deny-ingress
   # NetworkPolicy and, where the namespace leaves egress to AEI, a metadata-blocking
   # egress one. It lists a namespace's policies to refuse one that also governs
-  # egress, and may update only its own egress policy (by name) to keep it current.
+  # egress, and may update or delete only its own egress policy (by name): update to
+  # keep it current, delete to undo one it created as an admin took egress back.
   # Omit these rules if every class pins runs to a single, admin-pre-provisioned
   # namespace (a plain literal, not an {app} template).
   - apiGroups: [""]
@@ -29,7 +30,7 @@ rules:
   - apiGroups: ["networking.k8s.io"]
     resources: ["networkpolicies"]
     resourceNames: ["aei-runtime-egress"]
-    verbs: ["update"]
+    verbs: ["update", "delete"]
 ---
 apiVersion: rbac.authorization.k8s.io/v1
 kind: ClusterRoleBinding
