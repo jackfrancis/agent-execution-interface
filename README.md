@@ -133,10 +133,10 @@ make public-key KUBECONFIG=/path/to/kubeconfig
   - For a deny that no namespace policy can undo, use your engine's cluster-wide
     policy (with Cilium, a CiliumClusterwideNetworkPolicy).
   - NetworkPolicies do nothing without a policy engine: the cluster accepts them and
-    nothing enforces them. On AKS the engine is chosen when the cluster is created
-    (Azure CNI powered by Cilium is one); `make create-aks` reports a cluster's engine
-    but does not set one, and a reused cluster keeps the one it has
-    (`az aks show --query networkProfile.networkPolicy`).
+    nothing enforces them. On AKS the engine is chosen when the cluster is created:
+    `make create-aks` gives a new cluster Cilium (`AKS_CILIUM=true`, the default),
+    which enforces them for Kata pods too. A reused cluster keeps the engine it has;
+    create-aks reports it (`az aks show --query networkProfile.networkPolicy`).
   - The `k8s-job` class runs in `aei-system`, which an admin owns, so its runs get the
     pod restrictions above but not this egress policy.
 
