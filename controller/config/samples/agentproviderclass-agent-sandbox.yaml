@@ -49,6 +49,14 @@ spec:
     scratchSize: ""
     requests: ""
     limits: ""
+    # Who owns egress in a runtime namespace AEI creates for this class ("" = aei).
+    # "aei" labels it agents.x-k8s.io/runtime-egress=aei and keeps a NetworkPolicy
+    # there that allows all egress but the cloud metadata endpoints. "admin" leaves
+    # egress to the cluster's own policies: choose it before any namespace is created
+    # if a cluster-wide allowlist (e.g. a CiliumClusterwideNetworkPolicy) already
+    # governs runtime egress, since AEI's allow rules would add to it. `make` sets it
+    # from RUNTIME_EGRESS.
+    runtimeEgress: ""
   # Every run of this class gets gVisor isolation: the provider puts it on the
   # sandbox pod as runtimeClassName, so the cluster MUST have a RuntimeClass named
   # "gvisor" (`make install-gvisor` installs one on kind). Without it the run fails

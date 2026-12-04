@@ -1,6 +1,7 @@
-// Package agentsandbox tests install.sh (what `make install-agent-sandbox` runs)
-// against a fake kubectl that keeps the namespace's labels in a state dir.
-package agentsandbox
+// Tests for install.sh (what `make install-agent-sandbox` runs), against a fake
+// kubectl that keeps the namespace's labels in a state dir, and for the filter that
+// takes upstream's Namespace out of the manifest.
+package main
 
 import (
 	"os"
@@ -11,10 +12,59 @@ import (
 	"testing"
 )
 
+// upstreamShaped is laid out like upstream's sandbox-with-extensions.yaml: the
+// Namespace first with no leading "---", then the rest.
+const upstreamShaped = `apiVersion: v1
+kind: Namespace
+metadata:
+  name: agent-sandbox-system
+---
+apiVersion: apiextensions.k8s.io/v1
+kind: CustomResourceDefinition
+metadata:
+  name: sandboxes.agents.x-k8s.io
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: agent-sandbox-controller
+  namespace: agent-sandbox-system
+`
+
+func TestFilterDropsOnlyTheNamespace(t *testing.T) {
+	out, err := withoutNamespace(upstreamShaped)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if strings.Contains(out, "kind: Namespace") {
+		t.Errorf("Namespace still there:\n%s", out)
+	}
+	for _, want := range []string{"kind: CustomResourceDefinition", "kind: Deployment", "  namespace: agent-sandbox-system"} {
+		if !strings.Contains(out, want) {
+			t.Errorf("%q dropped:\n%s", want, out)
+		}
+	}
+	if strings.HasPrefix(out, "---") || strings.Count(out, "---\n") != 1 {
+		t.Errorf("documents not rejoined cleanly:\n%s", out)
+	}
+}
+
+// TestFilterRefusesUnrecognizedNamespace: a Namespace the filter cannot match (quoted
+// kind, another layout, another name) fails instead of being applied.
+func TestFilterRefusesUnrecognizedNamespace(t *testing.T) {
+	for _, m := range []string{
+		strings.Replace(upstreamShaped, "kind: Namespace", `kind: "Namespace"`, 1),
+		strings.Replace(upstreamShaped, "  name: agent-sandbox-system", "  name:   agent-sandbox-system", 1),
+		upstreamShaped + "---\napiVersion: v1\nkind: Namespace\nmetadata:\n  name: other\n",
+	} {
+		if out, err := withoutNamespace(m); err == nil {
+			t.Errorf("filter let a Namespace through:\n%s", out)
+		}
+	}
+}
+
 // fakeKubectl keeps agent-sandbox-system in $FAKE_DIR: "exists" if it does, and
-// "labels" with one key=value per line. `apply` records the manifest and, if
-// "apply-drops" exists, deletes the labels it lists (what a three-way merge does
-// to labels an earlier client-side apply set).
+// "labels" with one key=value per line. `apply -f -` saves what it was given.
 const fakeKubectl = `#!/usr/bin/env bash
 d=$FAKE_DIR
 args="$*"
@@ -28,42 +78,36 @@ case "$args" in
     [ -f "$d/exists" ] && { echo "AlreadyExists" >&2; exit 1; }; touch "$d/exists";;
   "get namespace agent-sandbox-system -o jsonpath="*)
     [ -f "$d/exists" ] || exit 1
-    printf '%s|%s|%s|%s|%s|%s' "$(label enforce)" "$(label enforce-version)" "$(label audit)" "$(label audit-version)" "$(label warn)" "$(label warn-version)";;
+    printf '%s|%s' "$(label enforce)" "$(label audit)";;
   "label namespace agent-sandbox-system "*)
-    shift 3; over=false
+    shift 3
     for kv in "$@"; do
-      [ "$kv" = --overwrite ] && { over=true; continue; }
       k=${kv%%=*}
-      if grep -q "^$k=" "$d/labels"; then
-        $over || { echo "error: '$k' already has a value" >&2; exit 1; }
-        grep -v "^$k=" "$d/labels" > "$d/l" || true; mv "$d/l" "$d/labels"
-      fi
+      grep -q "^$k=" "$d/labels" && { echo "error: '$k' already has a value" >&2; exit 1; }
       echo "$kv" >> "$d/labels"
     done;;
-  "apply -f "*)
-    echo "$args" > "$d/applied"
-    if [ -f "$d/apply-drops" ]; then
-      while read -r k; do grep -v "^$k=" "$d/labels" > "$d/l" || true; mv "$d/l" "$d/labels"; done < "$d/apply-drops"
-    fi;;
+  "apply -f -") cat > "$d/applied";;
   *) echo "fake kubectl: unexpected call: $args" >&2; exit 99;;
 esac
 `
 
 type state struct {
-	exists     bool
-	labels     []string // key=value
-	applyDrops []string // keys
+	exists bool
+	labels []string // key=value
 }
 
 type result struct {
-	out, labels string
-	applied     bool
-	err         error
+	out, labels, applied, calls string
+	err                         error
 }
 
-func run(t *testing.T, s state) result {
+func run(t *testing.T, s state, manifest string) result {
 	t.Helper()
 	dir := t.TempDir()
+	filter := filepath.Join(dir, "filter")
+	if out, err := exec.Command("go", "build", "-o", filter, ".").CombinedOutput(); err != nil {
+		t.Fatalf("build: %v\n%s", err, out)
+	}
 	kubectl := filepath.Join(dir, "kubectl")
 	if err := os.WriteFile(kubectl, []byte(fakeKubectl), 0o755); err != nil {
 		t.Fatal(err)
@@ -72,18 +116,18 @@ func run(t *testing.T, s state) result {
 		os.WriteFile(filepath.Join(dir, "exists"), nil, 0o644)
 	}
 	os.WriteFile(filepath.Join(dir, "labels"), []byte(strings.Join(append(s.labels, ""), "\n")), 0o644)
-	if len(s.applyDrops) > 0 {
-		os.WriteFile(filepath.Join(dir, "apply-drops"), []byte(strings.Join(s.applyDrops, "\n")+"\n"), 0o644)
-	}
+	mf := filepath.Join(dir, "sandbox.yaml")
+	os.WriteFile(mf, []byte(manifest), 0o644)
 	script, _ := filepath.Abs("install.sh")
-	cmd := exec.Command(script, "https://example.invalid/sandbox.yaml")
-	cmd.Env = []string{"PATH=" + os.Getenv("PATH"), "FAKE_DIR=" + dir, "KUBECTL=" + kubectl}
+	cmd := exec.Command(script, mf)
+	cmd.Env = []string{"PATH=" + os.Getenv("PATH"), "FAKE_DIR=" + dir, "KUBECTL=" + kubectl, "FILTER=" + filter}
 	out, err := cmd.CombinedOutput()
 	b, _ := os.ReadFile(filepath.Join(dir, "labels"))
 	lines := strings.Fields(string(b))
 	sort.Strings(lines)
-	_, applyErr := os.Stat(filepath.Join(dir, "applied"))
-	return result{out: string(out), labels: strings.Join(lines, " "), applied: applyErr == nil, err: err}
+	applied, _ := os.ReadFile(filepath.Join(dir, "applied"))
+	calls, _ := os.ReadFile(filepath.Join(dir, "calls"))
+	return result{out: string(out), labels: strings.Join(lines, " "), applied: string(applied), calls: string(calls), err: err}
 }
 
 const (
@@ -94,18 +138,24 @@ const (
 )
 
 // TestInstallLabelsBeforeApply: a missing namespace is created and labelled
-// baseline (audit restricted) before upstream's manifest is applied.
+// baseline (audit restricted), then the manifest is applied without its Namespace.
 func TestInstallLabelsBeforeApply(t *testing.T) {
-	r := run(t, state{})
+	r := run(t, state{}, upstreamShaped)
 	if r.err != nil {
 		t.Fatalf("install: %v\n%s", r.err, r.out)
 	}
-	if !r.applied || r.labels != auditRestricted+" "+enforceBaseline {
-		t.Errorf("applied=%v labels=%q", r.applied, r.labels)
+	if r.labels != auditRestricted+" "+enforceBaseline {
+		t.Errorf("labels = %q", r.labels)
+	}
+	if strings.Contains(r.applied, "kind: Namespace") || !strings.Contains(r.applied, "kind: Deployment") {
+		t.Errorf("applied:\n%s", r.applied)
+	}
+	if i, j := strings.Index(r.calls, "label namespace"), strings.Index(r.calls, "apply -f -"); i < 0 || j < i {
+		t.Errorf("namespace not labelled before the apply:\n%s", r.calls)
 	}
 
 	// An existing namespace with only an admin's audit label keeps that label.
-	r = run(t, state{exists: true, labels: []string{auditBaseline}})
+	r = run(t, state{exists: true, labels: []string{auditBaseline}}, upstreamShaped)
 	if r.err != nil {
 		t.Fatalf("install: %v\n%s", r.err, r.out)
 	}
@@ -114,34 +164,28 @@ func TestInstallLabelsBeforeApply(t *testing.T) {
 	}
 }
 
-// TestInstallKeepsAdminEnforce: an admin's enforce label is neither replaced nor
-// lost to the apply's three-way merge; "restricted" stops before anything is applied.
+// TestInstallKeepsAdminEnforce: an admin's enforce label is kept and nothing in the
+// apply can touch it; "restricted" stops before anything is applied.
 func TestInstallKeepsAdminEnforce(t *testing.T) {
-	r := run(t, state{exists: true, labels: []string{enforcePrivileged}, applyDrops: []string{"pod-security.kubernetes.io/enforce"}})
+	r := run(t, state{exists: true, labels: []string{enforcePrivileged}}, upstreamShaped)
 	if r.err != nil {
 		t.Fatalf("install: %v\n%s", r.err, r.out)
 	}
-	if r.labels != enforcePrivileged {
-		t.Errorf("labels = %q, want the admin's %s put back", r.labels, enforcePrivileged)
+	if r.labels != enforcePrivileged || strings.Contains(r.calls, "label namespace") {
+		t.Errorf("labels = %q, calls:\n%s", r.labels, r.calls)
 	}
 
-	r = run(t, state{exists: true, labels: []string{"pod-security.kubernetes.io/enforce=restricted"}})
-	if r.err == nil || r.applied {
-		t.Fatalf("restricted namespace: err=%v applied=%v\n%s", r.err, r.applied, r.out)
-	}
-	if r.labels != "pod-security.kubernetes.io/enforce=restricted" {
-		t.Errorf("labels changed: %q", r.labels)
+	r = run(t, state{exists: true, labels: []string{"pod-security.kubernetes.io/enforce=restricted"}}, upstreamShaped)
+	if r.err == nil || r.applied != "" {
+		t.Fatalf("restricted namespace: err=%v applied=%q\n%s", r.err, r.applied, r.out)
 	}
 }
 
-// TestInstallRestoresOwnLabels: the labels install.sh set are put back too if the
-// apply drops them.
-func TestInstallRestoresOwnLabels(t *testing.T) {
-	r := run(t, state{applyDrops: []string{"pod-security.kubernetes.io/enforce", "pod-security.kubernetes.io/audit"}})
-	if r.err != nil {
-		t.Fatalf("install: %v\n%s", r.err, r.out)
-	}
-	if r.labels != auditRestricted+" "+enforceBaseline {
-		t.Errorf("labels = %q", r.labels)
+// TestInstallStopsOnUnfilterableManifest: if the filter cannot take the Namespace out,
+// nothing is created, labelled or applied.
+func TestInstallStopsOnUnfilterableManifest(t *testing.T) {
+	r := run(t, state{}, strings.Replace(upstreamShaped, "kind: Namespace", `kind: "Namespace"`, 1))
+	if r.err == nil || r.calls != "" {
+		t.Fatalf("err=%v calls:\n%s", r.err, r.calls)
 	}
 }

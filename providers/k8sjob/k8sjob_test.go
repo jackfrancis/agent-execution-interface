@@ -11,6 +11,7 @@ import (
 	"k8s.io/client-go/kubernetes/fake"
 
 	"github.com/jackfrancis/agent-execution-interface/aei"
+	"github.com/jackfrancis/agent-execution-interface/providers/internal/runtimespec"
 )
 
 func testLauncher() *Launcher {
@@ -293,5 +294,19 @@ func TestPodShapeFromClassParameters(t *testing.T) {
 	}
 	if _, err := optionsFromConfig(aei.Config{Params: map[string]string{"limits": "memory=lots"}}); err == nil {
 		t.Error("a malformed limits parameter must be an error")
+	}
+}
+
+// TestRuntimeEgressFromClassParameters: "runtimeEgress" picks who owns egress in new
+// runtime namespaces (default AEI), and a typo fails the class.
+func TestRuntimeEgressFromClassParameters(t *testing.T) {
+	for in, want := range map[string]runtimespec.EgressMode{"": runtimespec.EgressAEI, "admin": runtimespec.EgressAdmin} {
+		opts, err := optionsFromConfig(aei.Config{Params: map[string]string{"runtimeEgress": in}})
+		if err != nil || opts.Egress != want {
+			t.Errorf("runtimeEgress=%q: Egress %q, err %v; want %q", in, opts.Egress, err, want)
+		}
+	}
+	if _, err := optionsFromConfig(aei.Config{Params: map[string]string{"runtimeEgress": "admn"}}); err == nil {
+		t.Error("a malformed runtimeEgress was accepted")
 	}
 }

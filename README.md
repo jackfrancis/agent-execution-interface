@@ -103,23 +103,30 @@ make public-key KUBECONFIG=/path/to/kubeconfig
   gives it a writable `/tmp` of that size. All are kept across re-applies like
   `RUNTIME_TOLERATIONS`; the class sample documents each.
 - A runtime namespace AEI creates (`{app}-runtime`) enforces `restricted`, denies all
-  ingress, and leaves its egress to AEI (label `agents.x-k8s.io/runtime-egress=aei`).
-  There AEI keeps an egress NetworkPolicy, `aei-runtime-egress`, that allows every pod
-  and every outside address except the cloud instance metadata endpoints
-  (169.254.169.254; on IPv6, AWS's fd00:ec2::254 and GCP's fd20:ce::254), from which a
-  pod could otherwise take the node's cloud credentials.
+  ingress, and by default leaves its egress to AEI (label
+  `agents.x-k8s.io/runtime-egress=aei`). There AEI keeps an egress NetworkPolicy,
+  `aei-runtime-egress`, that allows every pod and every outside address except the
+  cloud instance metadata endpoints (169.254.169.254; on IPv6, AWS's fd00:ec2::254
+  and GCP's fd20:ce::254), from which a pod could otherwise take the node's cloud
+  credentials.
   - Egress allow rules add up, across NetworkPolicies and an engine's own policies
-    (a CiliumNetworkPolicy, say), so AEI's policy would widen any egress restriction
-    already there, and AEI cannot see every engine's policies. So AEI manages egress
-    only where it has the label. A namespace an older AEI created (or yours) has no
-    label: AEI adds no egress policy there and never changes its labels. Once
-    nothing else restricts its egress, hand it to AEI and enforce `restricted`:
+    (a CiliumNetworkPolicy, or a cluster-wide one), so AEI's policy would widen any
+    egress restriction already there, and AEI cannot see every engine's policies.
+    If your cluster's own policies govern runtime egress (a cluster-wide allowlist,
+    say), set the class's `runtimeEgress` to `admin` (`RUNTIME_EGRESS=admin`) before
+    the first run: AEI then creates namespaces without the label and adds no egress
+    policy.
+  - A namespace an older AEI created (or yours) has no label: AEI adds no egress
+    policy there and never changes its labels. Once nothing else restricts its
+    egress, hand it to AEI and enforce `restricted`:
     `kubectl label ns <app>-runtime agents.x-k8s.io/runtime-egress=aei pod-security.kubernetes.io/enforce=restricted`.
   - Where egress is AEI's, another Kubernetes NetworkPolicy that governs egress
-    (whatever pods it selects) fails the namespace's runs until it or the label is
-    removed. AEI does not look for an engine's own policies: don't add them there.
-    AEI keeps its own policy current, e.g. adding a metadata endpoint a later AEI
-    blocks.
+    (whatever pods it selects) fails the namespace's runs. AEI does not look for an
+    engine's own policies: don't add them there. AEI keeps its own policy current,
+    e.g. adding a metadata endpoint a later AEI blocks.
+  - To take egress back, install your own policy, then remove both the label and
+    `aei-runtime-egress`, whose allow rules apply with or without the label. Runs
+    fail while the label is gone and AEI's policy is still there.
   - For a deny that no namespace policy can undo, use your engine's cluster-wide
     policy (with Cilium, a CiliumClusterwideNetworkPolicy).
   - NetworkPolicies do nothing without a policy engine: the cluster accepts them and

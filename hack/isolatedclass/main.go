@@ -35,6 +35,7 @@ var settings = []struct{ env, param string }{
 	{"RUNTIME_SCRATCH", "scratchSize"},
 	{"RUNTIME_REQUESTS", "requests"},
 	{"RUNTIME_LIMITS", "limits"},
+	{"RUNTIME_EGRESS", "runtimeEgress"},
 }
 
 // sampleIsolation is the isolation class the sample names.

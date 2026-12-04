@@ -1,48 +1,52 @@
 #!/usr/bin/env bash
 # install.sh applies upstream agent-sandbox's install manifest ($1, a URL or file)
-# for `make install-agent-sandbox`, with the Pod Security labels of its namespace,
-# agent-sandbox-system, set first and kept:
+# for `make install-agent-sandbox`, with its namespace, agent-sandbox-system,
+# handled here instead of by the manifest:
 #
-#   - Upstream's controller meets the "baseline" profile, not "restricted" (no
-#     runAsNonRoot or seccomp). Upstream's manifest makes the namespace without
-#     labels, so on a cluster whose default level is "restricted" the controller
-#     would be refused. So the namespace is read first, created only if missing, and
-#     labelled enforce=baseline (audit=restricted) before anything else is applied.
+#   - Upstream's controller meets the Pod Security "baseline" profile, not
+#     "restricted" (no runAsNonRoot or seccomp). Upstream's manifest makes the
+#     namespace without labels, so on a cluster whose default level is "restricted"
+#     the controller would be refused. So the namespace is read first, created only
+#     if missing, and labelled enforce=baseline (audit=restricted) before anything
+#     else is applied.
 #   - An enforce label already there is kept, but "restricted" stops here: the
 #     controller could never start, and quietly lowering an admin's label is worse.
-#   - Applying upstream's unlabelled Namespace can still delete labels that an
-#     earlier client-side `kubectl apply` set (they are in its last-applied
-#     configuration and missing from the new one). So the Pod Security labels read
-#     before the apply are put back right after it, before the rollout is awaited.
+#   - The manifest is applied WITHOUT its Namespace (FILTER, hack/agentsandbox), so
+#     the apply cannot touch the namespace's labels: applying an unlabelled Namespace
+#     can delete labels an earlier client-side `kubectl apply` set.
 #
-# Env: KUBECTL (command plus flags, word-split; default "kubectl").
+# The manifest is fetched and filtered in full before anything is applied.
+#
+# Env: KUBECTL (command plus flags, word-split; default "kubectl"), FILTER (default
+# "go run ./hack/agentsandbox").
 set -euo pipefail
 
 manifest=${1:?usage: install.sh MANIFEST}
 KUBECTL=${KUBECTL:-kubectl}
+FILTER=${FILTER:-go run ./hack/agentsandbox}
 ns=agent-sandbox-system
 psa=pod-security.kubernetes.io
 
-# labels prints the namespace's six Pod Security labels, "|"-separated (label values
-# cannot contain "|").
-labels() {
-	# KUBECTL is deliberately unquoted: it carries --context/--kubeconfig flags.
-	$KUBECTL get namespace "$ns" -o jsonpath='{.metadata.labels.pod-security\.kubernetes\.io/enforce}|{.metadata.labels.pod-security\.kubernetes\.io/enforce-version}|{.metadata.labels.pod-security\.kubernetes\.io/audit}|{.metadata.labels.pod-security\.kubernetes\.io/audit-version}|{.metadata.labels.pod-security\.kubernetes\.io/warn}|{.metadata.labels.pod-security\.kubernetes\.io/warn-version}'
-}
-keys=(enforce enforce-version audit audit-version warn warn-version)
+case "$manifest" in
+http://* | https://*) bundle=$(curl -fsSL --retry 3 "$manifest") ;;
+*) bundle=$(cat "$manifest") ;;
+esac
+# FILTER is deliberately unquoted: it carries arguments.
+filtered=$(printf '%s\n' "$bundle" | $FILTER)
 
+# KUBECTL is deliberately unquoted: it carries --context/--kubeconfig flags.
 found=$($KUBECTL get namespace "$ns" --ignore-not-found -o name)
 if [ -z "$found" ]; then
 	$KUBECTL create namespace "$ns"
 fi
 
-IFS='|' read -r -a before <<<"$(labels)|"
-case "${before[0]:-}" in
+labels=$($KUBECTL get namespace "$ns" -o jsonpath='{.metadata.labels.pod-security\.kubernetes\.io/enforce}|{.metadata.labels.pod-security\.kubernetes\.io/audit}')
+IFS='|' read -r enforce audit <<<"$labels|"
+case "$enforce" in
 "")
 	add=("$psa/enforce=baseline")
-	[ -n "${before[2]:-}" ] || add+=("$psa/audit=restricted")
+	[ -n "$audit" ] || add+=("$psa/audit=restricted")
 	$KUBECTL label namespace "$ns" "${add[@]}"
-	IFS='|' read -r -a before <<<"$(labels)|"
 	;;
 restricted)
 	echo "ERROR: namespace $ns enforces Pod Security \"restricted\", which upstream's agent-sandbox" >&2
@@ -51,20 +55,8 @@ restricted)
 	exit 1
 	;;
 *)
-	echo "namespace $ns keeps its own Pod Security label enforce=${before[0]}"
+	echo "namespace $ns keeps its own Pod Security label enforce=$enforce"
 	;;
 esac
 
-$KUBECTL apply -f "$manifest"
-
-IFS='|' read -r -a after <<<"$(labels)|"
-restore=()
-for i in "${!keys[@]}"; do
-	if [ -n "${before[$i]:-}" ] && [ "${before[$i]}" != "${after[$i]:-}" ]; then
-		restore+=("$psa/${keys[$i]}=${before[$i]}")
-	fi
-done
-if [ "${#restore[@]}" -gt 0 ]; then
-	echo "upstream's manifest changed namespace $ns's Pod Security labels; putting back: ${restore[*]}"
-	$KUBECTL label namespace "$ns" --overwrite "${restore[@]}"
-fi
+printf '%s\n' "$filtered" | $KUBECTL apply -f -

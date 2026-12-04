@@ -11,6 +11,7 @@ import (
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/client-go/kubernetes"
+	networkingv1client "k8s.io/client-go/kubernetes/typed/networking/v1"
 
 	"github.com/jackfrancis/agent-execution-interface/aei"
 )
@@ -70,13 +71,43 @@ const egressPolicy = "aei-runtime-egress"
 
 // EgressOwnerLabel, set to EgressOwnerAEI on a runtime namespace, hands that
 // namespace's egress to AEI (see EnsureRuntimeNamespace). AEI sets it on a namespace
-// it creates; an admin sets it to hand AEI an existing one:
+// it creates for a class whose runtimeEgress is "aei" (the default); an admin sets
+// it to hand AEI an existing one:
 //
 //	kubectl label namespace <app>-runtime agents.x-k8s.io/runtime-egress=aei
 const (
 	EgressOwnerLabel = "agents.x-k8s.io/runtime-egress"
 	EgressOwnerAEI   = "aei"
 )
+
+// EgressMode is a class's choice of who owns egress in a runtime namespace AEI
+// creates for it: class parameter "runtimeEgress".
+type EgressMode string
+
+const (
+	// EgressAEI (the default, also the zero value) labels a new namespace
+	// EgressOwnerLabel=EgressOwnerAEI, so AEI keeps RuntimeEgressPolicy there.
+	EgressAEI EgressMode = "aei"
+	// EgressAdmin leaves a new namespace's egress to the admin: no label, and no
+	// egress policy from AEI. For a cluster whose own policies (a cluster-wide
+	// allowlist, say) already govern runtime egress, which AEI's would widen.
+	EgressAdmin EgressMode = "admin"
+)
+
+// ParseEgressMode reads class parameter "runtimeEgress": "aei" (or empty) or "admin".
+func ParseEgressMode(v string) (EgressMode, error) {
+	switch v = strings.TrimSpace(v); v {
+	case "", string(EgressAEI):
+		return EgressAEI, nil
+	case string(EgressAdmin):
+		return EgressAdmin, nil
+	}
+	return "", fmt.Errorf("parameter runtimeEgress: %q is not aei or admin", v)
+}
+
+// egressAttempts bounds the re-reads when another dispatch writes AEI's egress
+// policy at the same time.
+const egressAttempts = 3
 
 // metadataEndpoints are the cloud instance metadata addresses a runtime pod must not
 // reach: from there a pod can obtain the NODE's cloud credentials (on AKS, a token
@@ -99,8 +130,8 @@ var PodSecurityLabels = map[string]string{
 
 // EnsureRuntimeNamespace makes ns a usable, isolated runtime namespace:
 //   - it creates the namespace if missing, labelled to enforce the Pod Security
-//     "restricted" profile (PodSecurityLabels) and to leave its egress to AEI
-//     (EgressOwnerLabel);
+//     "restricted" profile (PodSecurityLabels) and, when egress is EgressAEI, to
+//     leave its egress to AEI (EgressOwnerLabel);
 //   - a default-deny-INGRESS NetworkPolicy, so a runtime pod cannot be connected to
 //     by other tenants' workloads;
 //   - in a namespace whose egress is AEI's, an EGRESS NetworkPolicy,
@@ -117,24 +148,30 @@ var PodSecurityLabels = map[string]string{
 //
 // Egress is AEI's only in a namespace labelled EgressOwnerLabel=EgressOwnerAEI.
 // Allow rules add up, across Kubernetes NetworkPolicies and an engine's own policies
-// (a CiliumNetworkPolicy, say), so adding RuntimeEgressPolicy beside an admin's
-// egress restriction would widen it to almost everything; AEI cannot see every
-// engine's policies, so it adds its own only where it has been given egress. A
-// namespace AEI creates has the label. An existing one without it (one an older AEI
-// created, or an admin) keeps whatever egress the admin gave it, until the admin
-// labels it. Where egress is AEI's:
+// (a CiliumNetworkPolicy, or a cluster-wide one), so adding RuntimeEgressPolicy
+// beside an admin's egress restriction would widen it to almost everything. AEI
+// cannot see every engine's policies, so it adds its own only where it has been
+// given egress: a namespace it creates for a class whose runtimeEgress is "aei", or
+// one an admin labels. An existing namespace without the label (one an older AEI
+// created, or an admin's) keeps whatever egress the admin gave it. Where egress is
+// AEI's:
 //   - another Kubernetes NetworkPolicy that governs egress, whatever pods it selects,
-//     is an error, and no run starts there until it or the label is removed;
+//     is an error, and no run starts there until it is removed or egress is handed
+//     back (below);
 //   - AEI's policy is kept as RuntimeEgressPolicy says, so a namespace provisioned
 //     by an older AEI gets the current metadata endpoints. A policy by that name
 //     that AEI did not create is an error.
 //
-// It is idempotent. An existing namespace is never modified, so a namespace AEI
-// created before this change keeps its labels (it still gets the deny-ingress policy
-// if it lacks it). Callers invoke it only for AEI-managed namespaces (Namespace
-// returned managed=true); an admin-owned literal namespace is never created or
-// modified here.
-func EnsureRuntimeNamespace(ctx context.Context, kube kubernetes.Interface, ns string) error {
+// Handing egress back means removing the label AND AEI's policy, whose allow rules
+// would otherwise still apply. Until both are gone, a namespace without the label
+// that still has AEI's policy is an error.
+//
+// It is idempotent, and re-reads AEI's policy when another dispatch writes it at the
+// same time. An existing namespace is never modified, so a namespace AEI created
+// before this change keeps its labels (it still gets the deny-ingress policy if it
+// lacks it). Callers invoke it only for AEI-managed namespaces (Namespace returned
+// managed=true); an admin-owned literal namespace is never created or modified here.
+func EnsureRuntimeNamespace(ctx context.Context, kube kubernetes.Interface, ns string, egress EgressMode) error {
 	if ns == "" || ns == "default" {
 		return nil
 	}
@@ -142,7 +179,10 @@ func EnsureRuntimeNamespace(ctx context.Context, kube kubernetes.Interface, ns s
 
 	existing, err := kube.CoreV1().Namespaces().Get(ctx, ns, metav1.GetOptions{})
 	if apierrors.IsNotFound(err) {
-		labels := map[string]string{EgressOwnerLabel: EgressOwnerAEI}
+		labels := map[string]string{}
+		if egress != EgressAdmin {
+			labels[EgressOwnerLabel] = EgressOwnerAEI
+		}
 		for k, v := range managedBy {
 			labels[k] = v
 		}
@@ -175,41 +215,74 @@ func EnsureRuntimeNamespace(ctx context.Context, kube kubernetes.Interface, ns s
 	}
 
 	if existing.Labels[EgressOwnerLabel] != EgressOwnerAEI {
-		return nil // egress is the admin's
+		// Egress is the admin's, unless AEI's policy is still there: its allow rules
+		// apply with or without the label.
+		ours, err := policies.Get(ctx, egressPolicy, metav1.GetOptions{})
+		switch {
+		case apierrors.IsNotFound(err):
+			return nil
+		case err != nil:
+			return fmt.Errorf("check for %s in %q: %w", egressPolicy, ns, err)
+		case !createdByAEI(ours):
+			return nil // the admin's own policy, by the same name
+		}
+		return fmt.Errorf("runtime namespace %q does not leave egress to AEI (no %s=%s label), but AEI's NetworkPolicy %s is still there and its allow rules still apply: once your own egress policy is in place, delete it (kubectl -n %s delete networkpolicy %s), or label the namespace to hand egress back to AEI",
+			ns, EgressOwnerLabel, EgressOwnerAEI, egressPolicy, ns, egressPolicy)
 	}
+
 	list, err := policies.List(ctx, metav1.ListOptions{})
 	if err != nil {
 		return fmt.Errorf("ensure %s in %q: %w%s", egressPolicy, ns, err, rbacHint(err))
 	}
-	var ours *networkingv1.NetworkPolicy
 	others := []string{}
-	for i, np := range list.Items {
-		switch {
-		case np.Name == egressPolicy:
-			ours = &list.Items[i]
-		case governsEgress(np):
+	for _, np := range list.Items {
+		if np.Name != egressPolicy && governsEgress(np) {
 			others = append(others, np.Name)
 		}
 	}
 	if len(others) > 0 {
-		return fmt.Errorf("runtime namespace %q leaves egress to AEI (%s=%s), but NetworkPolicy %s also governs egress there; allow rules add up, so %s would widen it: delete it, or remove the label and keep the metadata endpoints out yourself",
-			ns, EgressOwnerLabel, EgressOwnerAEI, strings.Join(others, ", "), egressPolicy)
+		return fmt.Errorf("runtime namespace %q leaves egress to AEI (%s=%s), but NetworkPolicy %s also governs egress there; allow rules add up, so %s would widen it: delete it, or take egress back by removing both the label and %s",
+			ns, EgressOwnerLabel, EgressOwnerAEI, strings.Join(others, ", "), egressPolicy, egressPolicy)
 	}
+	return ensureEgressPolicy(ctx, policies, ns)
+}
+
+// ensureEgressPolicy makes AEI's egress policy in ns match RuntimeEgressPolicy. A
+// write that loses to another dispatch's (AlreadyExists on create, Conflict on
+// update) re-reads the policy and checks it again, up to egressAttempts times.
+func ensureEgressPolicy(ctx context.Context, policies networkingv1client.NetworkPolicyInterface, ns string) error {
 	want := RuntimeEgressPolicy(ns)
-	switch {
-	case ours == nil:
-		if _, err := policies.Create(ctx, want, metav1.CreateOptions{}); err != nil && !apierrors.IsAlreadyExists(err) {
+	for attempt := 0; attempt < egressAttempts; attempt++ {
+		ours, err := policies.Get(ctx, egressPolicy, metav1.GetOptions{})
+		switch {
+		case apierrors.IsNotFound(err):
+			if _, err := policies.Create(ctx, want, metav1.CreateOptions{}); apierrors.IsAlreadyExists(err) {
+				continue // another dispatch created it: check what it wrote
+			} else if err != nil {
+				return fmt.Errorf("ensure %s in %q: %w", egressPolicy, ns, err)
+			}
+			return nil
+		case err != nil:
 			return fmt.Errorf("ensure %s in %q: %w", egressPolicy, ns, err)
+		case !createdByAEI(ours):
+			return fmt.Errorf("runtime namespace %q has a NetworkPolicy named %s that AEI did not create (no app.kubernetes.io/managed-by=aei label): delete or rename it", ns, egressPolicy)
+		case equality.Semantic.DeepEqual(ours.Spec, want.Spec):
+			return nil
 		}
-	case ours.Labels["app.kubernetes.io/managed-by"] != "aei":
-		return fmt.Errorf("runtime namespace %q has a NetworkPolicy named %s that AEI did not create (no app.kubernetes.io/managed-by=aei label): delete or rename it", ns, egressPolicy)
-	case !equality.Semantic.DeepEqual(ours.Spec, want.Spec):
 		ours.Spec = want.Spec
-		if _, err := policies.Update(ctx, ours, metav1.UpdateOptions{}); err != nil {
+		if _, err := policies.Update(ctx, ours, metav1.UpdateOptions{}); apierrors.IsConflict(err) {
+			continue // another dispatch updated it first: check what it wrote
+		} else if err != nil {
 			return fmt.Errorf("update %s in %q to the current metadata endpoints: %w%s", egressPolicy, ns, err, rbacHint(err))
 		}
+		return nil
 	}
-	return nil
+	return fmt.Errorf("ensure %s in %q: it changed under each of %d attempts; retry", egressPolicy, ns, egressAttempts)
+}
+
+// createdByAEI reports whether AEI created np (its managed-by label).
+func createdByAEI(np *networkingv1.NetworkPolicy) bool {
+	return np.Labels["app.kubernetes.io/managed-by"] == "aei"
 }
 
 // rbacHint points a Forbidden error at the RBAC the egress policy needs.

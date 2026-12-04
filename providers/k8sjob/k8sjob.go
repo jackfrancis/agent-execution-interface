@@ -52,6 +52,9 @@ type Options struct {
 	Tolerations []corev1.Toleration
 	// Shape is the run pods' security and sizing policy; see runtimespec.ParsePodShape.
 	Shape runtimespec.PodShape
+	// Egress is who owns egress in a runtime namespace AEI creates (class parameter
+	// "runtimeEgress"); see runtimespec.EnsureRuntimeNamespace.
+	Egress runtimespec.EgressMode
 }
 
 // optionsFromConfig reads the provider class parameters. It fails on a malformed
@@ -63,6 +66,10 @@ func optionsFromConfig(cfg aei.Config) (Options, error) {
 		return Options{}, fmt.Errorf("k8s-job: parameter tolerations: %w", err)
 	}
 	shape, err := runtimespec.ParsePodShape(cfg.Param)
+	if err != nil {
+		return Options{}, fmt.Errorf("k8s-job: %w", err)
+	}
+	egress, err := runtimespec.ParseEgressMode(cfg.Param("runtimeEgress"))
 	if err != nil {
 		return Options{}, fmt.Errorf("k8s-job: %w", err)
 	}
@@ -78,6 +85,7 @@ func optionsFromConfig(cfg aei.Config) (Options, error) {
 		BrokerURL:      cfg.Param("brokerURL"),
 		Tolerations:    tolerations,
 		Shape:          shape,
+		Egress:         egress,
 	}, nil
 }
 
@@ -134,7 +142,7 @@ func (l *Launcher) Dispatch(ctx context.Context, spec aei.RunSpec, cred aei.Cred
 	}
 	ns, managed := runtimespec.Namespace(l.opts.Namespace, spec)
 	if managed {
-		if err := runtimespec.EnsureRuntimeNamespace(ctx, l.client, ns); err != nil {
+		if err := runtimespec.EnsureRuntimeNamespace(ctx, l.client, ns, l.opts.Egress); err != nil {
 			return aei.Handle{Provider: providerName, Namespace: ns}, fmt.Errorf("k8s-job: %w", err)
 		}
 	}

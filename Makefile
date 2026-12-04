@@ -168,6 +168,9 @@ GVISOR_RELEASE ?= release/latest
 # (readOnlyRootFilesystem, true|false), RUNTIME_SCRATCH (scratchSize, e.g. 2Gi: a
 # writable /tmp), RUNTIME_REQUESTS and RUNTIME_LIMITS (requests / limits,
 # "cpu=250m,memory=1Gi"). Under Kata the memory limit sizes each run's VM.
+# RUNTIME_EGRESS (runtimeEgress, aei|admin) is who owns egress in the runtime
+# namespaces AEI creates: set admin BEFORE the first run if the cluster's own
+# policies already govern runtime egress.
 #
 # Like ISOLATION_CLASS, each keeps the live class's value when not given; set to ""
 # (e.g. RUNTIME_LIMITS=) it clears it. None is a make variable with a default: make
@@ -462,10 +465,10 @@ provider: ## install ONE provider's default class: PROVIDER=<k8s-job|agent-sandb
 .PHONY: install-agent-sandbox
 install-agent-sandbox: check-cluster ## install upstream agent-sandbox (core + extensions) at AGENT_SANDBOX_VERSION
 	@echo "installing agent-sandbox $(AGENT_SANDBOX_VERSION) (core + extensions) on $(TARGET)..."
-	@# hack/agentsandbox/install.sh applies upstream's manifest with agent-sandbox-system
-	@# labelled first: Pod Security "baseline", which upstream's controller meets (run
-	@# pods live elsewhere). It keeps an admin's own enforce label, stops on
-	@# "restricted", and puts back any label the apply's three-way merge drops.
+	@# hack/agentsandbox/install.sh labels agent-sandbox-system first, Pod Security
+	@# "baseline", which upstream's controller meets (run pods live elsewhere); it keeps
+	@# an admin's own enforce label and stops on "restricted". It applies upstream's
+	@# manifest without its Namespace, so the apply cannot drop the namespace's labels.
 	KUBECTL="$(KUBECTL)" hack/agentsandbox/install.sh https://github.com/kubernetes-sigs/agent-sandbox/releases/download/$(AGENT_SANDBOX_VERSION)/sandbox-with-extensions.yaml
 	@echo "waiting for the Sandbox CRD to be established..."
 	$(KUBECTL) wait --for=condition=established --timeout=60s crd/sandboxes.agents.x-k8s.io
