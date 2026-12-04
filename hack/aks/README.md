@@ -7,9 +7,13 @@ knows about Azure. `make create-aks` / `make delete-aks` ([aks.mk](aks.mk),
 
 ## Entra ID user credentials
 
-`create-aks` writes the cluster's local admin certificate. For a kubeconfig that signs
-in with your own Entra identity instead (for example on a cluster whose local accounts
-are disabled, where `create-aks` stops before changing anything), you need:
+On a cluster whose local accounts are disabled (the default for a new one,
+`AKS_DISABLE_LOCAL_ACCOUNTS`), `create-aks` writes a kubeconfig that signs in as your az
+account through kubelogin, after giving that account "Azure Kubernetes Service RBAC
+Cluster Admin" on the cluster (`AKS_GRANT_CREATOR_ADMIN`). It finds your account's
+object id in az's own access token, so it works where conditional access blocks the
+Azure CLI from Microsoft Graph. On a cluster with local accounts enabled it writes the
+local admin certificate. For a kubeconfig for someone else, or by hand, you need:
 
 - kubelogin (`az aks install-cli`, or your package manager);
 - permission to download the user kubeconfig, an Azure role on the cluster resource
@@ -22,21 +26,122 @@ are disabled, where `create-aks` stops before changing anything), you need:
 ```sh
 KC=~/.kube/aei-aks-aei-user.kubeconfig
 KUBECONFIG=$KC az aks get-credentials --subscription <subscription> -g aei -n aei --file $KC
-KUBECONFIG=$KC kubelogin convert-kubeconfig --login azurecli --kubeconfig $KC
+KUBECONFIG=$KC kubelogin convert-kubeconfig --login azurecli --subscription <subscription> --kubeconfig $KC
 ```
 
 Set `KUBECONFIG` on both: after fetching such a kubeconfig, Azure CLI runs
 `kubelogin convert-kubeconfig` itself, without `--kubeconfig` (so the second command
 may find nothing left to do), and kubelogin converts whatever `KUBECONFIG` names,
 which would otherwise be your own kubeconfig. The `azurecli` login signs kubectl in as
-az's active account, and works only with AKS-managed Entra ID, not the retired legacy
-integration. `create-aks` does not run these commands, and they have not been tested
-here.
+the account az uses for `--subscription` (without it, az's default account), and works
+only with AKS-managed Entra ID, not the retired legacy integration. An Azure RBAC role
+counts only on a cluster that authorizes with Azure RBAC (`aadProfile.enableAzureRbac`);
+on one that uses Kubernetes RBAC, access comes from an admin group or a Kubernetes
+binding. These are the commands `create-aks` runs.
+
+Disabling local accounts on an existing cluster (`az aks update --disable-local-accounts`)
+does not revoke an admin certificate already issued: it kept working, as
+`system:masters`, until `az aks rotate-certs` (about 20 minutes; it replaces the
+cluster CA, so every kubeconfig must be fetched again, and restarts the nodes).
+
+## Hardening, as tested
+
+What the defaults do, and what was checked on AKS 1.36 (westus2, 2026-12) with a
+Pod Sandboxing pool:
+
+| Setting | When it applies | Checked |
+|---|---|---|
+| Azure CNI overlay + Cilium (`AKS_CILIUM`) | creation | NetworkPolicy enforced for Kata pods, ingress and egress, Kata to Kata and Kata to runc pods |
+| Encryption at host (`AKS_ENCRYPTION_AT_HOST`) | when each pool is created (no update path) | both pools, together with Kata; needs the subscription feature `Microsoft.Compute/EncryptionAtHost` |
+| Trusted Launch (`AKS_SYSTEM_TRUSTED_LAUNCH`) | system pool creation | refused on a Kata pool (`TrustedLaunchIncompatibleWithConfig`), so never set there |
+| Local accounts off (`AKS_DISABLE_LOCAL_ACCOUNTS`) | creation (an update exists; see above for what it leaves valid) | admin credentials refused; Entra sign-in through kubelogin works |
+| User-assigned control-plane identity (`AKS_IDENTITY_NAME`) | creation (a live cluster can switch, in about 6 minutes, no node replaced) | required by KMS: AKS refuses KMS with a system-assigned identity |
+| Standard tier, image cleaner (`AKS_TIER`, `AKS_IMAGE_CLEANER_HOURS`) | every run | about 7 minutes, no node replaced |
+| Maintenance windows (`AKS_MAINTENANCE_*`) | every run | seconds |
+| Key Vault KMS (`AKS_KMS`) | every run, once | about 7 minutes; Secrets still read and write |
+| Authorized IP ranges (`AKS_API_AUTHORIZED_IP_RANGES`) | every run, when set | about 2 minutes. A range from an IP-echo site locked out a machine whose secure-access client tunnels Azure traffic (the API server saw another address); `az aks command invoke` still worked |
+
+Changed after that test, in review, and so far checked only with a stubbed az and
+kubectl and `AKS_DRY_RUN` (not yet on a live cluster). `make test-aks` runs the
+offline regression tests ([cluster_test.sh](cluster_test.sh)) for the delete, role
+and KMS decisions below:
+
+- KMS encrypts a Secret only when it is written. So when create-aks turns KMS on (now
+  after the kubeconfig works, not before), it first records `state=pending` in the
+  ConfigMap `kube-system/aei-kms-secrets-migrated`, then rewrites every Secret and
+  records `state=done`. A run that stopped in between leaves `pending`, and the next
+  run finishes it; turning KMS on again later starts a new `pending`. Each Secret is
+  rewritten with a raw GET and a raw PUT of the same object (`kubectl get --raw` into
+  `kubectl replace --raw`), which keeps its `last-applied-configuration` annotation as
+  it is (plain `kubectl replace` regenerates it) and keeps the resourceVersion check.
+  This needs read and update on Secrets in every namespace. A failed write keeps the
+  rewrite `pending` unless a read of its own shows that Secret was deleted meanwhile. A
+  `pending` rewrite is resumed on its own only for the key it was recorded with. On a
+  cluster whose KMS was turned on some other way, create-aks rewrites nothing unless
+  `AKS_KMS_REWRITE_SECRETS=true`. If the ConfigMap cannot be read (no access to
+  kube-system), a run that asked for no KMS work says so and goes on; one with
+  `AKS_KMS=true` or `AKS_KMS_REWRITE_SECRETS=true` stops.
+- A window that already matches the `AKS_MAINTENANCE_*` settings is left alone.
+  `az aks maintenanceconfiguration update` rebuilds the whole window from what it is
+  given, so a window that differs keeps its effective date (`startDate`, passed as
+  `--start-date`) and its blackout dates (`notAllowedDates`, which have no flag, so the
+  window is then updated from a file).
+- Every Azure role assignment checks its principal and its scope first (az reads an
+  empty `--scope` as the whole subscription); the KMS state and the KMS key are acted on
+  only when Azure answers clearly (an existing key is never given a new version); a
+  soft-deleted vault is recovered only if it was deleted from this resource group, and
+  back into it.
+- On a reused cluster with local accounts disabled, create-aks stops before changing
+  anything if the cluster has no AKS-managed Entra ID, and assigns no Azure role if it
+  authorizes with Kubernetes RBAC (where such a role gives nothing).
+- The kubeconfig's kubelogin entry names the subscription (`--subscription`), so kubectl
+  gets its token from the account the role was given to; the Key Vault key commands
+  name it too.
+- The `Microsoft.Compute/EncryptionAtHost` feature is required only when a pool will be
+  created.
+- `AKS_TIER` takes `standard`, `free`, or empty (leave it). Premium is refused, and so is
+  setting a tier on a Premium cluster: entering or leaving Premium also changes the
+  support plan, which create-aks does not manage.
+- `delete-aks` checks every cluster in the subscription that the delete leaves in
+  place, and keeps the Key Vault and the identity, even when create-aks made them,
+  while any such cluster uses them. A cluster's current key does not show a vault it
+  used before moving to another key, though its older Secrets may still need that
+  vault's key. So create-aks records on each vault every cluster it gives the vault to
+  (tag `aei-kms-clusters`), and `delete-aks` keeps a vault whose record names any
+  cluster that stays (or names none at all). An existing vault with no record, reused
+  by a cluster, is recorded as `*` (shared, users unknown), never as that cluster
+  alone. A failed listing of the group's vaults stops the delete (az lists them with
+  `--resource-type vault`; without it, az 2.93 answers a listing error with an empty
+  list). When the whole group would go and a
+  cluster outside it uses, or is recorded on, a vault or identity in it, `delete-aks`
+  deletes nothing. A cluster given a vault by hand, and since moved off it, cannot be
+  seen; neither can clusters in other subscriptions.
+- az's warnings and errors are kept apart from the values passed on (the KMS key id,
+  each Secret's JSON).
+
+Also seen there, and worth knowing for AEI's runs:
+
+- With no NetworkPolicy, a Kata pod reaches the node's instance metadata endpoint
+  (169.254.169.254) and gets an ARM token for every managed identity on its node,
+  chosen by client id: the kubelet identity (AcrPull on the attached registry) and
+  the add-on identities. A NetworkPolicy blocks it, but with Cilium an `ipBlock` of
+  `0.0.0.0/0` covers only addresses outside the cluster, so a policy that should
+  allow everything else needs a separate rule for pods (`namespaceSelector: {}`).
+- AKS's own IMDS restriction (preview, `az aks update --enable-imds-restriction` with
+  the aks-preview extension; API field `networkProfile.podLinkLocalAccess`) is not
+  used: AKS refuses it while Defender for Containers' security agent extension
+  (`azuresecuritylinuxagent`) is installed, which a subscription's Defender policy
+  does on its own.
+- The wireserver (168.63.129.16) is already blocked for pods by AKS.
+- A Kata VM gets its memory from the pod's memory limit: about 470 MiB of guest
+  memory with no limit, about 975 MiB with a 1 GiB limit.
 
 ## Bicep instead of the script (prototype)
 
-[main.bicep](main.bicep) declares the same Azure resources `create-aks` creates, with
-the same defaults:
+[main.bicep](main.bicep) declares the Azure resources `create-aks` created before the
+hardening above, with the defaults it had then; it has none of that hardening yet
+(no Cilium, encryption at host, Trusted Launch, user-assigned identity, disabled local
+accounts, tier, image cleaner, maintenance windows or KMS):
 
 - the AKS cluster: system pool (`Standard_D2s_v7`, Azure Linux) and Kata pool
   (`workloadRuntime: KataVmIsolation`, `Standard_D4s_v7`, autoscaling 1-3, taint

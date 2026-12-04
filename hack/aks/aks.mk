@@ -17,6 +17,19 @@
 #     AKS_ENTRA_ID=true                 Microsoft Entra ID + Azure RBAC on a NEW cluster
 #                                       (some Azure Policies require it); false: off
 #     AKS_ENTRA_ADMIN_GROUPS=<ids>      Entra groups made cluster admins (default: none)
+#     AKS_DISABLE_LOCAL_ACCOUNTS=true   no static admin certificate on a NEW cluster: the
+#                                       kubeconfig signs in through kubelogin, and your az
+#                                       account gets RBAC Cluster Admin (AKS_GRANT_CREATOR_ADMIN)
+#     AKS_CILIUM=true                   Azure CNI overlay + Cilium, which enforces NetworkPolicy
+#     AKS_ENCRYPTION_AT_HOST=true       both pools (subscription feature EncryptionAtHost)
+#     AKS_SYSTEM_TRUSTED_LAUNCH=true    Secure Boot + vTPM on the system pool (never Kata)
+#     AKS_TIER=standard                 or free; empty leaves it (Premium is not offered)
+#     AKS_IMAGE_CLEANER_HOURS=168
+#     AKS_MAINTENANCE_DAY=Sunday        weekly windows for both upgrade channels (empty: none)
+#     AKS_KMS=false                     true: Key Vault KMS for Secrets in etcd; then every Secret
+#                                       is rewritten once (needs update on all Secrets)
+#     AKS_KMS_REWRITE_SECRETS=false     true: rewrite them on a cluster whose KMS create-aks did not turn on
+#     AKS_API_AUTHORIZED_IP_RANGES=     CIDRs allowed to reach the API server (default: any)
 #     AKS_KUBECONFIG=~/.kube/aei-aks-<cluster>.kubeconfig
 #     AKS_CREATE_ACR=true | AKS_ATTACH_ACR=<existing registry> | AKS_ACR_NAME=<name>
 #     AKS_PUBLIC_IP=<name> [AKS_PUBLIC_IP_DNS_LABEL=<label>]   a static public IP for an
@@ -33,3 +46,7 @@ create-aks: ## create/reuse an AKS cluster that satisfies AEI (Kata pool + regis
 .PHONY: delete-aks
 delete-aks: ## delete what create-aks made; prints the plan and stops unless AKS_CONFIRM_DELETE=<resource group>
 	@hack/aks/cluster.sh delete
+
+.PHONY: test-aks
+test-aks: ## offline tests of hack/aks/cluster.sh's delete, role and KMS decisions (stubbed az; nothing reaches Azure)
+	@bash hack/aks/cluster_test.sh
