@@ -102,9 +102,15 @@ type Launcher struct {
 }
 
 var (
-	_ aei.Launcher      = (*Launcher)(nil)
-	_ aei.AsyncLauncher = (*Launcher)(nil)
+	_ aei.Launcher          = (*Launcher)(nil)
+	_ aei.AsyncLauncher     = (*Launcher)(nil)
+	_ aei.LifecycleDeclarer = (*Launcher)(nil)
 )
+
+// Lifecycle declares a fresh, unshared runtime per run: every run is its own Job
+// (one pod, no retries), and the pod's only writable volume is an emptyDir that
+// is deleted with it. No class parameter changes this.
+func (l *Launcher) Lifecycle() aei.Lifecycle { return aei.Lifecycle{} }
 
 // New builds a Launcher over the given client. build uses it with an in-cluster
 // client; tests use it with a fake.

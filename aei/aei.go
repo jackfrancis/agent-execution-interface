@@ -260,6 +260,38 @@ type SessionWarmable interface {
 	WarmsSession() bool
 }
 
+// Lifecycle is what a provider does with the runtime that executes a run: whether
+// the run gets a fresh workload of its own, and whether anything of the runtime
+// outlives the run. Admission matches an AgentRun's runtimeLifecycle and
+// statePersistence requirements against it (docs/design.md, the capability model).
+// The zero value is a fresh, unshared, unpersisted workload per run.
+type Lifecycle struct {
+	// Durable is true when runs are dispatched to a standing runtime that exists
+	// before the run and outlives it, rather than to a workload created for the run.
+	Durable bool
+	// Multiplexed is true when one runtime process can execute more than one run,
+	// concurrently or in turn, so process globals can carry from one run to another.
+	Multiplexed bool
+	// PersistsState is true when the provider snapshots, checkpoints or otherwise
+	// keeps runtime state (memory or filesystem) beyond the end of the run.
+	PersistsState bool
+}
+
+// PerRun reports whether every run gets a runtime of its own: neither standing
+// nor shared with any other run.
+func (l Lifecycle) PerRun() bool { return !l.Durable && !l.Multiplexed }
+
+// LifecycleDeclarer is the optional capability by which a provider declares the
+// Lifecycle its runs get. It describes the launcher as built — after its class
+// parameters are applied — so a parameter that changes the provider's behavior
+// must be reflected here. A provider that does not implement it makes no claim,
+// and admission treats its lifecycle as unknown: a run that requires a per-run
+// runtime or no state persistence is rejected rather than dispatched to it.
+type LifecycleDeclarer interface {
+	Launcher
+	Lifecycle() Lifecycle
+}
+
 // Cutoff returns the run's absolute deadline: DeadlineAt when the control plane
 // set it, else from plus Deadline. It is the zero time when the run has neither.
 func (s RunSpec) Cutoff(from time.Time) time.Time {

@@ -326,6 +326,7 @@ var (
 	_ aei.ActorBoundPullCredentialLauncher = (*Launcher)(nil)
 	_ aei.Warmer                           = (*Launcher)(nil)
 	_ aei.SessionWarmable                  = (*Launcher)(nil)
+	_ aei.LifecycleDeclarer                = (*Launcher)(nil)
 )
 
 // warmupBackoffStart/Max bound the dispatch retry when the router reports the actor
@@ -390,6 +391,16 @@ func (l *Launcher) TicketActorHost(spec aei.RunSpec) string { return l.opts.reso
 // to the SDK's LRU — either way the substrate is session-warm-capable. Per-run
 // providers (k8s-job, agent-sandbox) rebuild per run and do not implement this.
 func (l *Launcher) WarmsSession() bool { return true }
+
+// Lifecycle declares a durable, multiplexed, snapshotted runtime: runs go to a
+// standing actor that serves many runs (every run of a namespace or app, or every
+// turn of a session, depending on the actor parameters) and that Substrate
+// checkpoints and restores. Neither the actor parameters ("{app}", "{session}")
+// nor the sandbox class make an actor per run, so every configuration of this
+// provider is durable.
+func (l *Launcher) Lifecycle() aei.Lifecycle {
+	return aei.Lifecycle{Durable: true, Multiplexed: true, PersistsState: true}
+}
 
 // Warm eagerly materializes this app's durable actor (and its golden snapshot) ahead
 // of the first run, so the first dispatch does not pay the cold start. It is the same
