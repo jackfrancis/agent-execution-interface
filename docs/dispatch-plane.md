@@ -123,8 +123,11 @@ are admitted against that class exactly as on an `AgentRun` (see the capability
 model in [design.md](design.md)): a requirement the class's provider cannot satisfy
 is refused with `422`, and a value the schema does not define (an explicit `""`
 included; omit the field to state no requirement) with `400`, before anything is
-dispatched. When the provider's lifecycle cannot be read in time, the answer is a
-retryable `503` with `Retry-After`, and nothing was started. Dispatch is **non-blocking** — the run outlives the request; its
+dispatched. A requirement the class's own capabilities rule out (`DURABLE` or
+`MULTIPLEXED` against `perRun`, `SNAPSHOT` against `statePersistence: none`) is
+refused with `422` without consulting the provider. When the provider's lifecycle
+cannot be read in time, the answer is a retryable `503` with `Retry-After`, and
+nothing was started. Dispatch is **non-blocking** — the run outlives the request; its
 outcome lands off-API (below).
 
 Dispatch is also **bounded**. The control plane runs at most

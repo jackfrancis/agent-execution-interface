@@ -87,7 +87,7 @@ func TestCheckLifecycle(t *testing.T) {
 		{"unknown persistence", class(), perRun, aeiv1.Requirements{StatePersistence: "snapshot"}, ReasonInvalidRequirements},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			err := CheckLifecycle(context.Background(), tc.class, tc.launcher, tc.req)
+			err := CheckLifecycle(context.Background(), tc.class, NewDeclaration(tc.launcher), tc.req)
 			if tc.wantReason == "" {
 				if err != nil {
 					t.Fatalf("CheckLifecycle = %v, want admitted", err)
@@ -103,60 +103,69 @@ func TestCheckLifecycle(t *testing.T) {
 }
 
 func TestCheckLifecycleNilClass(t *testing.T) {
-	if err := CheckLifecycle(context.Background(), nil, durable, aeiv1.Requirements{RuntimeLifecycle: "perRun"}); err == nil {
+	if err := CheckLifecycle(context.Background(), nil, NewDeclaration(durable), aeiv1.Requirements{RuntimeLifecycle: "perRun"}); err == nil {
 		t.Fatal("perRun admitted on a durable provider with no class")
 	}
-	if err := CheckLifecycle(context.Background(), nil, perRun, aeiv1.Requirements{RuntimeLifecycle: "perRun"}); err != nil {
+	if err := CheckLifecycle(context.Background(), nil, NewDeclaration(perRun), aeiv1.Requirements{RuntimeLifecycle: "perRun"}); err != nil {
 		t.Fatalf("perRun on a per-run provider with no class: %v", err)
+	}
+	if err := CheckLifecycle(context.Background(), nil, nil, aeiv1.Requirements{RuntimeLifecycle: "perRun"}); err == nil {
+		t.Fatal("perRun admitted with no declaration")
 	}
 }
 
-// blocking is a provider whose Lifecycle never returns until release is closed.
-type blocking struct {
+// panicking is a provider whose Lifecycle panics, counting calls.
+type panicking struct {
 	undeclared
-	release chan struct{}
+	calls *atomic.Int32
 }
 
-func (b blocking) Lifecycle() aei.Lifecycle { <-b.release; return aei.Lifecycle{} }
+func (p panicking) Lifecycle() aei.Lifecycle { p.calls.Add(1); panic("boom") }
 
-// panicking is a provider whose Lifecycle panics.
-type panicking struct{ undeclared }
-
-func (panicking) Lifecycle() aei.Lifecycle { panic("boom") }
-
-func namedClass(name string) *aeiv1.AgentProviderClass {
-	c := class()
-	c.Name = name
-	return c
-}
-
-// counting is a healthy provider whose Lifecycle waits for gate, counting calls.
-type counting struct {
+// gated is a healthy provider that declares lc once gate is closed, counting
+// calls. A gate never closed is a provider that never answers.
+type gated struct {
 	undeclared
+	lc    aei.Lifecycle
 	gate  chan struct{}
 	calls *atomic.Int32
 }
 
-func (c counting) Lifecycle() aei.Lifecycle { c.calls.Add(1); <-c.gate; return aei.Lifecycle{} }
+func newGated(lc aei.Lifecycle) gated {
+	return gated{lc: lc, gate: make(chan struct{}), calls: new(atomic.Int32)}
+}
+
+func (g gated) Lifecycle() aei.Lifecycle { g.calls.Add(1); <-g.gate; return g.lc }
 
 func temporary(err error) bool {
 	var ae *Error
 	return errors.As(err, &ae) && ae.Temporary
 }
 
-// TestOverlappingLookupsShareOneCall: concurrent admissions for one healthy class
-// all succeed, sharing a single Lifecycle call rather than racing for slots.
-func TestOverlappingLookupsShareOneCall(t *testing.T) {
-	defer func(d time.Duration) { LookupTimeout = d }(LookupTimeout)
-	LookupTimeout = 5 * time.Second
+func rejected(err error, reason string) bool {
+	var ae *Error
+	return errors.As(err, &ae) && !ae.Temporary && ae.Reason == reason
+}
 
-	p := counting{gate: make(chan struct{}), calls: new(atomic.Int32)}
+func shortLookups(t *testing.T, d time.Duration) {
+	t.Helper()
+	old := LookupTimeout
+	LookupTimeout = d
+	t.Cleanup(func() { LookupTimeout = old })
+}
+
+var wantPerRun = aeiv1.Requirements{RuntimeLifecycle: "perRun"}
+
+// TestOverlappingLookupsShareOneCall: concurrent admissions against one built
+// launcher all succeed, sharing a single Lifecycle call.
+func TestOverlappingLookupsShareOneCall(t *testing.T) {
+	shortLookups(t, 5*time.Second)
+	p := newGated(aei.Lifecycle{})
+	d := NewDeclaration(p)
 	const n = 5
 	errs := make(chan error, n)
 	for i := 0; i < n; i++ {
-		go func() {
-			errs <- CheckLifecycle(context.Background(), namedClass("overlap-class"), p, aeiv1.Requirements{RuntimeLifecycle: "perRun"})
-		}()
+		go func() { errs <- CheckLifecycle(context.Background(), class(), d, wantPerRun) }()
 	}
 	time.Sleep(100 * time.Millisecond) // let every admission join the call in flight
 	close(p.gate)
@@ -170,85 +179,152 @@ func TestOverlappingLookupsShareOneCall(t *testing.T) {
 	}
 }
 
-// TestStuckLookupIsTemporaryAndBounded: a provider whose Lifecycle blocks makes the
-// requirement temporarily uncheckable, never satisfied. Later admissions wait
-// only until the stuck call's own deadline, which has passed, and start no new
-// call; other classes are unaffected.
-func TestStuckLookupIsTemporaryAndBounded(t *testing.T) {
-	defer func(d time.Duration) { LookupTimeout = d }(LookupTimeout)
-	LookupTimeout = 50 * time.Millisecond
+// TestDeclarationBelongsToItsLauncher: two launchers built from the same class
+// revision (same name, UID and generation; a rebind seen by two ingresses, say)
+// never share an answer, even while their lookups overlap. The durable one is
+// rejected and the per-run one admitted, whichever answers first.
+func TestDeclarationBelongsToItsLauncher(t *testing.T) {
+	shortLookups(t, 5*time.Second)
+	c := class()
+	c.UID, c.Generation = "uid-1", 3
+	slowDurable := newGated(durable.lc)
+	perRunDecl, durableDecl := NewDeclaration(perRun), NewDeclaration(slowDurable)
 
-	stuck := counting{gate: make(chan struct{}), calls: new(atomic.Int32)}
-	defer close(stuck.gate)
-	req := aeiv1.Requirements{RuntimeLifecycle: "perRun"}
-	if err := CheckLifecycle(context.Background(), namedClass("stuck-class"), stuck, req); !temporary(err) {
-		t.Fatalf("first lookup: CheckLifecycle = %v, want a temporary error", err)
+	durableErr := make(chan error, 1)
+	go func() { durableErr <- CheckLifecycle(context.Background(), c, durableDecl, wantPerRun) }()
+	for slowDurable.calls.Load() == 0 {
+		time.Sleep(time.Millisecond) // the durable lookup is in flight
 	}
+	if err := CheckLifecycle(context.Background(), c, perRunDecl, wantPerRun); err != nil {
+		t.Fatalf("per-run launcher rejected while the durable launcher's lookup was in flight: %v", err)
+	}
+	close(slowDurable.gate)
+	if err := <-durableErr; !rejected(err, ReasonRuntimeLifecycleNotSatisfied) {
+		t.Fatalf("durable launcher: CheckLifecycle = %v, want RuntimeLifecycleNotSatisfied", err)
+	}
+	// And in the other order: a cached per-run answer does not admit the durable launcher.
+	if err := CheckLifecycle(context.Background(), c, NewDeclaration(durable), wantPerRun); !rejected(err, ReasonRuntimeLifecycleNotSatisfied) {
+		t.Fatalf("second durable launcher: CheckLifecycle = %v, want RuntimeLifecycleNotSatisfied", err)
+	}
+}
+
+// TestStuckLookupIsTemporaryAndBounded: a provider whose Lifecycle never returns
+// makes the requirement temporarily uncheckable, never satisfied. Each admission
+// waits at most LookupTimeout, no admission starts another call, and other
+// launchers are unaffected.
+func TestStuckLookupIsTemporaryAndBounded(t *testing.T) {
+	shortLookups(t, 50*time.Millisecond)
+	stuck := newGated(aei.Lifecycle{})
+	defer close(stuck.gate)
+	d := NewDeclaration(stuck)
 	for i := 0; i < 3; i++ {
 		start := time.Now()
-		if err := CheckLifecycle(context.Background(), namedClass("stuck-class"), stuck, req); !temporary(err) {
+		if err := CheckLifecycle(context.Background(), class(), d, wantPerRun); !temporary(err) {
 			t.Fatalf("lookup %d: CheckLifecycle = %v, want a temporary error", i, err)
 		}
-		if took := time.Since(start); took >= LookupTimeout {
-			t.Fatalf("lookup %d waited %s on a call already past its deadline", i, took)
+		if took := time.Since(start); took > LookupTimeout+time.Second {
+			t.Fatalf("lookup %d waited %s, want at most about %s", i, took, LookupTimeout)
 		}
 	}
 	if got := stuck.calls.Load(); got != 1 {
 		t.Fatalf("Lifecycle called %d times on a stuck provider, want 1", got)
 	}
-	if err := CheckLifecycle(context.Background(), namedClass("healthy-class"), perRun, req); err != nil {
-		t.Fatalf("a stuck provider in another class blocked this one: %v", err)
+	if err := CheckLifecycle(context.Background(), class(), NewDeclaration(perRun), wantPerRun); err != nil {
+		t.Fatalf("a stuck provider blocked another launcher: %v", err)
 	}
 	// No requirement never consults the provider.
-	if err := CheckLifecycle(context.Background(), namedClass("stuck-class"), stuck, aeiv1.Requirements{RuntimeLifecycle: "any"}); err != nil {
+	if err := CheckLifecycle(context.Background(), class(), d, aeiv1.Requirements{RuntimeLifecycle: "any"}); err != nil {
 		t.Fatalf("no requirement on a stuck provider: %v", err)
 	}
 }
 
-// TestReplacedClassGetsFreshLookup: a class recreated (new UID) or edited (new
-// generation) under the same name is not held up by a call stuck on the launcher
-// built from its previous revision.
-func TestReplacedClassGetsFreshLookup(t *testing.T) {
-	defer func(d time.Duration) { LookupTimeout = d }(LookupTimeout)
-	LookupTimeout = 50 * time.Millisecond
-
-	stuck := counting{gate: make(chan struct{}), calls: new(atomic.Int32)}
-	defer close(stuck.gate)
-	req := aeiv1.Requirements{RuntimeLifecycle: "perRun"}
-	old := namedClass("replaced-class")
-	old.UID, old.Generation = "uid-1", 1
-	if err := CheckLifecycle(context.Background(), old, stuck, req); !temporary(err) {
-		t.Fatalf("stuck revision: CheckLifecycle = %v, want a temporary error", err)
+// TestLateDeclarationIsKept: a provider that answers only after admissions have
+// stopped waiting is not asked again; its answer admits the retry.
+func TestLateDeclarationIsKept(t *testing.T) {
+	shortLookups(t, 50*time.Millisecond)
+	slow := newGated(aei.Lifecycle{})
+	d := NewDeclaration(slow)
+	if err := CheckLifecycle(context.Background(), class(), d, wantPerRun); !temporary(err) {
+		t.Fatalf("before the provider answers: CheckLifecycle = %v, want a temporary error", err)
 	}
-	edited := old.DeepCopy()
-	edited.Generation = 2
-	recreated := old.DeepCopy()
-	recreated.UID = "uid-2"
-	for _, c := range []*aeiv1.AgentProviderClass{edited, recreated} {
-		if err := CheckLifecycle(context.Background(), c, perRun, req); err != nil {
-			t.Fatalf("class %s generation %d: %v, want admitted by its own launcher", c.UID, c.Generation, err)
+	close(slow.gate) // the provider answers, after the admission gave up
+	deadline := time.Now().Add(5 * time.Second)
+	for {
+		err := CheckLifecycle(context.Background(), class(), d, wantPerRun)
+		if err == nil {
+			break
 		}
+		if !temporary(err) || time.Now().After(deadline) {
+			t.Fatalf("retry after the provider answered: CheckLifecycle = %v, want admitted", err)
+		}
+	}
+	if got := slow.calls.Load(); got != 1 {
+		t.Fatalf("Lifecycle called %d times, want 1: the late answer must be kept", got)
+	}
+}
+
+// TestAdvertisedMismatchSkipsProvider: a requirement the class's own capabilities
+// rule out is rejected for good without consulting the provider, so a stuck
+// provider does not turn it into a retry that cannot succeed. A requirement the
+// class does not rule out still waits for the provider.
+func TestAdvertisedMismatchSkipsProvider(t *testing.T) {
+	shortLookups(t, 50*time.Millisecond)
+	for _, tc := range []struct {
+		name string
+		caps []string
+		req  aeiv1.Requirements
+		want string // "" means temporary
+	}{
+		{"DURABLE rules out perRun", []string{"DURABLE"}, wantPerRun, ReasonRuntimeLifecycleNotSatisfied},
+		{"MULTIPLEXED rules out perRun", []string{"MULTIPLEXED"}, wantPerRun, ReasonRuntimeLifecycleNotSatisfied},
+		{"SNAPSHOT rules out none", []string{"SNAPSHOT"}, aeiv1.Requirements{StatePersistence: "none"}, ReasonStatePersistenceNotSatisfied},
+		{"SNAPSHOT rules out none alongside perRun", []string{"SNAPSHOT"}, aeiv1.Requirements{RuntimeLifecycle: "perRun", StatePersistence: "none"}, ReasonStatePersistenceNotSatisfied},
+		{"DURABLE leaves none to the provider", []string{"DURABLE"}, aeiv1.Requirements{StatePersistence: "none"}, ""},
+		{"SNAPSHOT leaves perRun to the provider", []string{"SNAPSHOT"}, wantPerRun, ""},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			stuck := newGated(aei.Lifecycle{})
+			defer close(stuck.gate)
+			err := CheckLifecycle(context.Background(), class(tc.caps...), NewDeclaration(stuck), tc.req)
+			if tc.want == "" {
+				if !temporary(err) {
+					t.Fatalf("CheckLifecycle = %v, want a temporary error", err)
+				}
+				return
+			}
+			if !rejected(err, tc.want) {
+				t.Fatalf("CheckLifecycle = %v, want a permanent %s", err, tc.want)
+			}
+			if got := stuck.calls.Load(); got != 0 {
+				t.Fatalf("provider consulted %d times for a requirement its class rules out", got)
+			}
+		})
 	}
 }
 
 // TestLifecycleLookupHonorsContext: a caller whose context ends stops waiting.
 func TestLifecycleLookupHonorsContext(t *testing.T) {
-	stuck := blocking{release: make(chan struct{})}
-	defer close(stuck.release)
+	stuck := newGated(aei.Lifecycle{})
+	defer close(stuck.gate)
 	ctx, cancel := context.WithCancel(context.Background())
 	cancel()
-	if err := CheckLifecycle(ctx, namedClass("cancelled-class"), stuck, aeiv1.Requirements{StatePersistence: "none"}); !temporary(err) {
+	if err := CheckLifecycle(ctx, class(), NewDeclaration(stuck), aeiv1.Requirements{StatePersistence: "none"}); !temporary(err) {
 		t.Fatalf("CheckLifecycle = %v, want a temporary error", err)
 	}
 }
 
 // TestLifecycleLookupContainsPanic: a provider that panics in Lifecycle fails the
 // requirement closed, as a mismatch rather than a temporary error, instead of
-// crashing the caller.
+// crashing the caller; the outcome is kept for that launcher.
 func TestLifecycleLookupContainsPanic(t *testing.T) {
-	err := CheckLifecycle(context.Background(), namedClass("panic-class"), panicking{}, aeiv1.Requirements{RuntimeLifecycle: "perRun"})
-	var ae *Error
-	if !errors.As(err, &ae) || ae.Reason != ReasonRuntimeLifecycleNotSatisfied || ae.Temporary {
-		t.Fatalf("CheckLifecycle = %v, want a permanent RuntimeLifecycleNotSatisfied", err)
+	p := panicking{calls: new(atomic.Int32)}
+	d := NewDeclaration(p)
+	for i := 0; i < 2; i++ {
+		if err := CheckLifecycle(context.Background(), class(), d, wantPerRun); !rejected(err, ReasonRuntimeLifecycleNotSatisfied) {
+			t.Fatalf("CheckLifecycle %d = %v, want a permanent RuntimeLifecycleNotSatisfied", i, err)
+		}
+	}
+	if got := p.calls.Load(); got != 1 {
+		t.Fatalf("Lifecycle called %d times, want 1", got)
 	}
 }

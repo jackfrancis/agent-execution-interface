@@ -648,3 +648,54 @@ func TestResolveConfirmed(t *testing.T) {
 		t.Fatal("ResolveConfirmed resolved a class neither reader has")
 	}
 }
+
+// TestLookupKeepsLifecycleWithItsLauncher: the lifecycle Declaration Lookup returns
+// is the cached launcher's own. An unchanged class gets the same one back, so an
+// answer the provider gave is kept; an edited, recreated or rebuilt class gets a
+// fresh one with its new launcher.
+func TestLookupKeepsLifecycleWithItsLauncher(t *testing.T) {
+	var builds atomic.Int64
+	c := New(recordingBuilder(&builds))
+	first, err := c.Lookup(baseClass())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if first.Lifecycle == nil {
+		t.Fatal("Lookup returned no lifecycle declaration")
+	}
+	again, err := c.Lookup(baseClass())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if again.Launcher != first.Launcher || again.Lifecycle != first.Lifecycle {
+		t.Fatal("unchanged class: want the same launcher and the same declaration")
+	}
+
+	rebound := baseClass()
+	rebound.Spec.Provider = "agent-substrate"
+	recreated := baseClass()
+	recreated.UID = "uid-2"
+	seen := map[any]bool{first.Lifecycle: true}
+	for _, cl := range []*aeiv1.AgentProviderClass{rebound, recreated} {
+		b, err := c.Lookup(cl)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if b.Launcher == first.Launcher || seen[b.Lifecycle] {
+			t.Fatalf("class %s on %s: reused a launcher or declaration built for another revision", cl.UID, cl.Spec.Provider)
+		}
+		seen[b.Lifecycle] = true
+	}
+
+	// An entry dropped (here, evicted) and built again for the same revision gets a
+	// new launcher, and with it a new declaration.
+	before, _ := c.Lookup(recreated)
+	c.Evict(recreated.UID)
+	after, err := c.Lookup(recreated)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if after.Launcher == before.Launcher || after.Lifecycle == before.Lifecycle {
+		t.Fatal("rebuilt launcher kept the old launcher's declaration")
+	}
+}

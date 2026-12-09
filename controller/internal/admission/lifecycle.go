@@ -31,85 +31,86 @@ const (
 	CapabilitySnapshot    = "SNAPSHOT"
 )
 
-// LookupTimeout bounds how long a provider's Lifecycle may take. The call runs on
-// the reconcile worker or the dispatch request, ahead of the control plane's own
-// bounds, so a provider that blocks there must not hold either for long. A lookup
-// that does not finish in time leaves the lifecycle unknown for now: admission
-// reports that as temporary, so the run is neither dispatched nor failed.
+// LookupTimeout bounds how long one admission waits for a provider's Lifecycle.
+// The call runs on the reconcile worker or the dispatch request, ahead of the
+// control plane's own bounds, so a provider that blocks there must not hold either
+// for long. A wait that ends before the provider answers leaves the lifecycle
+// unknown for now: admission reports that as temporary, so the run is neither
+// dispatched nor failed, and the lookup keeps running for the retry to use.
 var LookupTimeout = 2 * time.Second
 
-// lookupKey identifies the launcher a lookup asks: the provider class it was built
-// from, at one revision. A class that is recreated (new UID) or edited (new
-// generation) gets fresh lookup state, so a call stuck on the launcher it replaced
-// cannot hold up the new one.
-type lookupKey struct {
-	name, uid  string
-	generation int64
+// Declaration is the declared lifecycle of one built launcher. It calls the
+// launcher's Lifecycle at most once, on its own goroutine, the first time an
+// admission needs it, and keeps the answer for as long as the Declaration lives:
+// the launcher cache keeps one with each launcher it builds and drops it with that
+// launcher, so a class that is edited, recreated or rebound gets a fresh
+// Declaration for its new launcher, and an answer is only ever applied to the
+// launcher that gave it. Admissions that need the answer while the call runs wait
+// for it, each for at most LookupTimeout, so a provider that answers slowly is
+// still admitted on a retry, and one that never answers costs one goroutine.
+type Declaration struct {
+	launcher aei.Launcher
+
+	mu   sync.Mutex
+	done chan struct{} // nil until the call starts; closed once lc and err are set
+	lc   aei.Lifecycle
+	err  error // set when the call panicked
 }
 
-// lookup is one in-flight Lifecycle call. Every admission that asks the same
-// launcher while it runs waits for it rather than starting another call, and none
-// waits past its deadline: so a stuck provider costs one goroutine per class
-// revision, and callers at most LookupTimeout from when the call began.
-type lookup struct {
-	done     chan struct{}
-	deadline time.Time
-	lc       aei.Lifecycle
-	err      error // set when the call panicked
+// NewDeclaration returns the Declaration of launcher. Nothing is called until an
+// admission needs it.
+func NewDeclaration(launcher aei.Launcher) *Declaration {
+	return &Declaration{launcher: launcher}
 }
 
-var (
-	lookupMu sync.Mutex
-	lookups  = map[lookupKey]*lookup{}
-)
-
-// declaredLifecycle returns d.Lifecycle, joining the call already in flight for
-// key or starting one on its own goroutine. temporary reports a lookup that did
-// not finish in time (or that ctx ended): the provider may yet answer. A panic in
-// the provider is returned as a permanent error.
-func declaredLifecycle(ctx context.Context, key lookupKey, d aei.LifecycleDeclarer) (lc aei.Lifecycle, temporary bool, err error) {
-	lookupMu.Lock()
-	l, ok := lookups[key]
+// get returns the launcher's declared lifecycle. declared is false when the
+// launcher declares none (a nil Declaration declares none). temporary reports a
+// wait that ended (LookupTimeout, or ctx) before the provider answered: it may yet
+// answer. A panic in the provider is returned as a permanent error.
+func (d *Declaration) get(ctx context.Context) (lc aei.Lifecycle, declared, temporary bool, err error) {
+	if d == nil {
+		return aei.Lifecycle{}, false, false, nil
+	}
+	ld, ok := d.launcher.(aei.LifecycleDeclarer)
 	if !ok {
-		l = &lookup{done: make(chan struct{}), deadline: time.Now().Add(LookupTimeout)}
-		lookups[key] = l
+		return aei.Lifecycle{}, false, false, nil
+	}
+	d.mu.Lock()
+	if d.done == nil {
+		done := make(chan struct{})
+		d.done = done
 		go func() {
 			defer func() {
 				if v := recover(); v != nil {
-					l.err = fmt.Errorf("lifecycle lookup panicked: %v", v)
+					d.err = fmt.Errorf("lifecycle lookup panicked: %v", v)
 				}
-				lookupMu.Lock()
-				if lookups[key] == l {
-					delete(lookups, key)
-				}
-				lookupMu.Unlock()
-				close(l.done)
+				close(done) // publishes lc and err to every reader of done
 			}()
-			l.lc = d.Lifecycle()
+			d.lc = ld.Lifecycle()
 		}()
 	}
-	lookupMu.Unlock()
+	done := d.done
+	d.mu.Unlock()
 
-	result := func() (aei.Lifecycle, bool, error) { return l.lc, false, l.err }
 	select {
-	case <-l.done:
-		return result()
+	case <-done:
+		return d.lc, true, false, d.err
 	default:
 	}
-	timer := time.NewTimer(time.Until(l.deadline))
+	timer := time.NewTimer(LookupTimeout)
 	defer timer.Stop()
 	select {
-	case <-l.done:
-		return result()
+	case <-done:
+		return d.lc, true, false, d.err
 	case <-timer.C:
 		select {
-		case <-l.done:
-			return result()
+		case <-done:
+			return d.lc, true, false, d.err
 		default:
 		}
-		return aei.Lifecycle{}, true, fmt.Errorf("lifecycle lookup did not finish within %s", LookupTimeout)
+		return aei.Lifecycle{}, true, true, fmt.Errorf("lifecycle lookup did not finish within %s", LookupTimeout)
 	case <-ctx.Done():
-		return aei.Lifecycle{}, true, fmt.Errorf("lifecycle lookup: %w", ctx.Err())
+		return aei.Lifecycle{}, true, true, fmt.Errorf("lifecycle lookup: %w", ctx.Err())
 	}
 }
 
@@ -126,50 +127,56 @@ type Error struct {
 
 func (e *Error) Error() string { return e.msg }
 
-// EffectiveLifecycle returns the lifecycle runs of class get on launcher, the
-// provider built from that class: what the provider declares, with any lifecycle
-// capability the class advertises added. known is false when the provider
-// declares no lifecycle, or when the lookup fails (err says why, and temporary
-// whether it may yet succeed); the lifecycle is then unknown, whatever the class
-// advertises.
-func EffectiveLifecycle(ctx context.Context, class *aeiv1.AgentProviderClass, launcher aei.Launcher) (lc aei.Lifecycle, known, temporary bool, err error) {
-	d, ok := launcher.(aei.LifecycleDeclarer)
-	if !ok {
-		return aei.Lifecycle{}, false, false, nil
+// Advertised returns the lifecycle properties class advertises through its
+// capabilities. They only ever add to what the provider declares.
+func Advertised(class *aeiv1.AgentProviderClass) aei.Lifecycle {
+	var lc aei.Lifecycle
+	if class == nil {
+		return lc
 	}
-	var key lookupKey
-	if class != nil {
-		key = lookupKey{name: class.Name, uid: string(class.UID), generation: class.Generation}
-	}
-	if lc, temporary, err = declaredLifecycle(ctx, key, d); err != nil {
-		return aei.Lifecycle{}, false, temporary, err
-	}
-	if class != nil {
-		for _, c := range class.Spec.Capabilities {
-			switch c {
-			case CapabilityDurable:
-				lc.Durable = true
-			case CapabilityMultiplexed:
-				lc.Multiplexed = true
-			case CapabilitySnapshot:
-				lc.PersistsState = true
-			}
+	for _, c := range class.Spec.Capabilities {
+		switch c {
+		case CapabilityDurable:
+			lc.Durable = true
+		case CapabilityMultiplexed:
+			lc.Multiplexed = true
+		case CapabilitySnapshot:
+			lc.PersistsState = true
 		}
 	}
+	return lc
+}
+
+// EffectiveLifecycle returns the lifecycle runs of class get on the launcher built
+// from it, whose Declaration is decl: what the provider declares, with any
+// lifecycle capability the class advertises added. known is false when the
+// provider declares no lifecycle, or when the lookup fails (err says why, and
+// temporary whether it may yet succeed); the lifecycle is then unknown, whatever
+// the class advertises.
+func EffectiveLifecycle(ctx context.Context, class *aeiv1.AgentProviderClass, decl *Declaration) (lc aei.Lifecycle, known, temporary bool, err error) {
+	lc, declared, temporary, err := decl.get(ctx)
+	if !declared || err != nil {
+		return aei.Lifecycle{}, false, temporary, err
+	}
+	adv := Advertised(class)
+	lc.Durable = lc.Durable || adv.Durable
+	lc.Multiplexed = lc.Multiplexed || adv.Multiplexed
+	lc.PersistsState = lc.PersistsState || adv.PersistsState
 	return lc, true, false, nil
 }
 
 // CheckLifecycle admits or rejects a run's runtimeLifecycle and statePersistence
-// requirements against the provider bound to its class. An empty value states no
-// requirement; a value the API does not define is rejected, never ignored. A
-// provider whose lifecycle is unknown — it declares none, or its lookup panics —
-// cannot satisfy perRun or none, because nothing says it delivers them. A lookup
-// that does not finish in time returns a Temporary Error: the run is not
-// dispatched, and the caller retries. The provider is consulted only when a
-// requirement needs it.
+// requirements against the launcher built from its class, whose Declaration is
+// decl. An empty value states no requirement; a value the API does not define is
+// rejected, never ignored. A requirement the class's own capabilities rule out is
+// rejected without consulting the provider. A provider whose lifecycle is unknown
+// — it declares none, or its lookup panics — cannot satisfy perRun or none,
+// because nothing says it delivers them. A lookup that has not answered in time
+// returns a Temporary Error: the run is not dispatched, and the caller retries.
+// The provider is consulted only when a requirement needs it.
 // Requirements.Isolation is not read here: it is admitted by
 // AgentProviderClass.CheckIsolation.
-func CheckLifecycle(ctx context.Context, class *aeiv1.AgentProviderClass, launcher aei.Launcher, req aeiv1.Requirements) error {
+func CheckLifecycle(ctx context.Context, class *aeiv1.AgentProviderClass, decl *Declaration, req aeiv1.Requirements) error {
 	switch req.RuntimeLifecycle {
 	case "", aeiv1.RuntimeLifecycleAny, aeiv1.RuntimeLifecyclePerRun:
 	default:
@@ -192,7 +199,23 @@ func CheckLifecycle(ctx context.Context, class *aeiv1.AgentProviderClass, launch
 	if class != nil {
 		name, provider = class.Name, class.Spec.Provider
 	}
-	lc, known, temporary, lookupErr := EffectiveLifecycle(ctx, class, launcher)
+	notPerRun := func(lc aei.Lifecycle) error {
+		return &Error{Reason: ReasonRuntimeLifecycleNotSatisfied, msg: fmt.Sprintf(
+			"run requires a per-run runtime, but provider class %q dispatches to a %s runtime", name, describe(lc))}
+	}
+	persists := &Error{Reason: ReasonStatePersistenceNotSatisfied, msg: fmt.Sprintf(
+		"run requires no state persistence, but provider class %q snapshots runtime state or carries it beyond the run", name)}
+
+	// What the class advertises holds whatever the provider says, so a requirement
+	// it rules out fails now, even while the provider's answer is pending: a retry
+	// could not change it.
+	if adv := Advertised(class); wantPerRun && !adv.PerRun() {
+		return notPerRun(adv)
+	} else if wantNoState && adv.PersistsState {
+		return persists
+	}
+
+	lc, known, temporary, lookupErr := EffectiveLifecycle(ctx, class, decl)
 	if temporary {
 		return &Error{Temporary: true, msg: fmt.Sprintf(
 			"run requirements cannot be checked yet: the runtime lifecycle of provider %q of class %q is not known: %v", provider, name, lookupErr)}
@@ -206,8 +229,7 @@ func CheckLifecycle(ctx context.Context, class *aeiv1.AgentProviderClass, launch
 		case !known:
 			return &Error{Reason: ReasonRuntimeLifecycleNotSatisfied, msg: "run requires a per-run runtime, but " + unknown}
 		case !lc.PerRun():
-			return &Error{Reason: ReasonRuntimeLifecycleNotSatisfied, msg: fmt.Sprintf(
-				"run requires a per-run runtime, but provider class %q dispatches to a %s runtime", name, describe(lc))}
+			return notPerRun(lc)
 		}
 	}
 	if wantNoState {
@@ -215,8 +237,7 @@ func CheckLifecycle(ctx context.Context, class *aeiv1.AgentProviderClass, launch
 		case !known:
 			return &Error{Reason: ReasonStatePersistenceNotSatisfied, msg: "run requires no state persistence, but " + unknown}
 		case lc.PersistsState:
-			return &Error{Reason: ReasonStatePersistenceNotSatisfied, msg: fmt.Sprintf(
-				"run requires no state persistence, but provider class %q snapshots runtime state or carries it beyond the run", name)}
+			return persists
 		}
 	}
 	return nil

@@ -249,12 +249,12 @@ func (h *Handler) dispatch(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, err.Error(), http.StatusUnprocessableEntity)
 		return
 	}
-	launcher, built, err := h.launcherForClass(class)
+	built, err := h.launcherForClass(class)
 	if err != nil {
 		http.Error(w, "provider unavailable", http.StatusBadGateway)
 		return
 	}
-	if err := admission.CheckLifecycle(r.Context(), class, launcher, requirements); err != nil {
+	if err := admission.CheckLifecycle(r.Context(), class, built.Lifecycle, requirements); err != nil {
 		code := http.StatusUnprocessableEntity
 		var ae *admission.Error
 		if errors.As(err, &ae) {
@@ -295,7 +295,7 @@ func (h *Handler) dispatch(w http.ResponseWriter, r *http.Request) {
 	// accepted before a change but not yet started never starts with the old
 	// settings either.
 	recheck := func(ctx context.Context) error {
-		return h.launchers.Recheck(ctx, h.classReader(), app.Spec.ProviderClassName, built)
+		return h.launchers.Recheck(ctx, h.classReader(), app.Spec.ProviderClassName, built.Fingerprint)
 	}
 	if err := recheck(r.Context()); err != nil {
 		if timedOut(w, r) {
@@ -310,7 +310,7 @@ func (h *Handler) dispatch(w http.ResponseWriter, r *http.Request) {
 	if timedOut(w, r) {
 		return
 	}
-	runID, err := h.plane.Submit(r.Context(), launcher, spec, control.WithProvider(class.Spec.Provider), control.WithProviderClass(class.Name), control.WithStartCheck(recheck))
+	runID, err := h.plane.Submit(r.Context(), built.Launcher, spec, control.WithProvider(class.Spec.Provider), control.WithProviderClass(class.Name), control.WithStartCheck(recheck))
 	if errors.Is(err, control.ErrOverloaded) {
 		// At the dispatch bound: refuse at once so the caller can back off and
 		// retry, rather than queueing without limit. Nothing was recorded.
@@ -403,12 +403,12 @@ func timedOut(w http.ResponseWriter, r *http.Request) bool {
 }
 
 // launcherForClass returns the launcher built from this exact class (its UID and
-// spec, so an edited or recreated class gets a new one) and the fingerprint it was
-// built from. Mirrors the reconciler's launcherFor — the two dispatch ingresses
+// spec, so an edited or recreated class gets a new one), with the fingerprint it
+// was built from and its declared lifecycle. Mirrors the reconciler's launcherFor — the two dispatch ingresses
 // share the same providers, just reached from a watch vs a request. The launcher
 // is built from class.Spec.Provider, so runs are attributed to that driver.
-func (h *Handler) launcherForClass(class *aeiv1.AgentProviderClass) (aei.Launcher, launchercache.Fingerprint, error) {
-	return h.launchers.Get(class)
+func (h *Handler) launcherForClass(class *aeiv1.AgentProviderClass) (launchercache.Built, error) {
+	return h.launchers.Lookup(class)
 }
 
 func (h *Handler) resolveClass(ctx context.Context, name string) (*aeiv1.AgentProviderClass, error) {

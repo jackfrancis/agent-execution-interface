@@ -93,7 +93,7 @@ func (r *AgentRunReconciler) Reconcile(ctx context.Context, req ctrl.Request) (c
 		}
 		return ctrl.Result{}, r.reject(ctx, &run, class, "IdentityNotAuthorized", err)
 	}
-	launcher, built, err := r.launcherFor(class)
+	built, err := r.launcherFor(class)
 	if err != nil {
 		return ctrl.Result{}, r.reject(ctx, &run, class, "ProviderBuildFailed", err)
 	}
@@ -103,17 +103,17 @@ func (r *AgentRunReconciler) Reconcile(ctx context.Context, req ctrl.Request) (c
 	// against the class as it is now. The same check runs again when the run
 	// leaves the plane's queue to start; a change in between fails the run.
 	recheck := func(ctx context.Context) error {
-		return r.launcherCache().Recheck(ctx, r.classReader(), run.Spec.ProviderClassName, built)
+		return r.launcherCache().Recheck(ctx, r.classReader(), run.Spec.ProviderClassName, built.Fingerprint)
 	}
 	if err := recheck(ctx); err != nil {
 		return ctrl.Result{}, err
 	}
-	// Admit the runtime lifecycle before dispatch, against what the built provider
-	// declares: a run that requires a runtime of its own must not land in a
+	// Admit the runtime lifecycle before dispatch, against what this built
+	// launcher declares (never another launcher of the class): a run that requires a runtime of its own must not land in a
 	// standing, shared actor.
 	// A lifecycle that cannot be read yet is not a mismatch: leave the run
 	// undispatched and unfailed, and let the error requeue it with backoff.
-	if err := admission.CheckLifecycle(ctx, class, launcher, run.Spec.Requirements); err != nil {
+	if err := admission.CheckLifecycle(ctx, class, built.Lifecycle, run.Spec.Requirements); err != nil {
 		reason := admission.ReasonInvalidRequirements
 		var ae *admission.Error
 		if errors.As(err, &ae) {
@@ -135,7 +135,7 @@ func (r *AgentRunReconciler) Reconcile(ctx context.Context, req ctrl.Request) (c
 		return ctrl.Result{}, err
 	}
 
-	go r.runAndReport(req.NamespacedName, launcher, spec, class.Name, recheck)
+	go r.runAndReport(req.NamespacedName, built.Launcher, spec, class.Name, recheck)
 	dispatched = true
 	return ctrl.Result{}, nil
 }
@@ -194,10 +194,10 @@ func (r *AgentRunReconciler) classReader() client.Reader {
 }
 
 // launcherFor returns the provider built from this exact class (its UID and spec,
-// so an edited or recreated class gets a new one) and the fingerprint it was
-// built from.
-func (r *AgentRunReconciler) launcherFor(class *aeiv1.AgentProviderClass) (aei.Launcher, launchercache.Fingerprint, error) {
-	return r.launcherCache().Get(class)
+// so an edited or recreated class gets a new one), with the fingerprint it was
+// built from and its declared lifecycle.
+func (r *AgentRunReconciler) launcherFor(class *aeiv1.AgentProviderClass) (launchercache.Built, error) {
+	return r.launcherCache().Lookup(class)
 }
 
 func (r *AgentRunReconciler) launcherCache() *launchercache.Cache {

@@ -64,7 +64,7 @@ func TestAgentRunRequeuesWhenLifecycleUnknown(t *testing.T) {
 	c := fake.NewClientBuilder().WithScheme(scheme).WithStatusSubresource(&aeiv1.AgentRun{}).WithObjects(class, run).Build()
 	r := &AgentRunReconciler{
 		Client: c, Scheme: scheme, Plane: control.New(control.Config{Secret: []byte("test-key")}),
-		inflight: map[types.UID]bool{}, launchers: map[string]aei.Launcher{},
+		inflight: map[types.UID]bool{},
 	}
 	key := types.NamespacedName{Name: run.Name, Namespace: run.Namespace}
 	for i := 0; i < 2; i++ {
@@ -103,7 +103,7 @@ func reconcileOnce(t *testing.T, provider string, caps []string, req aeiv1.Requi
 	c := fake.NewClientBuilder().WithScheme(scheme).WithStatusSubresource(&aeiv1.AgentRun{}).WithObjects(class, run).Build()
 	r := &AgentRunReconciler{
 		Client: c, Scheme: scheme, Plane: control.New(control.Config{Secret: []byte("test-key")}),
-		inflight: map[types.UID]bool{}, launchers: map[string]aei.Launcher{},
+		inflight: map[types.UID]bool{},
 	}
 	key := types.NamespacedName{Name: run.Name, Namespace: run.Namespace}
 	if _, err := r.Reconcile(context.Background(), ctrl.Request{NamespacedName: key}); err != nil {
