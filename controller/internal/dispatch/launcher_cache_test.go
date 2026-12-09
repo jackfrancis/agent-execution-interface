@@ -1,0 +1,364 @@
+package dispatch
+
+import (
+	"context"
+	"fmt"
+	"maps"
+	"net/http"
+	"net/http/httptest"
+	"sync"
+	"sync/atomic"
+	"testing"
+	"time"
+
+	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/apimachinery/pkg/runtime"
+	"k8s.io/apimachinery/pkg/types"
+	"sigs.k8s.io/controller-runtime/pkg/client"
+	"sigs.k8s.io/controller-runtime/pkg/client/fake"
+	"sigs.k8s.io/controller-runtime/pkg/client/interceptor"
+
+	"github.com/jackfrancis/agent-execution-interface/aei"
+	"github.com/jackfrancis/agent-execution-interface/control"
+	aeiv1 "github.com/jackfrancis/agent-execution-interface/controller/api/v1alpha1"
+)
+
+// launchRecord is what a recordLauncher was built from, reported when it launches.
+type launchRecord struct {
+	provider string
+	params   map[string]string
+}
+
+// recordLauncher reports, on every launch, the class content it was built from,
+// so a test sees which launcher (and so which settings) actually dispatched a run.
+type recordLauncher struct {
+	launchRecord
+	out chan<- launchRecord
+}
+
+func (l *recordLauncher) Launch(_ context.Context, spec aei.RunSpec, _ aei.Credential) (aei.Handle, error) {
+	l.out <- l.launchRecord
+	return aei.Handle{Provider: l.provider, Ref: spec.ID}, nil
+}
+
+var (
+	recordBuilds   atomic.Int64
+	recordLaunches = make(chan launchRecord, 1024)
+)
+
+func init() {
+	for _, name := range []string{"test-record-a", "test-record-b"} {
+		aei.Register(name, func(cfg aei.Config) (aei.Launcher, error) {
+			recordBuilds.Add(1)
+			return &recordLauncher{launchRecord{provider: name, params: maps.Clone(cfg.Params)}, recordLaunches}, nil
+		})
+	}
+}
+
+// drainLaunches empties recordLaunches so a test sees only its own runs.
+func drainLaunches() {
+	for {
+		select {
+		case <-recordLaunches:
+		default:
+			return
+		}
+	}
+}
+
+func nextLaunch(t *testing.T) launchRecord {
+	t.Helper()
+	select {
+	case r := <-recordLaunches:
+		return r
+	case <-time.After(5 * time.Second):
+		t.Fatal("no run was launched")
+		return launchRecord{}
+	}
+}
+
+func noLaunch(t *testing.T) {
+	t.Helper()
+	select {
+	case r := <-recordLaunches:
+		t.Fatalf("a run was launched with %+v, want none", r)
+	case <-time.After(100 * time.Millisecond):
+	}
+}
+
+func recordClass(uid string) *aeiv1.AgentProviderClass {
+	return &aeiv1.AgentProviderClass{
+		ObjectMeta: metav1.ObjectMeta{Name: "standard", UID: types.UID(uid)},
+		Spec: aeiv1.AgentProviderClassSpec{
+			Provider: "test-record-a",
+			Parameters: map[string]string{
+				"namespace":      "agents",
+				"serviceAccount": "agent-runner",
+				"endpoint":       "https://router.agents.svc",
+				"caBundle":       "trusted-ca",
+			},
+			IdentityGrants: []aeiv1.IdentityGrant{{
+				Namespace: "team", App: "pyfer", Audiences: []string{"pyfer-agent"}, Subjects: []string{""},
+			}},
+		},
+	}
+}
+
+// recordServer serves the dispatch API for app "pyfer" bound to class "standard"
+// (recordClass), over a fake client the test edits, with funcs intercepting it.
+func recordServer(t *testing.T, funcs interceptor.Funcs) (*httptest.Server, client.Client) {
+	t.Helper()
+	drainLaunches()
+	scheme := runtime.NewScheme()
+	if err := aeiv1.AddToScheme(scheme); err != nil {
+		t.Fatal(err)
+	}
+	app := &aeiv1.AgentApp{
+		ObjectMeta: metav1.ObjectMeta{Name: "pyfer", Namespace: "team"},
+		Spec: aeiv1.AgentAppSpec{
+			ProviderClassName: "standard", Dispatchers: []string{"pyfer"},
+			Identity: aeiv1.AgentAppIdentity{Audience: "pyfer-agent"},
+		},
+	}
+	c := fake.NewClientBuilder().WithScheme(scheme).WithObjects(app, recordClass("uid-1")).WithInterceptorFuncs(funcs).Build()
+	plane := control.New(control.Config{Secret: []byte("k"), MaxQueued: 512})
+	h := NewHandler(plane, echoAuth{namespace: "team"}, c)
+	mux := http.NewServeMux()
+	plane.RegisterRoutes(mux)
+	h.RegisterRoutes(mux)
+	srv := httptest.NewServer(mux)
+	t.Cleanup(srv.Close)
+	return srv, c
+}
+
+func dispatchOnce(t *testing.T, srv *httptest.Server) int {
+	t.Helper()
+	resp := do(t, http.MethodPost, srv.URL+"/aei/v1alpha1/dispatch", "pyfer",
+		dispatchRequest{App: "pyfer", TaskRef: "item://1", TimeoutSeconds: 30})
+	_ = resp.Body.Close()
+	return resp.StatusCode
+}
+
+func editClass(t *testing.T, c client.Client, edit func(*aeiv1.AgentProviderClass)) *aeiv1.AgentProviderClass {
+	t.Helper()
+	var class aeiv1.AgentProviderClass
+	if err := c.Get(context.Background(), types.NamespacedName{Name: "standard"}, &class); err != nil {
+		t.Fatal(err)
+	}
+	edit(&class)
+	if err := c.Update(context.Background(), &class); err != nil {
+		t.Fatal(err)
+	}
+	return &class
+}
+
+// An admin's edit to a class (its provider, or the namespace, service account,
+// endpoint or trust settings it passes the provider) applies to the very next
+// dispatch, with no manager restart; an unchanged class keeps its launcher.
+func TestDispatchUsesEditedClass(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		edit func(*aeiv1.AgentProviderClass)
+	}{
+		{"provider", func(c *aeiv1.AgentProviderClass) { c.Spec.Provider = "test-record-b" }},
+		{"namespace", func(c *aeiv1.AgentProviderClass) { c.Spec.Parameters["namespace"] = "quarantine" }},
+		{"service account", func(c *aeiv1.AgentProviderClass) { c.Spec.Parameters["serviceAccount"] = "restricted" }},
+		{"endpoint", func(c *aeiv1.AgentProviderClass) { c.Spec.Parameters["endpoint"] = "https://new.router" }},
+		{"trust revoked", func(c *aeiv1.AgentProviderClass) { delete(c.Spec.Parameters, "caBundle") }},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			srv, c := recordServer(t, interceptor.Funcs{})
+			if code := dispatchOnce(t, srv); code != http.StatusAccepted {
+				t.Fatalf("first dispatch = %d, want 202", code)
+			}
+			before := nextLaunch(t)
+			builds := recordBuilds.Load()
+
+			// Unchanged class: the cached launcher is reused.
+			if code := dispatchOnce(t, srv); code != http.StatusAccepted {
+				t.Fatalf("second dispatch = %d, want 202", code)
+			}
+			if got := nextLaunch(t); !maps.Equal(got.params, before.params) || recordBuilds.Load() != builds {
+				t.Fatalf("unchanged class rebuilt its launcher (builds %d -> %d)", builds, recordBuilds.Load())
+			}
+
+			edited := editClass(t, c, tc.edit)
+			if code := dispatchOnce(t, srv); code != http.StatusAccepted {
+				t.Fatalf("dispatch after edit = %d, want 202", code)
+			}
+			got := nextLaunch(t)
+			if got.provider != edited.Spec.Provider || !maps.Equal(got.params, edited.Spec.Parameters) {
+				t.Fatalf("dispatch after edit ran with %s %v, want the edited %s %v",
+					got.provider, got.params, edited.Spec.Provider, edited.Spec.Parameters)
+			}
+		})
+	}
+}
+
+// A class deleted and recreated under the same name (even with the same spec) is
+// a new class: the next dispatch builds a new launcher rather than reusing the old
+// one, and a deleted class dispatches nothing.
+func TestDispatchUsesRecreatedClass(t *testing.T) {
+	srv, c := recordServer(t, interceptor.Funcs{})
+	if code := dispatchOnce(t, srv); code != http.StatusAccepted {
+		t.Fatalf("first dispatch = %d, want 202", code)
+	}
+	nextLaunch(t)
+
+	if err := c.Delete(context.Background(), recordClass("uid-1")); err != nil {
+		t.Fatal(err)
+	}
+	if code := dispatchOnce(t, srv); code != http.StatusBadGateway {
+		t.Fatalf("dispatch with the class deleted = %d, want 502", code)
+	}
+	noLaunch(t)
+
+	recreated := recordClass("uid-2")
+	recreated.Spec.Parameters["serviceAccount"] = "recreated-sa"
+	if err := c.Create(context.Background(), recreated); err != nil {
+		t.Fatal(err)
+	}
+	builds := recordBuilds.Load()
+	if code := dispatchOnce(t, srv); code != http.StatusAccepted {
+		t.Fatalf("dispatch after recreate = %d, want 202", code)
+	}
+	if got := nextLaunch(t); got.params["serviceAccount"] != "recreated-sa" || recordBuilds.Load() != builds+1 {
+		t.Fatalf("recreated class ran with %v (builds %d -> %d), want a new launcher with recreated-sa",
+			got.params, builds, recordBuilds.Load())
+	}
+
+	// Same name, same spec, new UID: still a new launcher.
+	if err := c.Delete(context.Background(), recreated); err != nil {
+		t.Fatal(err)
+	}
+	same := recordClass("uid-3")
+	same.Spec.Parameters["serviceAccount"] = "recreated-sa"
+	if err := c.Create(context.Background(), same); err != nil {
+		t.Fatal(err)
+	}
+	builds = recordBuilds.Load()
+	if code := dispatchOnce(t, srv); code != http.StatusAccepted {
+		t.Fatalf("dispatch after identical recreate = %d, want 202", code)
+	}
+	nextLaunch(t)
+	if recordBuilds.Load() != builds+1 {
+		t.Fatalf("identical recreate reused the old incarnation's launcher (builds %d -> %d)", builds, recordBuilds.Load())
+	}
+}
+
+// A class edited or deleted after the dispatch resolved and admitted it, but
+// before the run is launched, stops the dispatch: nothing runs with the settings
+// the class no longer has, and the caller is told to retry.
+func TestDispatchRechecksClassBeforeLaunch(t *testing.T) {
+	for _, tc := range []struct {
+		name   string
+		change func(context.Context, client.WithWatch, *aeiv1.AgentProviderClass) error
+	}{
+		{"grant revoked", func(ctx context.Context, c client.WithWatch, cl *aeiv1.AgentProviderClass) error {
+			cl.Spec.IdentityGrants = nil
+			return c.Update(ctx, cl)
+		}},
+		{"namespace edited", func(ctx context.Context, c client.WithWatch, cl *aeiv1.AgentProviderClass) error {
+			cl.Spec.Parameters["namespace"] = "quarantine"
+			return c.Update(ctx, cl)
+		}},
+		{"deleted", func(ctx context.Context, c client.WithWatch, cl *aeiv1.AgentProviderClass) error {
+			return c.Delete(ctx, cl)
+		}},
+		{"recreated", func(ctx context.Context, c client.WithWatch, cl *aeiv1.AgentProviderClass) error {
+			if err := c.Delete(ctx, cl); err != nil {
+				return err
+			}
+			return c.Create(ctx, recordClass("uid-2"))
+		}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			var classGets atomic.Int64
+			srv, _ := recordServer(t, interceptor.Funcs{
+				Get: func(ctx context.Context, c client.WithWatch, key client.ObjectKey, obj client.Object, opts ...client.GetOption) error {
+					if err := c.Get(ctx, key, obj, opts...); err != nil {
+						return err
+					}
+					// Change the class right after the dispatch first resolves it.
+					if cl, ok := obj.(*aeiv1.AgentProviderClass); ok && classGets.Add(1) == 1 {
+						return tc.change(ctx, c, cl.DeepCopy())
+					}
+					return nil
+				},
+			})
+			if code := dispatchOnce(t, srv); code != http.StatusServiceUnavailable {
+				t.Fatalf("dispatch with the class changed before launch = %d, want 503", code)
+			}
+			noLaunch(t)
+		})
+	}
+}
+
+// Dispatches racing class edits are race-free (run with -race), each launches with
+// settings the class actually had, and once the edits stop the next dispatch uses
+// the class's final settings.
+func TestConcurrentDispatchDuringClassEdits(t *testing.T) {
+	srv, c := recordServer(t, interceptor.Funcs{})
+	valid := sync.Map{} // every namespace the class has held
+	valid.Store("agents", true)
+
+	var wg sync.WaitGroup
+	stop := make(chan struct{})
+	wg.Add(1)
+	go func() {
+		defer wg.Done()
+		for i := 0; ; i++ {
+			select {
+			case <-stop:
+				return
+			default:
+			}
+			ns := fmt.Sprintf("ns-%d", i)
+			valid.Store(ns, true)
+			var cl aeiv1.AgentProviderClass
+			if err := c.Get(context.Background(), types.NamespacedName{Name: "standard"}, &cl); err != nil {
+				t.Error(err)
+				return
+			}
+			cl.Spec.Parameters["namespace"] = ns
+			if err := c.Update(context.Background(), &cl); err != nil {
+				t.Error(err)
+				return
+			}
+		}
+	}()
+	var dispatchers sync.WaitGroup
+	var accepted atomic.Int64
+	for range 8 {
+		dispatchers.Add(1)
+		go func() {
+			defer dispatchers.Done()
+			for range 20 {
+				switch code := dispatchOnce(t, srv); code {
+				case http.StatusAccepted:
+					accepted.Add(1)
+				case http.StatusServiceUnavailable: // the class changed mid-dispatch
+				default:
+					t.Errorf("dispatch during edits = %d, want 202 or 503", code)
+				}
+			}
+		}()
+	}
+	dispatchers.Wait()
+	close(stop)
+	wg.Wait()
+
+	for range accepted.Load() {
+		got := nextLaunch(t)
+		if _, ok := valid.Load(got.params["namespace"]); !ok {
+			t.Fatalf("a run launched with namespace %q the class never had", got.params["namespace"])
+		}
+	}
+	final := editClass(t, c, func(cl *aeiv1.AgentProviderClass) { cl.Spec.Parameters["namespace"] = "final" })
+	if code := dispatchOnce(t, srv); code != http.StatusAccepted {
+		t.Fatalf("dispatch after edits = %d, want 202", code)
+	}
+	if got := nextLaunch(t); got.params["namespace"] != final.Spec.Parameters["namespace"] {
+		t.Fatalf("dispatch after edits ran in namespace %q, want %q", got.params["namespace"], "final")
+	}
+}

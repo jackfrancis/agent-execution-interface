@@ -14,6 +14,7 @@ import (
 
 	"github.com/jackfrancis/agent-execution-interface/aei"
 	aeiv1 "github.com/jackfrancis/agent-execution-interface/controller/api/v1alpha1"
+	"github.com/jackfrancis/agent-execution-interface/controller/internal/launchercache"
 )
 
 // warmRequeue is how long the warming reconciler waits before retrying when the class
@@ -38,7 +39,7 @@ type AgentAppReconciler struct {
 	build func(*aeiv1.AgentProviderClass) (aei.Launcher, error)
 
 	mu        sync.Mutex
-	launchers map[string]aei.Launcher
+	launchers *launchercache.Cache // per class incarnation and spec
 }
 
 // Reconcile warms the app's durable actor when its class's provider supports warming;
@@ -58,13 +59,18 @@ func (r *AgentAppReconciler) Reconcile(ctx context.Context, req ctrl.Request) (c
 		// The class is often applied after the app; retry rather than fail.
 		return ctrl.Result{RequeueAfter: warmRequeue}, nil
 	}
-	launcher, err := r.launcherFor(class)
+	launcher, built, err := r.launcherFor(class)
 	if err != nil {
 		return ctrl.Result{RequeueAfter: warmRequeue}, nil
 	}
 	warmer, ok := launcher.(aei.Warmer)
 	if !ok {
 		return ctrl.Result{}, nil // a per-run provider: nothing to pre-provision
+	}
+	// Resolve the class again before warming: one deleted, recreated or edited since
+	// it was resolved must not provision with the settings it had then.
+	if fresh, err := r.resolveClass(ctx, app.Spec.ProviderClassName); err != nil || !built.Matches(fresh) {
+		return ctrl.Result{}, launchercache.ErrClassChanged
 	}
 	spec := aei.RunSpec{App: app.Name, AppNamespace: app.Namespace, Image: app.Spec.Image}
 	if err := warmer.Warm(ctx, spec); err != nil {
@@ -97,28 +103,17 @@ func (r *AgentAppReconciler) resolveClass(ctx context.Context, name string) (*ae
 	return nil, fmt.Errorf("no providerClassName and no default AgentProviderClass")
 }
 
-// launcherFor builds (and caches) the provider bound to a class.
-func (r *AgentAppReconciler) launcherFor(class *aeiv1.AgentProviderClass) (aei.Launcher, error) {
+// launcherFor returns the provider built from this exact class (its UID and spec,
+// so an edited or recreated class gets a new one) and the fingerprint it was
+// built from.
+func (r *AgentAppReconciler) launcherFor(class *aeiv1.AgentProviderClass) (aei.Launcher, launchercache.Fingerprint, error) {
 	r.mu.Lock()
-	defer r.mu.Unlock()
 	if r.launchers == nil {
-		r.launchers = map[string]aei.Launcher{}
+		r.launchers = launchercache.New(r.build) // nil build: the registry
 	}
-	if l, ok := r.launchers[class.Name]; ok {
-		return l, nil
-	}
-	build := r.build
-	if build == nil {
-		build = func(c *aeiv1.AgentProviderClass) (aei.Launcher, error) {
-			return aei.Build(c.Spec.Provider, aei.Config{Params: c.Spec.Parameters})
-		}
-	}
-	l, err := build(class)
-	if err != nil {
-		return nil, err
-	}
-	r.launchers[class.Name] = l
-	return l, nil
+	c := r.launchers
+	r.mu.Unlock()
+	return c.Get(class)
 }
 
 // SetupWithManager registers the warming reconciler on AgentApp events.
