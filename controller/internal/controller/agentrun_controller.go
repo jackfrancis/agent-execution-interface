@@ -24,6 +24,7 @@ import (
 	aeiv1 "github.com/jackfrancis/agent-execution-interface/controller/api/v1alpha1"
 	"github.com/jackfrancis/agent-execution-interface/controller/internal/admission"
 	"github.com/jackfrancis/agent-execution-interface/controller/internal/identity"
+	"github.com/jackfrancis/agent-execution-interface/controller/internal/launchercache"
 )
 
 // +kubebuilder:rbac:groups=agents.x-k8s.io,resources=agentruns,verbs=get;list;watch;update;patch
@@ -39,10 +40,18 @@ type AgentRunReconciler struct {
 	// Plane is the shared control plane; the manager serves Plane.Handler() so
 	// runtimes can call /complete, /redeem, /vend.
 	Plane *control.Plane
+	// APIReader is the uncached reader (the manager's GetAPIReader) used to confirm
+	// a run's provider class is unchanged right before the run is dispatched and
+	// again right before it starts. Nil reads through Client, which in a manager
+	// is the informer cache and can briefly miss an edit the API server has
+	// already committed.
+	APIReader client.Reader
+	// Launchers is the launcher cache, shared with the manager's other paths; nil
+	// creates one for this reconciler.
+	Launchers *launchercache.Cache
 
-	mu        sync.Mutex
-	inflight  map[types.UID]bool
-	launchers map[string]aei.Launcher // resolved provider per class name
+	mu       sync.Mutex
+	inflight map[types.UID]bool
 }
 
 // Reconcile drives an AgentRun to a terminal phase: resolve its class, build the
@@ -75,18 +84,29 @@ func (r *AgentRunReconciler) Reconcile(ctx context.Context, req ctrl.Request) (c
 	// Admit isolation before anything is dispatched: a run that cannot get the
 	// isolation it names must fail, not run under the default runtime.
 	if err := class.CheckIsolation(spec.Isolation, run.Spec.Requirements.Isolation); err != nil {
-		return ctrl.Result{}, r.fail(ctx, &run, "IsolationNotSatisfied", err)
+		return ctrl.Result{}, r.reject(ctx, &run, class, "IsolationNotSatisfied", err)
 	}
 	if err := identity.Authorize(class, run.Namespace, "", spec.Identity); err != nil {
 		if errors.Is(err, identity.ErrMalformedGrant) {
 			ctrl.LoggerFrom(ctx).Error(err, "invalid provider class identity grant", "class", class.Name, "namespace", run.Namespace, "app", "")
 			err = errors.New("identity not authorized")
 		}
-		return ctrl.Result{}, r.fail(ctx, &run, "IdentityNotAuthorized", err)
+		return ctrl.Result{}, r.reject(ctx, &run, class, "IdentityNotAuthorized", err)
 	}
-	launcher, err := r.launcherFor(class)
+	launcher, built, err := r.launcherFor(class)
 	if err != nil {
-		return ctrl.Result{}, r.fail(ctx, &run, "ProviderBuildFailed", err)
+		return ctrl.Result{}, r.reject(ctx, &run, class, "ProviderBuildFailed", err)
+	}
+	// Resolve the class again, from the API server, before dispatching: one
+	// deleted, recreated, edited or terminating since the checks above must not run
+	// with the settings it had then. Requeue, so the next reconcile admits the run
+	// against the class as it is now. The same check runs again when the run
+	// leaves the plane's queue to start; a change in between fails the run.
+	recheck := func(ctx context.Context) error {
+		return r.launcherCache().Recheck(ctx, r.classReader(), run.Spec.ProviderClassName, built)
+	}
+	if err := recheck(ctx); err != nil {
+		return ctrl.Result{}, err
 	}
 	// Admit the runtime lifecycle before dispatch, against what the built provider
 	// declares: a run that requires a runtime of its own must not land in a
@@ -115,7 +135,7 @@ func (r *AgentRunReconciler) Reconcile(ctx context.Context, req ctrl.Request) (c
 		return ctrl.Result{}, err
 	}
 
-	go r.runAndReport(req.NamespacedName, launcher, spec, class.Name)
+	go r.runAndReport(req.NamespacedName, launcher, spec, class.Name, recheck)
 	dispatched = true
 	return ctrl.Result{}, nil
 }
@@ -124,9 +144,10 @@ func (r *AgentRunReconciler) Reconcile(ctx context.Context, req ctrl.Request) (c
 // it races the callback, the watch, and the deadline) and records the terminal
 // outcome on the AgentRun's status, retrying on write conflicts. className is the
 // launcher's provider class, its stable identity for the plane's per-provider
-// credential-check bound.
-func (r *AgentRunReconciler) runAndReport(nn types.NamespacedName, launcher aei.Launcher, spec aei.RunSpec, className string) {
-	res, _ := r.Plane.RunWithOptions(context.Background(), launcher, spec, control.WithProviderClass(className))
+// credential-check bound. startCheck runs when the run leaves the plane's queue,
+// before its credential is minted; an error fails the run without starting it.
+func (r *AgentRunReconciler) runAndReport(nn types.NamespacedName, launcher aei.Launcher, spec aei.RunSpec, className string, startCheck func(context.Context) error) {
+	res, _ := r.Plane.RunWithOptions(context.Background(), launcher, spec, control.WithProviderClass(className), control.WithStartCheck(startCheck))
 
 	_ = retry.RetryOnConflict(retry.DefaultRetry, func() error {
 		var run aeiv1.AgentRun
@@ -154,40 +175,55 @@ func (r *AgentRunReconciler) runAndReport(nn types.NamespacedName, launcher aei.
 }
 
 // resolveClass fetches the named AgentProviderClass, or the cluster default when
-// the name is empty.
+// the name is empty. A class being deleted is unavailable. A lookup the cache
+// fails is confirmed against the API server before the run is failed for it.
 func (r *AgentRunReconciler) resolveClass(ctx context.Context, name string) (*aeiv1.AgentProviderClass, error) {
-	if name != "" {
-		var c aeiv1.AgentProviderClass
-		if err := r.Get(ctx, types.NamespacedName{Name: name}, &c); err != nil {
-			return nil, fmt.Errorf("provider class %q: %w", name, err)
-		}
-		return &c, nil
+	c, err := launchercache.ResolveConfirmed(ctx, r.Client, r.APIReader, name)
+	if err != nil && name != "" {
+		return nil, fmt.Errorf("provider class %q: %w", name, err)
 	}
-	var list aeiv1.AgentProviderClassList
-	if err := r.List(ctx, &list); err != nil {
-		return nil, err
-	}
-	for i := range list.Items {
-		if list.Items[i].Annotations[aeiv1.IsDefaultClassAnnotation] == "true" {
-			return &list.Items[i], nil
-		}
-	}
-	return nil, fmt.Errorf("no providerClassName set and no default AgentProviderClass")
+	return c, err
 }
 
-// launcherFor builds (and caches) the provider bound to a class.
-func (r *AgentRunReconciler) launcherFor(class *aeiv1.AgentProviderClass) (aei.Launcher, error) {
+// classReader is where the final class checks read: the API server when set.
+func (r *AgentRunReconciler) classReader() client.Reader {
+	if r.APIReader != nil {
+		return r.APIReader
+	}
+	return r.Client
+}
+
+// launcherFor returns the provider built from this exact class (its UID and spec,
+// so an edited or recreated class gets a new one) and the fingerprint it was
+// built from.
+func (r *AgentRunReconciler) launcherFor(class *aeiv1.AgentProviderClass) (aei.Launcher, launchercache.Fingerprint, error) {
+	return r.launcherCache().Get(class)
+}
+
+func (r *AgentRunReconciler) launcherCache() *launchercache.Cache {
 	r.mu.Lock()
 	defer r.mu.Unlock()
-	if l, ok := r.launchers[class.Name]; ok {
-		return l, nil
+	if r.Launchers == nil {
+		r.Launchers = launchercache.New(nil)
 	}
-	l, err := aei.Build(class.Spec.Provider, aei.Config{Params: class.Spec.Parameters})
+	return r.Launchers
+}
+
+// reject fails the run for a decision made against class, once the API server
+// confirms class is still current. class came from the informer cache, which can
+// briefly hold an obsolete copy (a provider name or grant already corrected), and
+// a run must not be failed for good over what only that copy says. If the class
+// has changed, or the API server cannot be read, the error is returned instead,
+// and the run is admitted again on its requeue against the class as it is then.
+func (r *AgentRunReconciler) reject(ctx context.Context, run *aeiv1.AgentRun, class *aeiv1.AgentProviderClass, reason string, cause error) error {
+	fp, err := launchercache.Of(class)
+	if err == nil {
+		err = launchercache.Recheck(ctx, r.classReader(), run.Spec.ProviderClassName, fp)
+	}
 	if err != nil {
-		return nil, err
+		return err
 	}
-	r.launchers[class.Name] = l
-	return l, nil
+	return r.fail(ctx, run, reason, cause)
 }
 
 func (r *AgentRunReconciler) fail(ctx context.Context, run *aeiv1.AgentRun, reason string, cause error) error {
@@ -220,8 +256,8 @@ func (r *AgentRunReconciler) SetupWithManager(mgr ctrl.Manager) error {
 	if r.inflight == nil {
 		r.inflight = map[types.UID]bool{}
 	}
-	if r.launchers == nil {
-		r.launchers = map[string]aei.Launcher{}
+	if r.Launchers == nil {
+		r.Launchers = launchercache.New(nil)
 	}
 	return ctrl.NewControllerManagedBy(mgr).For(&aeiv1.AgentRun{}).Named("agentrun").Complete(r)
 }

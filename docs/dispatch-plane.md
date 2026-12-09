@@ -162,6 +162,16 @@ The Go SDK returns this as `aeiapp.ErrOverloaded`; back off and retry. The limit
 are global, so one app can still fill the queue for others; per-app limits are
 tracked separately.
 
+The app's provider class is checked twice against the API server (not the
+controller's cache): just before the run is accepted, and again when the run
+leaves the queue to start, before its credential is minted. If the class was
+edited, recreated or deleted since the request resolved it, or its deletion has
+begun, the run is stopped. Before acceptance the request gets `503` and nothing
+was started; retry it. After acceptance the run ends `Failed` with `run not
+started: provider class changed …`; no credential was minted and the provider was
+not called. A workload that has already started is not affected by later class
+edits.
+
 ### `GET /aei/v1alpha1/runs/{id}` — read lifecycle
 
 ```http

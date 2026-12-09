@@ -89,9 +89,22 @@ make public-key KUBECONFIG=/path/to/kubeconfig
 - To reserve nodes for agent runs, taint them and pass the taint as
   `RUNTIME_TOLERATIONS=key=value:NoSchedule` (the class's `tolerations` parameter):
   every isolated run's pod then tolerates it, and pods without the toleration stay
-  off those nodes. It is kept across re-applies like `ISOLATION_CLASS`. After
-  changing it on a running install, restart the controller, which reads a class
-  when it first uses it.
+  off those nodes. It is kept across re-applies like `ISOLATION_CLASS`.
+- Editing a provider class on a running install needs no controller restart for
+  the provider's configuration. Runs that start after the API server has the edit
+  use a provider built from the edited class. A run accepted before the edit but
+  still waiting for its create slot fails without starting (retry it). A class
+  whose deletion has begun accepts no new runs. An AgentRun is only failed at
+  admission (unknown provider, isolation, identity grant) for what the API
+  server's copy of the class says; if the controller's cache has not caught up
+  with a fix yet, the run is retried instead. Runs that have already started
+  keep the settings they started with: drain them if a change must reach them.
+  This does not migrate state a provider already created. A durable actor's
+  ActorTemplate is immutable, so a class edit that changes it (for example
+  `maxConcurrentRuns`, the runtime image or the trusted endpoints) makes that
+  actor's next run fail until the actor is migrated. See "Changing an app image
+  digest" and "Durable actor-authentication rollout" in
+  [docs/hello-world.md](docs/hello-world.md).
 - Every run's pod meets the Kubernetes Pod Security `restricted` profile: it runs as
   UID/GID 65532 (the class's `runAsUser` parameter, `RUNTIME_RUN_AS_USER`; never
   root), with the runtime's default seccomp profile, no privilege escalation, no
