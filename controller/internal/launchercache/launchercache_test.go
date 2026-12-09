@@ -12,6 +12,7 @@ import (
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/runtime"
 	"k8s.io/apimachinery/pkg/types"
+	"sigs.k8s.io/controller-runtime/pkg/cache/informertest"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 	"sigs.k8s.io/controller-runtime/pkg/client/fake"
 
@@ -330,5 +331,160 @@ func TestSameLauncherIsNotRetired(t *testing.T) {
 	}
 	if shared.closed.Load() != 0 {
 		t.Fatal("the launcher handed back again was closed")
+	}
+}
+
+// A factory that hands one launcher to two classes: switching one class away does
+// not close the launcher the other still holds; it is closed once the last class
+// lets go.
+func TestSharedLauncherClosedOnlyAfterLastHolder(t *testing.T) {
+	shared := &closingLauncher{}
+	c := New(func(cl *aeiv1.AgentProviderClass) (aei.Launcher, error) {
+		if cl.Spec.Provider == "k8s-job" {
+			return shared, nil
+		}
+		return &closingLauncher{}, nil
+	})
+	a, b := baseClass(), baseClass()
+	b.Name, b.UID = "other", "uid-other"
+	for _, cl := range []*aeiv1.AgentProviderClass{a, b} {
+		if _, _, err := c.Get(cl); err != nil {
+			t.Fatal(err)
+		}
+	}
+	a.Spec.Provider = "agent-sandbox"
+	if _, _, err := c.Get(a); err != nil {
+		t.Fatal(err)
+	}
+	if shared.closed.Load() != 0 {
+		t.Fatal("closed a launcher another class still holds")
+	}
+	b.Spec.Provider = "agent-sandbox"
+	if _, _, err := c.Get(b); err != nil {
+		t.Fatal(err)
+	}
+	if shared.closed.Load() != 1 {
+		t.Fatalf("shared launcher closed %d times after its last holder let go, want 1", shared.closed.Load())
+	}
+}
+
+// sliceHolder is a launcher whose type is comparable (a struct with an interface
+// field) but whose value is not (the field holds a slice): comparing two of them
+// with == would panic.
+type sliceHolder struct{ v any }
+
+func (sliceHolder) Launch(context.Context, aei.RunSpec, aei.Credential) (aei.Handle, error) {
+	return aei.Handle{}, nil
+}
+
+var sliceHolderCloses atomic.Int32
+
+func (sliceHolder) Close() error { sliceHolderCloses.Add(1); return nil }
+
+// Editing a class whose launcher value is not comparable neither panics nor
+// closes it (sharing cannot be ruled out for such a value).
+func TestUncomparableLauncherValue(t *testing.T) {
+	sliceHolderCloses.Store(0)
+	c := New(func(*aeiv1.AgentProviderClass) (aei.Launcher, error) { return sliceHolder{v: []int{1}}, nil })
+	if _, _, err := c.Get(baseClass()); err != nil {
+		t.Fatal(err)
+	}
+	edited := baseClass()
+	edited.Spec.Parameters["endpoint"] = "https://new.router"
+	if _, _, err := c.Get(edited); err != nil {
+		t.Fatal(err)
+	}
+	c.Evict(edited.UID)
+	if n := sliceHolderCloses.Load(); n != 0 {
+		t.Fatalf("an uncomparable launcher was closed %d times", n)
+	}
+}
+
+// Evict keys on the class incarnation: it retires that incarnation's launcher and
+// never a newer class recreated under the same name.
+func TestEvictByUID(t *testing.T) {
+	var built []*closingLauncher
+	c := New(func(*aeiv1.AgentProviderClass) (aei.Launcher, error) {
+		l := &closingLauncher{}
+		built = append(built, l)
+		return l, nil
+	})
+	old := baseClass()
+	if _, _, err := c.Get(old); err != nil {
+		t.Fatal(err)
+	}
+	recreated := baseClass()
+	recreated.UID = "uid-2"
+	if _, _, err := c.Get(recreated); err != nil {
+		t.Fatal(err)
+	}
+	c.Evict(old.UID) // a late deletion event for the old incarnation
+	if fp, ok := c.Cached("standard"); !ok || fp.UID != "uid-2" || built[1].closed.Load() != 0 {
+		t.Fatalf("late eviction of the old incarnation touched the new one (cached %v %v, closed %d)", fp, ok, built[1].closed.Load())
+	}
+	c.Evict(recreated.UID)
+	if _, ok := c.Cached("standard"); ok || built[1].closed.Load() != 1 {
+		t.Fatalf("eviction of the current incarnation: still cached %v, closed %d; want gone and closed once", ok, built[1].closed.Load())
+	}
+}
+
+// EvictOnDeletion retires a class's launcher when the class is deleted, or begins
+// terminating, even though nothing looks the class up again.
+func TestEvictOnDeletion(t *testing.T) {
+	ctx := context.Background()
+	informers := &informertest.FakeInformers{Scheme: classScheme(t)}
+	var built []*closingLauncher
+	c := New(func(*aeiv1.AgentProviderClass) (aei.Launcher, error) {
+		l := &closingLauncher{}
+		built = append(built, l)
+		return l, nil
+	})
+	if err := EvictOnDeletion(ctx, informers, c); err != nil {
+		t.Fatal(err)
+	}
+	inf, err := informers.FakeInformerFor(ctx, &aeiv1.AgentProviderClass{})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	deleted, held := baseClass(), baseClass()
+	held.Name, held.UID = "held", "uid-held"
+	for _, cl := range []*aeiv1.AgentProviderClass{deleted, held} {
+		if _, _, err := c.Get(cl); err != nil {
+			t.Fatal(err)
+		}
+	}
+	inf.Update(baseClass(), baseClass()) // an ordinary update evicts nothing
+	inf.Delete(deleted)
+	if _, ok := c.Cached("standard"); ok || built[0].closed.Load() != 1 {
+		t.Fatalf("after delete: cached %v, closed %d; want evicted and closed", ok, built[0].closed.Load())
+	}
+	gone := terminatingClass("held")
+	gone.UID = "uid-held"
+	inf.Update(held, gone)
+	if _, ok := c.Cached("held"); ok || built[1].closed.Load() != 1 {
+		t.Fatalf("after deletion began: cached %v, closed %d; want evicted and closed", ok, built[1].closed.Load())
+	}
+}
+
+// ResolveConfirmed confirms a failed cached lookup against the API server: a
+// class just recreated (the cache still has the old one terminating) resolves.
+func TestResolveConfirmed(t *testing.T) {
+	ctx := context.Background()
+	cache := fake.NewClientBuilder().WithScheme(classScheme(t)).WithObjects(terminatingClass("standard")).Build()
+	recreated := baseClass()
+	recreated.UID = "uid-2"
+	api := fake.NewClientBuilder().WithScheme(classScheme(t)).WithObjects(recreated).Build()
+
+	if _, err := Resolve(ctx, cache, "standard"); err == nil {
+		t.Fatal("the cache alone resolved a terminating class")
+	}
+	got, err := ResolveConfirmed(ctx, cache, api, "standard")
+	if err != nil || got.UID != "uid-2" {
+		t.Fatalf("ResolveConfirmed = %v, %v; want the recreated class from the API server", got, err)
+	}
+	empty := fake.NewClientBuilder().WithScheme(classScheme(t)).Build()
+	if _, err := ResolveConfirmed(ctx, cache, empty, "standard"); err == nil {
+		t.Fatal("ResolveConfirmed resolved a class neither reader has")
 	}
 }

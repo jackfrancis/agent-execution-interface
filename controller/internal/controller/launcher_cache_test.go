@@ -50,9 +50,19 @@ func (l *recordingLauncher) Warm(_ context.Context, spec aei.RunSpec) error {
 	return nil
 }
 
+// Close reports the retired launcher's class content on recordingClosed.
+func (l *recordingLauncher) Close() error {
+	select {
+	case recordingClosed <- classLaunch{provider: l.provider, params: l.params}:
+	default:
+	}
+	return nil
+}
+
 var (
 	recordingBuilds   atomic.Int64
 	recordingLaunches = make(chan classLaunch, 1024)
+	recordingClosed   = make(chan classLaunch, 1024)
 )
 
 func init() {
@@ -68,6 +78,7 @@ func drainRecorded() {
 	for {
 		select {
 		case <-recordingLaunches:
+		case <-recordingClosed:
 		default:
 			return
 		}
@@ -674,4 +685,101 @@ func TestAgentRunEnvtestClassChanges(t *testing.T) {
 		time.Sleep(100 * time.Millisecond)
 	}
 	wantLaunch("recreated")
+}
+
+// Just after a class is recreated under the same name, the API server serves the
+// new class while the informer cache still has the old one (terminating) or none
+// at all. A run created then must run on the new class, not be failed for what
+// only the cache says.
+func TestAgentRunConfirmsCachedClassMiss(t *testing.T) {
+	gone := cacheClass("cache-run-class", "uid-1")
+	now := metav1.Now()
+	gone.DeletionTimestamp, gone.Finalizers = &now, []string{"example.com/hold"}
+	for _, tc := range []struct {
+		name  string
+		cache []client.Object
+	}{
+		{"cache has the old class terminating", []client.Object{gone}},
+		{"cache has no class yet", nil},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			drainRecorded()
+			recreated := cacheClass("cache-run-class", "uid-2")
+			recreated.Spec.Parameters["namespace"] = "recreated"
+			api := fake.NewClientBuilder().WithScheme(cacheScheme(t)).WithObjects(recreated).Build()
+			c := fake.NewClientBuilder().WithScheme(cacheScheme(t)).WithStatusSubresource(&aeiv1.AgentRun{}).
+				WithObjects(tc.cache...).Build()
+			h := &runHarness{t: t, c: c, class: "cache-run-class", r: &AgentRunReconciler{
+				Client: c, APIReader: api, Scheme: c.Scheme(),
+				Plane: control.New(control.Config{Secret: []byte("k")}), inflight: map[types.UID]bool{},
+			}}
+			req := h.newRun()
+			if _, err := h.r.Reconcile(context.Background(), req); err != nil {
+				t.Fatalf("reconcile: %v", err)
+			}
+			if got := nextRecorded(t); got.params["namespace"] != "recreated" {
+				t.Fatalf("run launched in namespace %q, want the recreated class's", got.params["namespace"])
+			}
+			var run aeiv1.AgentRun
+			if err := c.Get(context.Background(), req.NamespacedName, &run); err != nil {
+				t.Fatal(err)
+			}
+			if run.Status.Phase == aeiv1.PhaseFailed {
+				t.Fatalf("run failed for a class only the cache was missing: %+v", run.Status.Conditions)
+			}
+		})
+	}
+}
+
+// TestAgentRunEnvtestEvictsDeletedClass: with the manager's shared launcher cache
+// watching class deletions (as cmd/manager wires it), deleting a class for good
+// retires its launcher — evicted and closed — though nothing looks it up again.
+func TestAgentRunEnvtestEvictsDeletedClass(t *testing.T) {
+	ctx := context.Background()
+	drainRecorded()
+	const name = "cache-envtest-evict-class"
+	class := cacheClass(name, "")
+	class.Spec.Parameters["namespace"] = "evict-me"
+	if err := k8sClient.Create(ctx, class); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() {
+		_ = k8sClient.Delete(ctx, &aeiv1.AgentProviderClass{ObjectMeta: metav1.ObjectMeta{Name: name}})
+	})
+	run := &aeiv1.AgentRun{
+		ObjectMeta: metav1.ObjectMeta{Name: "cache-envtest-evict-run", Namespace: "default"},
+		Spec:       aeiv1.AgentRunSpec{ProviderClassName: name, TimeoutSeconds: 30},
+	}
+	if err := k8sClient.Create(ctx, run); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = k8sClient.Delete(ctx, run) })
+	if got := waitForPhase(t, run.Name, 20*time.Second); got.Status.Phase != aeiv1.PhaseSucceeded {
+		t.Fatalf("run phase %q, want Succeeded", got.Status.Phase)
+	}
+	if _, ok := envLaunchers.Cached(name); !ok {
+		t.Fatal("the class's launcher is not in the manager's shared cache")
+	}
+
+	if err := k8sClient.Delete(ctx, &aeiv1.AgentProviderClass{ObjectMeta: metav1.ObjectMeta{Name: name}}); err != nil {
+		t.Fatal(err)
+	}
+	deadline := time.Now().Add(10 * time.Second)
+	for {
+		if _, ok := envLaunchers.Cached(name); !ok {
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatal("a deleted class's launcher is still cached")
+		}
+		time.Sleep(50 * time.Millisecond)
+	}
+	select {
+	case closed := <-recordingClosed:
+		if closed.params["namespace"] != "evict-me" {
+			t.Fatalf("closed a launcher for namespace %q, want the deleted class's", closed.params["namespace"])
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("the deleted class's launcher was not closed")
+	}
 }

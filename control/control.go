@@ -591,9 +591,13 @@ func WithProviderClass(name string) SubmitOption {
 
 // WithStartCheck sets a check the run must pass to start. The plane calls it once
 // the run holds its create slot — after any wait in the queue — and before it
-// mints the run's credential or calls the provider, under the run's create
-// budget. An error fails the run without starting it: no credential is minted and
-// the provider is never called. A caller uses it to confirm that what the run was
+// mints the run's credential or calls the provider. An error fails the run
+// without starting it: no credential is minted and the provider is never called.
+// The check shares the run's create budget (CreateTimeout): one that has not
+// returned by then fails the run and gives back its create slot, and its result
+// is ignored when it does return. Its ctx ends at the budget, which the check
+// should honor; until it returns it holds one of its provider's at most twice
+// MaxConcurrentCreates start-check permits. A caller uses it to confirm that what the run was
 // admitted against (for example its provider class) still holds when the
 // workload is about to start, not only when the run was accepted.
 func WithStartCheck(check func(ctx context.Context) error) SubmitOption {
@@ -906,13 +910,23 @@ func (p *Plane) race(ctx context.Context, launcher aei.Launcher, spec aei.RunSpe
 		}
 		// The caller's start check (WithStartCheck) runs now that the run is out of
 		// the queue, before anything is minted or created, so a run admitted
-		// against something that has since changed never starts.
+		// against something that has since changed never starts. Like a provider's
+		// credential calls, it runs on its own goroutine within the create budget,
+		// and at most twice MaxConcurrentCreates checks per provider are
+		// outstanding: a check that hangs costs this run its slot at the create
+		// timeout, never another provider's runs, and its late result is dropped.
 		if startCheck != nil {
-			if err := startCheck(createCtx); err != nil {
+			permits, donePermits := p.providerPermits("StartCheck", provKey)
+			var checkErr error
+			err := p.bounded(createCtx, permits, donePermits, spec.ID, "start check", func() { checkErr = startCheck(createCtx) })
+			if err == nil && checkErr != nil {
+				err = fmt.Errorf("control: run not started: %w", checkErr)
+			}
+			if err != nil {
 				if ctx.Err() != nil {
 					err = context.Cause(ctx)
 				} else {
-					err = createErr(fmt.Errorf("control: run not started: %w", err))
+					err = createErr(err)
 				}
 				endCreate()
 				notDispatched(err)

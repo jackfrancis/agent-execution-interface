@@ -444,6 +444,26 @@ func TestDispatchFinalCheckReadsAPIServer(t *testing.T) {
 	nextLaunch(t)
 }
 
+// Just after a same-name recreate the API server has the new class while the
+// cache still has the old one terminating: the dispatch confirms the cached miss
+// and runs on the new class rather than refusing it.
+func TestDispatchConfirmsCachedClassMiss(t *testing.T) {
+	recreated := recordClass("uid-2")
+	recreated.Spec.Parameters["namespace"] = "recreated"
+	api := fake.NewClientBuilder().WithScheme(classScheme(t)).WithObjects(recreated).Build()
+	srv, c := recordServerAPI(t, interceptor.Funcs{}, api)
+	editClass(t, c, func(cl *aeiv1.AgentProviderClass) { cl.Finalizers = []string{"example.com/hold"} })
+	if err := c.Delete(context.Background(), recordClass("uid-1")); err != nil { // the cache: old class terminating
+		t.Fatal(err)
+	}
+	if code := dispatchOnce(t, srv); code != http.StatusAccepted {
+		t.Fatalf("dispatch just after a recreate = %d, want 202", code)
+	}
+	if got := nextLaunch(t); got.params["namespace"] != "recreated" {
+		t.Fatalf("dispatch ran in namespace %q, want the recreated class's", got.params["namespace"])
+	}
+}
+
 // A class whose deletion is in progress (held by a finalizer, still readable with
 // its UID and spec) dispatches nothing.
 func TestDispatchTerminatingClassIsUnavailable(t *testing.T) {

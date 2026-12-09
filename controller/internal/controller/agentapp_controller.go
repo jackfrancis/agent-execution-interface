@@ -40,8 +40,11 @@ type AgentAppReconciler struct {
 	// (aei.Build), same as the run reconciler. Overridable in tests.
 	build func(*aeiv1.AgentProviderClass) (aei.Launcher, error)
 
-	mu        sync.Mutex
-	launchers *launchercache.Cache // per class incarnation and spec
+	// Launchers is the launcher cache, shared with the manager's other paths; nil
+	// creates one for this reconciler from build.
+	Launchers *launchercache.Cache
+
+	mu sync.Mutex
 }
 
 // Reconcile warms the app's durable actor when its class's provider supports warming;
@@ -90,9 +93,10 @@ func (r *AgentAppReconciler) Reconcile(ctx context.Context, req ctrl.Request) (c
 }
 
 // resolveClass gets the named class, or the cluster default when the app names
-// none. A class being deleted is unavailable.
+// none. A class being deleted is unavailable. A lookup the cache fails is
+// confirmed against the API server.
 func (r *AgentAppReconciler) resolveClass(ctx context.Context, name string) (*aeiv1.AgentProviderClass, error) {
-	return launchercache.Resolve(ctx, r.Client, name)
+	return launchercache.ResolveConfirmed(ctx, r.Client, r.APIReader, name)
 }
 
 // launcherFor returns the provider built from this exact class (its UID and spec,
@@ -100,10 +104,10 @@ func (r *AgentAppReconciler) resolveClass(ctx context.Context, name string) (*ae
 // built from.
 func (r *AgentAppReconciler) launcherFor(class *aeiv1.AgentProviderClass) (aei.Launcher, launchercache.Fingerprint, error) {
 	r.mu.Lock()
-	if r.launchers == nil {
-		r.launchers = launchercache.New(r.build) // nil build: the registry
+	if r.Launchers == nil {
+		r.Launchers = launchercache.New(r.build) // nil build: the registry
 	}
-	c := r.launchers
+	c := r.Launchers
 	r.mu.Unlock()
 	return c.Get(class)
 }

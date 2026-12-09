@@ -45,10 +45,12 @@ type AgentRunReconciler struct {
 	// is the informer cache and can briefly miss an edit the API server has
 	// already committed.
 	APIReader client.Reader
+	// Launchers is the launcher cache, shared with the manager's other paths; nil
+	// creates one for this reconciler.
+	Launchers *launchercache.Cache
 
-	mu        sync.Mutex
-	inflight  map[types.UID]bool
-	launchers *launchercache.Cache // resolved provider per class incarnation and spec
+	mu       sync.Mutex
+	inflight map[types.UID]bool
 }
 
 // Reconcile drives an AgentRun to a terminal phase: resolve its class, build the
@@ -156,9 +158,10 @@ func (r *AgentRunReconciler) runAndReport(nn types.NamespacedName, launcher aei.
 }
 
 // resolveClass fetches the named AgentProviderClass, or the cluster default when
-// the name is empty. A class being deleted is unavailable.
+// the name is empty. A class being deleted is unavailable. A lookup the cache
+// fails is confirmed against the API server before the run is failed for it.
 func (r *AgentRunReconciler) resolveClass(ctx context.Context, name string) (*aeiv1.AgentProviderClass, error) {
-	c, err := launchercache.Resolve(ctx, r.Client, name)
+	c, err := launchercache.ResolveConfirmed(ctx, r.Client, r.APIReader, name)
 	if err != nil && name != "" {
 		return nil, fmt.Errorf("provider class %q: %w", name, err)
 	}
@@ -178,10 +181,10 @@ func (r *AgentRunReconciler) classReader() client.Reader {
 // built from.
 func (r *AgentRunReconciler) launcherFor(class *aeiv1.AgentProviderClass) (aei.Launcher, launchercache.Fingerprint, error) {
 	r.mu.Lock()
-	if r.launchers == nil {
-		r.launchers = launchercache.New(nil)
+	if r.Launchers == nil {
+		r.Launchers = launchercache.New(nil)
 	}
-	c := r.launchers
+	c := r.Launchers
 	r.mu.Unlock()
 	return c.Get(class)
 }
@@ -216,8 +219,8 @@ func (r *AgentRunReconciler) SetupWithManager(mgr ctrl.Manager) error {
 	if r.inflight == nil {
 		r.inflight = map[types.UID]bool{}
 	}
-	if r.launchers == nil {
-		r.launchers = launchercache.New(nil)
+	if r.Launchers == nil {
+		r.Launchers = launchercache.New(nil)
 	}
 	return ctrl.NewControllerManagedBy(mgr).For(&aeiv1.AgentRun{}).Named("agentrun").Complete(r)
 }

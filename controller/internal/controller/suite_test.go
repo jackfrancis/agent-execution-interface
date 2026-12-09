@@ -21,6 +21,7 @@ import (
 	"github.com/jackfrancis/agent-execution-interface/aei"
 	"github.com/jackfrancis/agent-execution-interface/control"
 	aeiv1 "github.com/jackfrancis/agent-execution-interface/controller/api/v1alpha1"
+	"github.com/jackfrancis/agent-execution-interface/controller/internal/launchercache"
 )
 
 // stubLauncher is a provider that completes immediately, so the envtest exercises
@@ -39,6 +40,9 @@ func init() {
 var (
 	testEnv   *envtest.Environment
 	k8sClient client.Client
+	// envLaunchers is the manager's shared launcher cache, wired as cmd/manager
+	// wires it (class deletions evict).
+	envLaunchers *launchercache.Cache
 )
 
 func TestMain(m *testing.M) {
@@ -68,7 +72,13 @@ func TestMain(m *testing.M) {
 		panic("build manager: " + err.Error())
 	}
 
+	ctx, cancel := context.WithCancel(context.Background())
+	envLaunchers = launchercache.New(nil)
+	if err := launchercache.EvictOnDeletion(ctx, mgr.GetCache(), envLaunchers); err != nil {
+		panic("watch class deletions: " + err.Error())
+	}
 	reconciler := &AgentRunReconciler{
+		Launchers: envLaunchers,
 		Client:    mgr.GetClient(),
 		APIReader: mgr.GetAPIReader(),
 		Scheme:    mgr.GetScheme(),
@@ -78,7 +88,6 @@ func TestMain(m *testing.M) {
 		panic("setup reconciler: " + err.Error())
 	}
 
-	ctx, cancel := context.WithCancel(context.Background())
 	go func() { _ = mgr.Start(ctx) }()
 
 	code := m.Run()

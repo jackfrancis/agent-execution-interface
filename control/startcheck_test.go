@@ -3,6 +3,7 @@ package control
 import (
 	"context"
 	"errors"
+	"fmt"
 	"strings"
 	"sync/atomic"
 	"testing"
@@ -94,5 +95,62 @@ func TestStartCheckPassStartsRun(t *testing.T) {
 	}
 	if calls.Load() != 1 || l.launched != 1 {
 		t.Fatalf("start check calls %d, launches %d; want 1 and 1", calls.Load(), l.launched)
+	}
+}
+
+// A start check that hangs (and ignores its context) costs its run the create
+// slot only until the create timeout: the run fails, the slot goes to another
+// provider's run, and at most twice MaxConcurrentCreates hung checks per provider
+// are outstanding. A late result is dropped.
+func TestStartCheckIsBoundedByCreateTimeout(t *testing.T) {
+	p := New(Config{Secret: []byte("k"), Logger: quietLog, MaxConcurrentCreates: 1, MaxQueued: 16, CreateTimeout: 50 * time.Millisecond})
+	hang := make(chan struct{})
+	t.Cleanup(func() { close(hang) })
+	var entered, outstanding, peak atomic.Int32
+	stuck := WithStartCheck(func(context.Context) error {
+		entered.Add(1)
+		n := outstanding.Add(1)
+		defer outstanding.Add(-1)
+		for {
+			old := peak.Load()
+			if n <= old || peak.CompareAndSwap(old, n) {
+				break
+			}
+		}
+		<-hang     // ignores ctx
+		return nil // a late "pass" that must not start the run
+	})
+
+	stuckLauncher := &countingLauncher{}
+	var ids []string
+	for i := range 5 {
+		id, err := p.Submit(context.Background(), stuckLauncher, aei.RunSpec{ID: fmt.Sprintf("stuck-%d", i), Deadline: 10 * time.Second},
+			WithProviderClass("hung-class"), stuck)
+		if err != nil {
+			t.Fatal(err)
+		}
+		ids = append(ids, id)
+	}
+	for _, id := range ids {
+		st := waitFailedWithin(t, p, id, 5*time.Second)
+		if !strings.Contains(st.Err, "start check") {
+			t.Errorf("run %s error %q, want the start check named", id, st.Err)
+		}
+	}
+	if stuckLauncher.launched != 0 {
+		t.Fatalf("a run whose start check never returned was launched %d times", stuckLauncher.launched)
+	}
+	if got := peak.Load(); got > 2 {
+		t.Fatalf("%d hung start checks outstanding for one provider, want at most 2 (2*MaxConcurrentCreates)", got)
+	}
+	if entered.Load() == 0 {
+		t.Fatal("start check never ran")
+	}
+
+	// The single create slot is free again: another provider's run starts.
+	other := &countingLauncher{}
+	res, err := p.RunWithOptions(context.Background(), other, aei.RunSpec{ID: "other", Deadline: 5 * time.Second}, WithProviderClass("healthy-class"))
+	if err != nil || res.Err != nil || other.launched != 1 {
+		t.Fatalf("other provider's run = %v, %v (launched %d); want it to start", res.Err, err, other.launched)
 	}
 }

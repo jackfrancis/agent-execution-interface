@@ -24,6 +24,8 @@ import (
 	"sync"
 
 	"k8s.io/apimachinery/pkg/types"
+	toolscache "k8s.io/client-go/tools/cache"
+	crcache "sigs.k8s.io/controller-runtime/pkg/cache"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 
 	"github.com/jackfrancis/agent-execution-interface/aei"
@@ -109,6 +111,28 @@ func Resolve(ctx context.Context, r client.Reader, name string) (*aeiv1.AgentPro
 	return nil, errors.New("no providerClassName and no default AgentProviderClass")
 }
 
+// ResolveConfirmed is Resolve from cache, where a failed lookup is confirmed
+// against api before it is returned: just after a class is recreated under the
+// same name, the API server can already serve the new class while the informer
+// cache still holds the deleted (or terminating) one, and a run must not be
+// rejected for what only the cache says. A successful cached lookup is returned
+// as is; the final Recheck against api catches one that is out of date. A nil api
+// (or api == cache) skips the confirmation.
+func ResolveConfirmed(ctx context.Context, cache, api client.Reader, name string) (*aeiv1.AgentProviderClass, error) {
+	c, err := Resolve(ctx, cache, name)
+	if err == nil || api == nil || sameValue(api, cache) || ctx.Err() != nil {
+		return c, err
+	}
+	return Resolve(ctx, api, name)
+}
+
+// sameValue reports whether a and b are the same value, without panicking on a
+// value that is not comparable (an interface field holding a slice, say): such a
+// value is never reported the same as anything.
+func sameValue(a, b any) bool {
+	return reflect.ValueOf(a).Comparable() && a == b
+}
+
 // Recheck resolves the class again from r, exactly as the run named it (name, or
 // the default when empty), and returns ErrClassChanged unless it is the same live
 // incarnation with the same spec that fp was taken from. Pass the manager's
@@ -138,15 +162,21 @@ func DefaultBuild(class *aeiv1.AgentProviderClass) (aei.Launcher, error) {
 
 // Cache maps a class name to the launcher built from that class's current
 // incarnation and spec. It is safe for concurrent use. It holds at most one entry
-// per class name.
+// per class name. One Cache is meant to be shared by every path in a manager that
+// builds launchers from classes (the dispatch handler and both reconcilers), so
+// one class has one launcher and EvictOnDeletion keeps one cache clean.
 //
-// A launcher superseded by an edit is retired: dropped from the cache and, if it
-// implements io.Closer, closed. Runs already dispatched through it keep their
-// reference, so Close must not cut them off: a provider that holds a resource
-// (the agent-substrate provider's ate-api connection) keeps serving the calls in
-// flight and releases it once the last of them finishes. aei.Launcher itself has
-// no close hook; a launcher without Close is left to the garbage collector once
-// its last run ends.
+// A launcher is retired when its entry goes: superseded by an edit or recreate
+// (Get), or its class deleted (Evict). Retiring drops it from the cache and, if
+// it implements io.Closer and no other entry holds the same launcher, closes it.
+// A factory may hand the same launcher to several classes; it is closed only once
+// the last class holding it lets go. A launcher whose value cannot be compared
+// (so sharing cannot be ruled out) is never closed. Runs already dispatched
+// through a retired launcher keep their reference, so Close must not cut them
+// off: a provider that holds a resource (the agent-substrate provider's ate-api
+// connection) keeps serving the calls in flight and releases it once the last of
+// them finishes. aei.Launcher itself has no close hook; a launcher without Close
+// is left to the garbage collector once its last run ends.
 type Cache struct {
 	build Builder
 
@@ -177,32 +207,113 @@ func (c *Cache) Get(class *aeiv1.AgentProviderClass) (aei.Launcher, Fingerprint,
 	if err != nil {
 		return nil, Fingerprint{}, err
 	}
-	var retired aei.Launcher
-	defer func() { retire(retired) }() // after the lock is released
+	var superseded aei.Launcher
 	c.mu.Lock()
-	defer c.mu.Unlock()
+	defer func() {
+		// Decided once the cache holds its new state, so a launcher the builder
+		// handed back again, or one another class still holds, is not closed.
+		closing := c.unheldLocked(superseded)
+		c.mu.Unlock()
+		retire(closing)
+	}()
 	if e, ok := c.entries[class.Name]; ok {
 		if e.fp == fp {
 			return e.launcher, fp, nil
 		}
 		// Superseded: drop it now, so a failed rebuild cannot leave it reachable.
 		delete(c.entries, class.Name)
-		retired = e.launcher
+		superseded = e.launcher
 	}
 	l, err := c.build(class)
 	if err != nil {
 		return nil, Fingerprint{}, err
 	}
-	if retired != nil && reflect.TypeOf(retired).Comparable() && retired == l {
-		retired = nil // the builder handed back the same launcher; it is still in use
-	}
 	c.entries[class.Name] = entry{fp: fp, launcher: l}
 	return l, fp, nil
 }
 
-// retire closes a superseded launcher that supports it (see Cache).
+// Evict retires the launcher built from the class incarnation uid, if the cache
+// holds one. It keys on the UID, not the name, so a late deletion of an old
+// incarnation never evicts the launcher of a class recreated under its name.
+func (c *Cache) Evict(uid types.UID) {
+	if uid == "" {
+		return
+	}
+	var evicted []aei.Launcher
+	c.mu.Lock()
+	for name, e := range c.entries {
+		if e.fp.UID == uid {
+			delete(c.entries, name)
+			evicted = append(evicted, e.launcher)
+		}
+	}
+	var closing []aei.Launcher
+	for _, l := range evicted {
+		if u := c.unheldLocked(l); u != nil {
+			closing = append(closing, u)
+		}
+	}
+	c.mu.Unlock()
+	for _, l := range closing {
+		retire(l)
+	}
+}
+
+// Cached reports the fingerprint of the launcher cached for the class name.
+func (c *Cache) Cached(name string) (Fingerprint, bool) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	e, ok := c.entries[name]
+	return e.fp, ok
+}
+
+// unheldLocked returns l if it may be closed: no entry still holds it, and its
+// value is comparable, so that could be checked. Comparability is checked on the
+// value (including what its interface fields hold), not its type, so the
+// comparison can never panic. c.mu must be held.
+func (c *Cache) unheldLocked(l aei.Launcher) aei.Launcher {
+	if l == nil || !reflect.ValueOf(l).Comparable() {
+		return nil
+	}
+	for _, e := range c.entries {
+		if e.launcher == l { // safe: l is comparable, so == cannot panic
+			return nil
+		}
+	}
+	return l
+}
+
+// retire closes a launcher that supports it (see Cache).
 func retire(l aei.Launcher) {
 	if c, ok := l.(io.Closer); ok {
 		_ = c.Close()
 	}
+}
+
+// EvictOnDeletion evicts c's launchers as their classes are deleted, or begin
+// terminating, using the AgentProviderClass informer from informers (the
+// manager's cache). Without it, a class deleted for good is never looked up again,
+// so its launcher, and any connection the launcher holds, would stay until the
+// manager restarts. Call it once, during setup.
+func EvictOnDeletion(ctx context.Context, informers crcache.Informers, c *Cache) error {
+	inf, err := informers.GetInformer(ctx, &aeiv1.AgentProviderClass{})
+	if err != nil {
+		return err
+	}
+	_, err = inf.AddEventHandler(toolscache.ResourceEventHandlerFuncs{
+		UpdateFunc: func(_, obj any) {
+			if cl, ok := obj.(*aeiv1.AgentProviderClass); ok && terminating(cl) {
+				c.Evict(cl.UID)
+			}
+		},
+		DeleteFunc: func(obj any) {
+			if tomb, ok := obj.(toolscache.DeletedFinalStateUnknown); ok {
+				obj = tomb.Obj
+			}
+			if cl, ok := obj.(*aeiv1.AgentProviderClass); ok {
+				c.Evict(cl.UID)
+			}
+		},
+	})
+	return err
 }

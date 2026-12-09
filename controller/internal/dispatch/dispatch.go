@@ -83,6 +83,13 @@ func WithAPIReader(r client.Reader) Option {
 	return func(h *Handler) { h.apiReader = r }
 }
 
+// WithLauncherCache shares c, the manager's launcher cache, with the handler, so
+// the dispatch API and the reconcilers use one launcher per class. Without it the
+// handler keeps a cache of its own.
+func WithLauncherCache(c *launchercache.Cache) Option {
+	return func(h *Handler) { h.launchers = c }
+}
+
 // NewHandler builds a dispatch handler over the shared plane, an authenticator,
 // and a Kubernetes client (used to read AgentApp / AgentProviderClass).
 func NewHandler(plane *control.Plane, auth Authenticator, c client.Client, opts ...Option) *Handler {
@@ -341,7 +348,7 @@ func (h *Handler) launcherForClass(class *aeiv1.AgentProviderClass) (aei.Launche
 }
 
 func (h *Handler) resolveClass(ctx context.Context, name string) (*aeiv1.AgentProviderClass, error) {
-	return launchercache.Resolve(ctx, h.client, name)
+	return launchercache.ResolveConfirmed(ctx, h.client, h.apiReader, name)
 }
 
 func (h *Handler) setOwner(runID string, o owner) {
