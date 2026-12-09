@@ -1,6 +1,7 @@
 package dispatch
 
 import (
+	"encoding/json"
 	"net/http"
 	"net/http/httptest"
 	"testing"
@@ -73,11 +74,54 @@ func newLifecycleServer(t *testing.T, provider string, caps ...string) *httptest
 
 func dispatchWith(t *testing.T, srv *httptest.Server, req aeiv1.Requirements) int {
 	t.Helper()
+	// An empty field is left out, as an SDK that omits empty values sends it.
+	var wire dispatchRequirements
+	if req.RuntimeLifecycle != "" {
+		wire.RuntimeLifecycle = &req.RuntimeLifecycle
+	}
+	if req.StatePersistence != "" {
+		wire.StatePersistence = &req.StatePersistence
+	}
 	resp := do(t, http.MethodPost, srv.URL+"/aei/v1alpha1/dispatch", "pyfer", dispatchRequest{
-		App: "pyfer", TaskRef: "item://1", TimeoutSeconds: 30, Requirements: req,
+		App: "pyfer", TaskRef: "item://1", TimeoutSeconds: 30, Requirements: wire,
 	})
 	defer resp.Body.Close()
 	return resp.StatusCode
+}
+
+// dispatchRaw posts body as the dispatch request verbatim.
+func dispatchRaw(t *testing.T, srv *httptest.Server, body string) int {
+	t.Helper()
+	resp := do(t, http.MethodPost, srv.URL+"/aei/v1alpha1/dispatch", "pyfer", json.RawMessage(body))
+	defer resp.Body.Close()
+	return resp.StatusCode
+}
+
+// TestDispatchRejectsExplicitlyEmptyRequirement: a requirement sent as "" is a bad
+// request, as the AgentRun schema treats it, not an omitted field that states no
+// requirement — on a durable class that would admit a run the CRD refuses.
+func TestDispatchRejectsExplicitlyEmptyRequirement(t *testing.T) {
+	srv := newLifecycleServer(t, "test-durable")
+	for _, req := range []string{
+		`{"runtimeLifecycle": ""}`,
+		`{"statePersistence": ""}`,
+		`{"runtimeLifecycle": "", "statePersistence": ""}`,
+	} {
+		body := `{"app": "pyfer", "taskRef": "item://1", "timeoutSeconds": 30, "requirements": ` + req + `}`
+		if code := dispatchRaw(t, srv, body); code != http.StatusBadRequest {
+			t.Fatalf("requirements %s: status = %d, want 400", req, code)
+		}
+	}
+	drained(t, durableLauncher.specCapture)
+
+	// Omitted fields, an empty object and null still state no requirement.
+	for _, req := range []string{`{}`, `null`, `{"runtimeLifecycle": null}`} {
+		body := `{"app": "pyfer", "taskRef": "item://1", "timeoutSeconds": 30, "requirements": ` + req + `}`
+		if code := dispatchRaw(t, srv, body); code != http.StatusAccepted {
+			t.Fatalf("requirements %s: status = %d, want 202", req, code)
+		}
+		<-durableLauncher.specs
+	}
 }
 
 func drained(t *testing.T, s *specCapture) {

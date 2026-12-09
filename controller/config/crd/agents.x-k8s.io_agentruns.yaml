@@ -112,10 +112,12 @@ spec:
                     type: string
                   statePersistence:
                     description: |-
-                      StatePersistence "none" forbids a provider that snapshots or otherwise keeps
-                      runtime state after the run: the run fails (reason
+                      StatePersistence "none" forbids a provider that snapshots or checkpoints
+                      runtime state, or carries it into a later run: the run fails (reason
                       StatePersistenceNotSatisfied) when the class's provider does, or does not
-                      declare its lifecycle. Omitted accepts either.
+                      declare its lifecycle. It does not require teardown when the run completes: a
+                      per-run workload's process and scratch files can remain until the workload
+                      exits or is reaped, unseen by any other run. Omitted accepts either.
                     enum:
                     - none
                     type: string

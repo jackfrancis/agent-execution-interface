@@ -136,6 +136,7 @@ func TestAgentRunFailsPerRunOnDurableClass(t *testing.T) {
 		if err := k8sClient.Create(ctx, run); err != nil {
 			t.Fatalf("create run: %v", err)
 		}
+		t.Cleanup(func() { _ = k8sClient.Delete(context.Background(), run) })
 		got := waitForPhase(t, tc.name, 20*time.Second)
 		if got.Status.Phase != tc.wantPhase {
 			t.Fatalf("%s phase = %q, want %q", tc.name, got.Status.Phase, tc.wantPhase)

@@ -107,9 +107,12 @@ var (
 	_ aei.LifecycleDeclarer = (*Launcher)(nil)
 )
 
-// Lifecycle declares a fresh, unshared runtime per run: every run is its own Job
-// (one pod, no retries), and the pod's only writable volume is an emptyDir that
-// is deleted with it. No class parameter changes this.
+// Lifecycle declares a fresh, unshared runtime per run that nothing is carried out
+// of: every run is its own Job (one pod, no retries), and the pod's only writable
+// volume is an emptyDir deleted with it. The pod is not torn down by the run's
+// completion callback — it lasts until its container exits or the deadline ends
+// the Job, and the Job until its TTL — but it is never snapshotted or reused for
+// another run. No class parameter changes this.
 func (l *Launcher) Lifecycle() aei.Lifecycle { return aei.Lifecycle{} }
 
 // New builds a Launcher over the given client. build uses it with an in-cluster

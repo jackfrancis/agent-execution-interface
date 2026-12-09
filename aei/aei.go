@@ -272,8 +272,12 @@ type Lifecycle struct {
 	// Multiplexed is true when one runtime process can execute more than one run,
 	// concurrently or in turn, so process globals can carry from one run to another.
 	Multiplexed bool
-	// PersistsState is true when the provider snapshots, checkpoints or otherwise
-	// keeps runtime state (memory or filesystem) beyond the end of the run.
+	// PersistsState is true when the provider snapshots or checkpoints runtime
+	// state (memory or filesystem), or keeps it where a later run, or a restored
+	// instance, can read it. It says nothing about when a run's own workload is torn
+	// down: a per-run workload's process and scratch files can remain after the run
+	// is terminal, until the workload exits or is reaped, without this being true,
+	// so long as no other run ever sees them.
 	PersistsState bool
 }
 

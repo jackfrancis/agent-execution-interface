@@ -15,6 +15,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"io"
 	"net"
 	"net/http"
@@ -111,7 +112,39 @@ type dispatchRequest struct {
 	// Requirements are admitted against the app's class exactly as on an AgentRun,
 	// so a caller that requires a per-run runtime is refused rather than
 	// dispatched to a shared one. Isolation stays the class's policy here.
-	Requirements aeiv1.Requirements `json:"requirements"`
+	Requirements dispatchRequirements `json:"requirements"`
+}
+
+// dispatchRequirements are the requirement fields the data plane admits. They are
+// pointers so a field sent as "" is told apart from one left out: the AgentRun
+// schema rejects an empty value, and so must this ingress, rather than read it as
+// no requirement.
+type dispatchRequirements struct {
+	RuntimeLifecycle *string `json:"runtimeLifecycle,omitempty"`
+	StatePersistence *string `json:"statePersistence,omitempty"`
+}
+
+// requirements returns the admitted fields as a Requirements, or an error naming
+// a field that is present but empty.
+func (d dispatchRequirements) requirements() (aeiv1.Requirements, error) {
+	var out aeiv1.Requirements
+	for _, f := range []struct {
+		name string
+		in   *string
+		out  *string
+	}{
+		{"runtimeLifecycle", d.RuntimeLifecycle, &out.RuntimeLifecycle},
+		{"statePersistence", d.StatePersistence, &out.StatePersistence},
+	} {
+		if f.in == nil {
+			continue
+		}
+		if *f.in == "" {
+			return aeiv1.Requirements{}, fmt.Errorf("requirements.%s must not be empty; omit it to state no requirement", f.name)
+		}
+		*f.out = *f.in
+	}
+	return out, nil
 }
 
 func (h *Handler) dispatch(w http.ResponseWriter, r *http.Request) {
@@ -133,6 +166,11 @@ func (h *Handler) dispatch(w http.ResponseWriter, r *http.Request) {
 	}
 	if req.App == "" {
 		http.Error(w, "bad request", http.StatusBadRequest)
+		return
+	}
+	requirements, err := req.Requirements.requirements()
+	if err != nil {
+		http.Error(w, err.Error(), http.StatusBadRequest)
 		return
 	}
 
@@ -190,7 +228,7 @@ func (h *Handler) dispatch(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, "provider unavailable", http.StatusBadGateway)
 		return
 	}
-	if err := admission.CheckLifecycle(class, launcher, req.Requirements); err != nil {
+	if err := admission.CheckLifecycle(r.Context(), class, launcher, requirements); err != nil {
 		code := http.StatusUnprocessableEntity
 		var ae *admission.Error
 		if errors.As(err, &ae) && ae.Reason == admission.ReasonInvalidRequirements {

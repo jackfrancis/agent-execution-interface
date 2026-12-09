@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"testing"
+	"time"
 
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 
@@ -85,7 +86,7 @@ func TestCheckLifecycle(t *testing.T) {
 		{"unknown persistence", class(), perRun, aeiv1.Requirements{StatePersistence: "snapshot"}, ReasonInvalidRequirements},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			err := CheckLifecycle(tc.class, tc.launcher, tc.req)
+			err := CheckLifecycle(context.Background(), tc.class, tc.launcher, tc.req)
 			if tc.wantReason == "" {
 				if err != nil {
 					t.Fatalf("CheckLifecycle = %v, want admitted", err)
@@ -101,10 +102,81 @@ func TestCheckLifecycle(t *testing.T) {
 }
 
 func TestCheckLifecycleNilClass(t *testing.T) {
-	if err := CheckLifecycle(nil, durable, aeiv1.Requirements{RuntimeLifecycle: "perRun"}); err == nil {
+	if err := CheckLifecycle(context.Background(), nil, durable, aeiv1.Requirements{RuntimeLifecycle: "perRun"}); err == nil {
 		t.Fatal("perRun admitted on a durable provider with no class")
 	}
-	if err := CheckLifecycle(nil, perRun, aeiv1.Requirements{RuntimeLifecycle: "perRun"}); err != nil {
+	if err := CheckLifecycle(context.Background(), nil, perRun, aeiv1.Requirements{RuntimeLifecycle: "perRun"}); err != nil {
 		t.Fatalf("perRun on a per-run provider with no class: %v", err)
+	}
+}
+
+// blocking is a provider whose Lifecycle never returns until release is closed.
+type blocking struct {
+	undeclared
+	release chan struct{}
+}
+
+func (b blocking) Lifecycle() aei.Lifecycle { <-b.release; return aei.Lifecycle{} }
+
+// panicking is a provider whose Lifecycle panics.
+type panicking struct{ undeclared }
+
+func (panicking) Lifecycle() aei.Lifecycle { panic("boom") }
+
+func namedClass(name string) *aeiv1.AgentProviderClass {
+	c := class()
+	c.Name = name
+	return c
+}
+
+// TestLifecycleLookupIsBounded: a provider whose Lifecycle blocks makes its
+// lifecycle unknown after LookupTimeout, so a requirement fails closed instead of
+// holding the caller; once its class's permits are held by stuck calls, further
+// lookups for it fail at once; and other classes are unaffected.
+func TestLifecycleLookupIsBounded(t *testing.T) {
+	defer func(d time.Duration) { LookupTimeout = d }(LookupTimeout)
+	LookupTimeout = 50 * time.Millisecond
+
+	stuck := blocking{release: make(chan struct{})}
+	defer close(stuck.release)
+	req := aeiv1.Requirements{RuntimeLifecycle: "perRun"}
+	for i := 0; i < lookupsPerClass+2; i++ {
+		start := time.Now()
+		err := CheckLifecycle(context.Background(), namedClass("stuck-class"), stuck, req)
+		var ae *Error
+		if !errors.As(err, &ae) || ae.Reason != ReasonRuntimeLifecycleNotSatisfied {
+			t.Fatalf("lookup %d: CheckLifecycle = %v, want RuntimeLifecycleNotSatisfied", i, err)
+		}
+		if took := time.Since(start); took > LookupTimeout+time.Second {
+			t.Fatalf("lookup %d held the caller for %s", i, took)
+		}
+	}
+	if err := CheckLifecycle(context.Background(), namedClass("healthy-class"), perRun, req); err != nil {
+		t.Fatalf("a stuck provider in another class blocked this one: %v", err)
+	}
+	// No requirement never consults the provider, so it is not held either.
+	if err := CheckLifecycle(context.Background(), namedClass("stuck-class"), stuck, aeiv1.Requirements{RuntimeLifecycle: "any"}); err != nil {
+		t.Fatalf("no requirement on a stuck provider: %v", err)
+	}
+}
+
+// TestLifecycleLookupHonorsContext: a caller whose context ends stops waiting.
+func TestLifecycleLookupHonorsContext(t *testing.T) {
+	stuck := blocking{release: make(chan struct{})}
+	defer close(stuck.release)
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+	if err := CheckLifecycle(ctx, namedClass("cancelled-class"), stuck, aeiv1.Requirements{StatePersistence: "none"}); err == nil {
+		t.Fatal("admitted with a cancelled lookup")
+	}
+}
+
+// TestLifecycleLookupContainsPanic: a provider that panics in Lifecycle fails the
+// requirement closed rather than crashing the caller.
+func TestLifecycleLookupContainsPanic(t *testing.T) {
+	err := CheckLifecycle(context.Background(), namedClass("panic-class"), panicking{}, aeiv1.Requirements{RuntimeLifecycle: "perRun"})
+	var ae *Error
+	if !errors.As(err, &ae) || ae.Reason != ReasonRuntimeLifecycleNotSatisfied {
+		t.Fatalf("CheckLifecycle = %v, want RuntimeLifecycleNotSatisfied", err)
 	}
 }

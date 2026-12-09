@@ -79,10 +79,12 @@ type Requirements struct {
 	// +kubebuilder:validation:Enum=required;preferred;none
 	// +optional
 	Isolation string `json:"isolation,omitempty"`
-	// StatePersistence "none" forbids a provider that snapshots or otherwise keeps
-	// runtime state after the run: the run fails (reason
+	// StatePersistence "none" forbids a provider that snapshots or checkpoints
+	// runtime state, or carries it into a later run: the run fails (reason
 	// StatePersistenceNotSatisfied) when the class's provider does, or does not
-	// declare its lifecycle. Omitted accepts either.
+	// declare its lifecycle. It does not require teardown when the run completes: a
+	// per-run workload's process and scratch files can remain until the workload
+	// exits or is reaped, unseen by any other run. Omitted accepts either.
 	// +kubebuilder:validation:Enum=none
 	// +optional
 	StatePersistence string `json:"statePersistence,omitempty"`

@@ -91,7 +91,7 @@ func (r *AgentRunReconciler) Reconcile(ctx context.Context, req ctrl.Request) (c
 	// Admit the runtime lifecycle before dispatch, against what the built provider
 	// declares: a run that requires a runtime of its own must not land in a
 	// standing, shared actor.
-	if err := admission.CheckLifecycle(class, launcher, run.Spec.Requirements); err != nil {
+	if err := admission.CheckLifecycle(ctx, class, launcher, run.Spec.Requirements); err != nil {
 		reason := admission.ReasonInvalidRequirements
 		var ae *admission.Error
 		if errors.As(err, &ae) {
