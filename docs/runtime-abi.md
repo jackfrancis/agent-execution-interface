@@ -72,6 +72,7 @@ runtime freezes its env in a golden image.
 | `AEI_RUN_CREDENTIAL` | the run credential (bearer) — **push** path | per-run | present **xor** `AEI_RUN_TICKET` |
 | `AEI_RUN_TICKET` | single-use redemption ticket — **pull** path | per-run | present **xor** `AEI_RUN_CREDENTIAL` |
 | `AEI_DEADLINE` | run wall-clock budget end, unix millis | per-run | optional; runtime MAY self-bound |
+| `AEI_SESSION` | durable session/conversation key | per-run | optional; caller-chosen, so it names a conversation, not an owner — session state is keyed by its owner-bound scope (§1.5) |
 | `AEI_CONTROL_URL` | base URL for `/complete` (and the broker routes when `AEI_BROKER_URL` is unset) | config | durable dispatches may carry it, but it MUST match the actor's trusted environment |
 | `AEI_BROKER_URL` | base URL for the identity broker — `/redeem` + `/vend` | config | optional; **absent ⇒ `AEI_CONTROL_URL`**; durable metadata MUST match the actor's trusted environment |
 | `AEI_AUDIENCE` | audience the run credential is bound to | config | optional |
@@ -140,6 +141,44 @@ operational decision, not conditional application code:
 The handler signature and behavior are identical in both modes — it always handles
 exactly one run — so an app is written once and runs on either substrate.
 
+### 1.5 Durable sessions and ownership
+
+A run may carry `AEI_SESSION`, a key that ties the turns of one conversation
+together. A warm provider (agent-substrate) can route a session's turns to one
+standing actor, and the runtime SDK caches the session's **working set** (the
+expensive state a conversation assembles; `aeiruntime.Working`) in that actor's
+process, so later turns reuse it. A stateless provider rebuilds it per run. The
+working set is always a cache over durable inputs, never the source of truth.
+
+The session key is **chosen by whoever dispatches the run**, so on its own it
+names a conversation, not an owner. Every piece of session state is therefore
+keyed by the session's **owner-bound scope**: the run's verified origin
+namespace, origin app and delegated subject (`identity.subject`) plus the
+session key (`aei.SessionScope`). The platform derives it only from values it
+verified when it admitted the run, never from task metadata.
+
+- **Routing.** A provider class whose actor name contains `{session}` gives each
+  owner's session its own actor: a different namespace, app or subject reusing a
+  session key reaches a different actor. Literal and `{app}` actor names still
+  pool runs (within one namespace), which is why the runtime cache is keyed by
+  owner too.
+- **Attestation.** The session is bound into the run credential, and `/redeem`
+  (§2.1) attests `session` and its `session_scope`.
+- **Runtime cache.** The SDK keys the working set by the broker-attested
+  `session_scope`. A run gets a warm set only when the broker attested exactly
+  its `AEI_SESSION`, so turns share a working set only when the platform
+  dispatched them as the same namespace, app, subject and session. When
+  ownership is not attested (a pushed credential, task metadata naming a
+  different session than the broker attested, or a broker that predates the
+  attestation), the run's working set is private to that run: it may be reused
+  within the run but never across runs. A session-less run never caches.
+
+Several principals never share a working set by default. Sharing is an explicit
+decision of the dispatching app, which is the authority over the subjects it
+asserts: to let several end users share one working set, the app dispatches
+those turns under one subject (or with no subject, which makes the app itself
+the owner). Runs from different apps or namespaces never share one.
+
 ---
 
 ## 2. Control-plane routes
@@ -171,7 +210,8 @@ Content-Type: application/json
 ```jsonc
 // 200 OK
 { "credential": "<bearer>", "expires_in": 600,
-  "run_id": "<AEI_RUN_ID>", "actor_host": "<AEI_ACTOR_HOST or empty>" }
+  "run_id": "<AEI_RUN_ID>", "actor_host": "<AEI_ACTOR_HOST or empty>",
+  "session": "<AEI_SESSION>", "session_scope": "v1:<opaque owner-bound digest>" }
 ```
 
 - The ticket rides the **body**, never a header, and is **consumed on first
@@ -188,8 +228,13 @@ Content-Type: application/json
   its task and trusted actor host before running the handler. These response
   fields are additive: one-shot runtimes may ignore them, and `actor_host` is
   empty for non-actor pull providers.
-- This attestation binds only `AEI_RUN_ID` and `AEI_ACTOR_HOST`, not `AEI_TASK_REF`,
-  `AEI_PARAMS`, `AEI_SESSION`, or `AEI_DEADLINE`. The dispatch path must also
+- `session` and `session_scope` are present only for a run with a session. The
+  scope is opaque; a runtime MUST key any state it shares across runs of a
+  session by `session_scope`, and only when `session` equals its `AEI_SESSION`
+  (§1.5). These fields are additive: a runtime that keeps no session state may
+  ignore them.
+- This attestation binds `AEI_RUN_ID`, `AEI_ACTOR_HOST` and the session, not
+  `AEI_TASK_REF`, `AEI_PARAMS`, or `AEI_DEADLINE`. The dispatch path must also
   protect task metadata against modification.
 
 ### 2.2 `POST {control}/complete` — terminal outcome (seam 3)

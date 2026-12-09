@@ -2,7 +2,10 @@ package aeiruntime
 
 import (
 	"context"
+	"encoding/json"
 	"fmt"
+	"net/http"
+	"net/http/httptest"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -18,18 +21,92 @@ func mustLoad(t *testing.T, md map[string]string) *Runtime {
 	return rt
 }
 
+// sessionBroker is a fake trusted broker whose /redeem attests, per ticket, the
+// run's session and its owner-bound scope (control's /redeem answer).
+type sessionBroker struct {
+	srv *httptest.Server
+	mu  sync.Mutex
+	att map[string]map[string]any // ticket -> /redeem body
+}
+
+func newSessionBroker(t *testing.T) *sessionBroker {
+	t.Helper()
+	b := &sessionBroker{att: map[string]map[string]any{}}
+	b.srv = httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		var body struct {
+			Ticket string `json:"ticket"`
+		}
+		_ = json.NewDecoder(r.Body).Decode(&body)
+		b.mu.Lock()
+		out, ok := b.att[body.Ticket]
+		delete(b.att, body.Ticket) // single-use
+		b.mu.Unlock()
+		if r.URL.Path != "/redeem" || !ok {
+			http.Error(w, "invalid ticket", http.StatusUnauthorized)
+			return
+		}
+		w.Header().Set("Content-Type", "application/json")
+		_ = json.NewEncoder(w).Encode(out)
+	}))
+	t.Cleanup(b.srv.Close)
+	return b
+}
+
+// owner is a test stand-in for a verified (namespace, app, subject) origin.
+type owner struct{ ns, app, sub string }
+
+// scope mimics the platform's opaque owner-bound scope (aei.SessionScope); the
+// runtime treats it as opaque, so any injective encoding works here.
+func (o owner) scope(session string) string {
+	return fmt.Sprintf("v1:%q/%q/%q/%q", o.ns, o.app, o.sub, session)
+}
+
+// load redeems a ticket the broker attests for o's session, carrying metadata
+// session mdSession (normally the same session).
+func (b *sessionBroker) load(t *testing.T, runID string, o owner, session, mdSession string) *Runtime {
+	t.Helper()
+	att := map[string]any{"credential": "tok-" + runID, "expires_in": 600, "run_id": runID}
+	if session != "" {
+		att["session"], att["session_scope"] = session, o.scope(session)
+	}
+	return b.loadWith(t, runID, mdSession, att)
+}
+
+func (b *sessionBroker) loadWith(t *testing.T, runID, mdSession string, att map[string]any) *Runtime {
+	t.Helper()
+	ticket := "tkt-" + runID
+	b.mu.Lock()
+	b.att[ticket] = att
+	b.mu.Unlock()
+	md := map[string]string{EnvRunID: runID, EnvControlURL: b.srv.URL, EnvTicket: ticket}
+	if mdSession != "" {
+		md[EnvSession] = mdSession
+	}
+	return mustLoad(t, md)
+}
+
+var (
+	alice     = owner{"team-a", "gofer", "alice"}
+	bob       = owner{"team-a", "gofer", "bob"}
+	otherApp  = owner{"team-a", "scout", "alice"}
+	otherNS   = owner{"team-b", "gofer", "alice"}
+	appNoUser = owner{"team-a", "gofer", ""}
+)
+
 // TestWorkingWarmAcrossTurns: a session's working set is built once and reused on the
-// next turn in the same process (the durable-serve-loop case), and reports warm.
+// next turn of the same owner in the same process (the durable-serve-loop case), and
+// reports warm.
 func TestWorkingWarmAcrossTurns(t *testing.T) {
+	b := newSessionBroker(t)
 	builds := 0
 	build := func(context.Context) (int, error) { builds++; return 42, nil }
 
-	rt1 := mustLoad(t, map[string]string{EnvRunID: "r1", EnvControlURL: "http://cp", EnvSession: "warm-A"})
+	rt1 := b.load(t, "warm-r1", alice, "warm-A", "warm-A")
 	if v, err := Working(context.Background(), rt1.Session(), build); err != nil || v != 42 {
 		t.Fatalf("turn 1 = %v, %v", v, err)
 	}
 
-	rt2 := mustLoad(t, map[string]string{EnvRunID: "r2", EnvControlURL: "http://cp", EnvSession: "warm-A"})
+	rt2 := b.load(t, "warm-r2", alice, "warm-A", "warm-A")
 	s2 := rt2.Session()
 	if v, err := Working(context.Background(), s2, build); err != nil || v != 42 {
 		t.Fatalf("turn 2 = %v, %v", v, err)
@@ -40,23 +117,175 @@ func TestWorkingWarmAcrossTurns(t *testing.T) {
 	if !s2.Warm() {
 		t.Error("turn 2 should report warm")
 	}
+	if s2.Key() != "warm-A" {
+		t.Errorf("Key = %q, want the app-visible session warm-A", s2.Key())
+	}
+}
+
+// TestWorkingSeparatesOwners: the same session key from a different principal (a
+// different subject, app or namespace) gets its own working set — it never sees the
+// first principal's cached value — while each principal stays warm for itself.
+func TestWorkingSeparatesOwners(t *testing.T) {
+	b := newSessionBroker(t)
+	const session = "shared-key"
+	builds := map[owner]int{}
+	buildFor := func(o owner) func(context.Context) (string, error) {
+		return func(context.Context) (string, error) {
+			builds[o]++
+			return "secret-of-" + o.sub + "@" + o.ns + "/" + o.app, nil
+		}
+	}
+	want := func(o owner) string { return "secret-of-" + o.sub + "@" + o.ns + "/" + o.app }
+
+	owners := []owner{alice, bob, otherApp, otherNS, appNoUser}
+	for i, o := range owners {
+		rt := b.load(t, fmt.Sprintf("own-%d-a", i), o, session, session)
+		s := rt.Session()
+		v, err := Working(context.Background(), s, buildFor(o))
+		if err != nil || v != want(o) {
+			t.Fatalf("%+v first turn = %q, %v; want its own %q", o, v, err, want(o))
+		}
+		if s.Warm() {
+			t.Errorf("%+v first turn reported warm: it attached to another owner's working set", o)
+		}
+	}
+	for i, o := range owners {
+		rt := b.load(t, fmt.Sprintf("own-%d-b", i), o, session, session)
+		s := rt.Session()
+		v, err := Working(context.Background(), s, buildFor(o))
+		if err != nil || v != want(o) || !s.Warm() {
+			t.Fatalf("%+v second turn = %q, %v, warm=%v; want its own warm %q", o, v, err, s.Warm(), want(o))
+		}
+		if builds[o] != 1 {
+			t.Errorf("%+v builds = %d, want 1", o, builds[o])
+		}
+	}
+}
+
+// TestWorkingUnattestedOwnerNeverSharesAcrossRuns: a run whose session owner the
+// broker did not attest (a pushed credential, metadata only) never reuses another
+// run's working set, though it may reuse its own within the run.
+func TestWorkingUnattestedOwnerNeverSharesAcrossRuns(t *testing.T) {
+	builds := 0
+	build := func(context.Context) (int, error) { builds++; return builds, nil }
+
+	rt1 := mustLoad(t, map[string]string{EnvRunID: "un-r1", EnvControlURL: "http://cp", EnvSession: "unattested-A"})
+	if v, _ := Working(context.Background(), rt1.Session(), build); v != 1 {
+		t.Fatalf("run 1 = %d", v)
+	}
+	s1 := rt1.Session()
+	if v, _ := Working(context.Background(), s1, build); v != 1 || !s1.Warm() {
+		t.Fatalf("run 1 second call = %d warm=%v; want its own warm set", v, s1.Warm())
+	}
+
+	rt2 := mustLoad(t, map[string]string{EnvRunID: "un-r2", EnvControlURL: "http://cp", EnvSession: "unattested-A",
+		EnvCredential: "pushed"})
+	s2 := rt2.Session()
+	if v, _ := Working(context.Background(), s2, build); v != 2 || s2.Warm() {
+		t.Fatalf("run 2 = %d warm=%v; an unattested run must rebuild, not reuse run 1's set", v, s2.Warm())
+	}
+}
+
+// TestWorkingRejectsUnmatchedAttestation: a cached set is served only when the
+// broker attests exactly this run's session. A metadata session that differs from
+// the attested one (tampered metadata), or a broker that attests no session scope
+// (an older control plane), gets no cross-run reuse.
+func TestWorkingRejectsUnmatchedAttestation(t *testing.T) {
+	b := newSessionBroker(t)
+	build := func(v string) func(context.Context) (string, error) {
+		return func(context.Context) (string, error) { return v, nil }
+	}
+	victim := b.load(t, "mm-r1", alice, "victim-session", "victim-session")
+	if v, _ := Working(context.Background(), victim.Session(), build("alice-data")); v != "alice-data" {
+		t.Fatalf("victim build = %q", v)
+	}
+
+	// Bob's ticket attests his own session; the task metadata names alice's.
+	tampered := b.load(t, "mm-r2", bob, "bob-session", "victim-session")
+	s := tampered.Session()
+	if v, _ := Working(context.Background(), s, build("bob-data")); v != "bob-data" || s.Warm() {
+		t.Fatalf("tampered run = %q warm=%v; must not attach to the victim's set", v, s.Warm())
+	}
+
+	// A broker that attests no session at all: ownership unknown, no reuse.
+	for i, att := range []map[string]any{
+		{"credential": "tok", "run_id": "mm-r3"},
+		{"credential": "tok", "run_id": "mm-r4", "session": "victim-session"},
+		{"credential": "tok", "run_id": "mm-r5", "session_scope": alice.scope("victim-session")},
+	} {
+		rt := b.loadWith(t, fmt.Sprintf("mm-r%d", i+3), "victim-session", att)
+		s := rt.Session()
+		if v, _ := Working(context.Background(), s, build("rebuilt")); v != "rebuilt" || s.Warm() {
+			t.Fatalf("attestation %v: got %q warm=%v; want a private rebuild", att, v, s.Warm())
+		}
+	}
 }
 
 // TestWorkingOneShotAlwaysRebuilds: with no session (a one-shot run) there is no
-// caching — each call rebuilds, and Warm is always false.
+// caching — each call rebuilds, and Warm is always false — attested or not.
 func TestWorkingOneShotAlwaysRebuilds(t *testing.T) {
-	rt := mustLoad(t, map[string]string{EnvRunID: "r", EnvControlURL: "http://cp"}) // no AEI_SESSION
-	builds := 0
-	build := func(context.Context) (int, error) { builds++; return 1, nil }
+	b := newSessionBroker(t)
+	for _, rt := range []*Runtime{
+		mustLoad(t, map[string]string{EnvRunID: "r", EnvControlURL: "http://cp"}), // no AEI_SESSION
+		b.load(t, "os-r1", alice, "", ""),
+	} {
+		builds := 0
+		build := func(context.Context) (int, error) { builds++; return 1, nil }
 
-	_, _ = Working(context.Background(), rt.Session(), build)
-	s := rt.Session()
-	_, _ = Working(context.Background(), s, build)
-	if builds != 2 {
-		t.Fatalf("builds = %d, want 2 (no session ⇒ no caching)", builds)
+		_, _ = Working(context.Background(), rt.Session(), build)
+		s := rt.Session()
+		_, _ = Working(context.Background(), s, build)
+		if builds != 2 {
+			t.Fatalf("builds = %d, want 2 (no session ⇒ no caching)", builds)
+		}
+		if s.Warm() {
+			t.Error("a one-shot session is never warm")
+		}
 	}
-	if s.Warm() {
-		t.Error("a one-shot session is never warm")
+}
+
+// TestWorkingConcurrentOwnersSingleFlight: concurrent turns of one owner share one
+// rebuild, and a concurrent second owner on the same session key gets its own.
+func TestWorkingConcurrentOwnersSingleFlight(t *testing.T) {
+	b := newSessionBroker(t)
+	var aliceBuilds, bobBuilds atomic.Int32
+	release := make(chan struct{})
+	const n = 8
+	rts := make([]*Runtime, 0, 2*n)
+	for i := 0; i < n; i++ {
+		rts = append(rts, b.load(t, fmt.Sprintf("cc-a%d", i), alice, "cc-session", "cc-session"))
+		rts = append(rts, b.load(t, fmt.Sprintf("cc-b%d", i), bob, "cc-session", "cc-session"))
+	}
+	var wg sync.WaitGroup
+	errs := make(chan error, len(rts))
+	for i, rt := range rts {
+		isAlice := i%2 == 0
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			v, err := Working(context.Background(), rt.Session(), func(context.Context) (string, error) {
+				<-release
+				if isAlice {
+					aliceBuilds.Add(1)
+					return "alice", nil
+				}
+				bobBuilds.Add(1)
+				return "bob", nil
+			})
+			if want := map[bool]string{true: "alice", false: "bob"}[isAlice]; err != nil || v != want {
+				errs <- fmt.Errorf("got %q, %v; want %q", v, err, want)
+			}
+		}()
+	}
+	time.Sleep(20 * time.Millisecond)
+	close(release)
+	wg.Wait()
+	close(errs)
+	for err := range errs {
+		t.Error(err)
+	}
+	if aliceBuilds.Load() != 1 || bobBuilds.Load() != 1 {
+		t.Fatalf("builds alice=%d bob=%d, want one each (single-flight per owner)", aliceBuilds.Load(), bobBuilds.Load())
 	}
 }
 
@@ -70,7 +299,8 @@ func TestWorkingErrorNotCached(t *testing.T) {
 		}
 		return 7, nil
 	}
-	rt := mustLoad(t, map[string]string{EnvRunID: "r", EnvControlURL: "http://cp", EnvSession: "err-A"})
+	b := newSessionBroker(t)
+	rt := b.load(t, "err-r1", alice, "err-A", "err-A")
 	if _, err := Working(context.Background(), rt.Session(), build); err == nil {
 		t.Fatal("turn 1 should surface the rebuild error")
 	}

@@ -55,7 +55,7 @@ const (
 	EnvServeAddr     = "AEI_SERVE_ADDR"          // durable serve mode: bind address (e.g. ":8000"). Its presence runs the runtime as a standing actor (the serve loop) instead of one shot. A config key set by the durable launcher/ActorTemplate, never per-run.
 	EnvActorHost     = "AEI_ACTOR_HOST"          // durable serve mode: trusted router host this actor serves. Set by the launcher, never per-run.
 	EnvMaxConcurrent = "AEI_MAX_CONCURRENT_RUNS" // durable serve mode: max runs a standing actor executes at once. At capacity the actor sheds new tasks with a retryable 503 (the provider's warm-up retry absorbs it) rather than over-committing. A config key from the ActorTemplate; unset/<=0 ⇒ unbounded.
-	EnvSession       = "AEI_SESSION"             // durable session/conversation key (optional; the runtime keys its warm working-set cache by it, and a warm provider gives the session actor affinity).
+	EnvSession       = "AEI_SESSION"             // durable session/conversation key (optional; the runtime keys its warm working-set cache by it together with its broker-attested owner, and a warm provider gives the session actor affinity).
 )
 
 // RunSpec is the runtime's view of a run — a subset of the dispatch-side RunSpec.
@@ -166,6 +166,11 @@ type Runtime struct {
 	// retries by the run deadline (oneShotReportPlan).
 	oneShot bool
 
+	// sessionScope keys this run's session working set (session.go): the
+	// broker-attested owner-bound scope when the ticket attests this run's
+	// session, else a scope private to this Runtime.
+	sessionScope string
+
 	// model is the app's model share for the SDK's own completion report, set by
 	// SetModelTiming from any goroutine and read by runTask once fn returns.
 	modelMu sync.Mutex
@@ -250,6 +255,14 @@ func Load(ctx context.Context, getenv func(string) string, metadata map[string]s
 		}
 		rt.cred = c.Value
 		rt.ticketRunID, rt.ticketActorHost = c.RunID, c.ActorHost
+		// Share the session's working set across runs only under the owner the
+		// trusted broker attests for exactly this session.
+		if rt.spec.Session != "" && c.Session == rt.spec.Session && c.SessionScope != "" {
+			rt.sessionScope = "owner:" + c.SessionScope
+		}
+	}
+	if rt.sessionScope == "" && rt.spec.Session != "" {
+		rt.sessionScope = privateSessionScope()
 	}
 	// The credential rides an Authorization header on every later call; one the
 	// client cannot send would make Complete retry a permanent failure.
@@ -485,20 +498,30 @@ func retryable(err error) bool {
 // the request carries no bearer.
 func (r *Runtime) redeem(ctx context.Context, ticket string) (redeemedCredential, error) {
 	var out struct {
-		Credential string `json:"credential"`
-		ExpiresIn  int    `json:"expires_in"`
-		RunID      string `json:"run_id"`
-		ActorHost  string `json:"actor_host"`
+		Credential   string `json:"credential"`
+		ExpiresIn    int    `json:"expires_in"`
+		RunID        string `json:"run_id"`
+		ActorHost    string `json:"actor_host"`
+		Session      string `json:"session"`
+		SessionScope string `json:"session_scope"`
 	}
 	if err := r.post(ctx, r.brokerURL+"/redeem", "", map[string]string{"ticket": ticket}, &out); err != nil {
 		return redeemedCredential{}, err
 	}
-	return redeemedCredential{Credential: Credential{Value: out.Credential, ExpiresIn: out.ExpiresIn}, RunID: out.RunID, ActorHost: out.ActorHost}, nil
+	return redeemedCredential{
+		Credential: Credential{Value: out.Credential, ExpiresIn: out.ExpiresIn},
+		RunID:      out.RunID, ActorHost: out.ActorHost,
+		Session: out.Session, SessionScope: out.SessionScope,
+	}, nil
 }
 
+// redeemedCredential is the /redeem answer: the run credential plus what the
+// broker attests about the run (its id, actor host, session and the session's
+// owner-bound scope).
 type redeemedCredential struct {
 	Credential
-	RunID, ActorHost string
+	RunID, ActorHost      string
+	Session, SessionScope string
 }
 
 // post sends a JSON body to url, optionally bearer-authed, and decodes a JSON
