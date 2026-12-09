@@ -15,6 +15,7 @@ import (
 	"github.com/jackfrancis/agent-execution-interface/aei"
 	"github.com/jackfrancis/agent-execution-interface/control"
 	aeiv1 "github.com/jackfrancis/agent-execution-interface/controller/api/v1alpha1"
+	"github.com/jackfrancis/agent-execution-interface/controller/internal/admission"
 )
 
 // lifecycleStub is a provider that completes immediately and declares lc.
@@ -30,6 +31,57 @@ func init() {
 		return lifecycleStub{lc: aei.Lifecycle{Durable: true, Multiplexed: true, PersistsState: true}}, nil
 	})
 	aei.Register("envtest-perrun", func(aei.Config) (aei.Launcher, error) { return lifecycleStub{}, nil })
+	aei.Register("envtest-stuck", func(aei.Config) (aei.Launcher, error) { return stuckLifecycle{}, nil })
+}
+
+// stuckLifecycle is a provider whose Lifecycle never returns.
+type stuckLifecycle struct{ stubLauncher }
+
+func (stuckLifecycle) Lifecycle() aei.Lifecycle { select {} }
+
+// TestAgentRunRequeuesWhenLifecycleUnknown: a provider whose lifecycle cannot be
+// read in time leaves a constrained run undispatched and unfailed; the reconcile
+// returns an error so it is retried, and releases the run for that retry.
+func TestAgentRunRequeuesWhenLifecycleUnknown(t *testing.T) {
+	defer func(d time.Duration) { admission.LookupTimeout = d }(admission.LookupTimeout)
+	admission.LookupTimeout = 50 * time.Millisecond
+
+	scheme := runtime.NewScheme()
+	if err := aeiv1.AddToScheme(scheme); err != nil {
+		t.Fatal(err)
+	}
+	class := &aeiv1.AgentProviderClass{
+		ObjectMeta: metav1.ObjectMeta{Name: "stuck-lifecycle-class"},
+		Spec:       aeiv1.AgentProviderClassSpec{Provider: "envtest-stuck"},
+	}
+	run := &aeiv1.AgentRun{
+		ObjectMeta: metav1.ObjectMeta{Name: "stuck-lifecycle-run", Namespace: "default", UID: types.UID("stuck-lifecycle-uid")},
+		Spec: aeiv1.AgentRunSpec{
+			ProviderClassName: class.Name, TimeoutSeconds: 30,
+			Requirements: aeiv1.Requirements{RuntimeLifecycle: "perRun"},
+		},
+	}
+	c := fake.NewClientBuilder().WithScheme(scheme).WithStatusSubresource(&aeiv1.AgentRun{}).WithObjects(class, run).Build()
+	r := &AgentRunReconciler{
+		Client: c, Scheme: scheme, Plane: control.New(control.Config{Secret: []byte("test-key")}),
+		inflight: map[types.UID]bool{}, launchers: map[string]aei.Launcher{},
+	}
+	key := types.NamespacedName{Name: run.Name, Namespace: run.Namespace}
+	for i := 0; i < 2; i++ {
+		if _, err := r.Reconcile(context.Background(), ctrl.Request{NamespacedName: key}); err == nil {
+			t.Fatalf("reconcile %d returned no error for an unknown lifecycle; the run would not be retried", i)
+		}
+		if r.inflight[run.UID] {
+			t.Fatalf("reconcile %d left the run claimed", i)
+		}
+		var got aeiv1.AgentRun
+		if err := c.Get(context.Background(), key, &got); err != nil {
+			t.Fatal(err)
+		}
+		if got.Status.Phase != "" || len(got.Status.Conditions) != 0 {
+			t.Fatalf("reconcile %d: phase = %q, conditions = %+v; want the run untouched", i, got.Status.Phase, got.Status.Conditions)
+		}
+	}
 }
 
 // reconcileOnce runs one reconcile of run, bound to a class on provider, against a

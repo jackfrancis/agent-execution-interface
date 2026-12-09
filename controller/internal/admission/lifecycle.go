@@ -31,74 +31,97 @@ const (
 	CapabilitySnapshot    = "SNAPSHOT"
 )
 
-// LookupTimeout bounds how long admission waits for a provider's Lifecycle. The
-// call runs on the reconcile worker or the dispatch request, ahead of the control
-// plane's own bounds, so a provider that blocks there must not hold either for
-// long. A lookup that does not finish in time leaves the lifecycle unknown.
+// LookupTimeout bounds how long a provider's Lifecycle may take. The call runs on
+// the reconcile worker or the dispatch request, ahead of the control plane's own
+// bounds, so a provider that blocks there must not hold either for long. A lookup
+// that does not finish in time leaves the lifecycle unknown for now: admission
+// reports that as temporary, so the run is neither dispatched nor failed.
 var LookupTimeout = 2 * time.Second
 
-// lookupsPerClass caps the Lifecycle calls outstanding for one provider class. A
-// call that never returns keeps its permit, so a stuck provider ties up only its
-// own class's permits; once they are all held, further lookups for that class
-// fail at once instead of starting more calls.
-const lookupsPerClass = 2
+// lookupKey identifies the launcher a lookup asks: the provider class it was built
+// from, at one revision. A class that is recreated (new UID) or edited (new
+// generation) gets fresh lookup state, so a call stuck on the launcher it replaced
+// cannot hold up the new one.
+type lookupKey struct {
+	name, uid  string
+	generation int64
+}
+
+// lookup is one in-flight Lifecycle call. Every admission that asks the same
+// launcher while it runs waits for it rather than starting another call, and none
+// waits past its deadline: so a stuck provider costs one goroutine per class
+// revision, and callers at most LookupTimeout from when the call began.
+type lookup struct {
+	done     chan struct{}
+	deadline time.Time
+	lc       aei.Lifecycle
+	err      error // set when the call panicked
+}
 
 var (
-	lookupMu      sync.Mutex
-	lookupPermits = map[string]chan struct{}{}
+	lookupMu sync.Mutex
+	lookups  = map[lookupKey]*lookup{}
 )
 
-func permitsFor(class string) chan struct{} {
+// declaredLifecycle returns d.Lifecycle, joining the call already in flight for
+// key or starting one on its own goroutine. temporary reports a lookup that did
+// not finish in time (or that ctx ended): the provider may yet answer. A panic in
+// the provider is returned as a permanent error.
+func declaredLifecycle(ctx context.Context, key lookupKey, d aei.LifecycleDeclarer) (lc aei.Lifecycle, temporary bool, err error) {
 	lookupMu.Lock()
-	defer lookupMu.Unlock()
-	p, ok := lookupPermits[class]
+	l, ok := lookups[key]
 	if !ok {
-		p = make(chan struct{}, lookupsPerClass)
-		lookupPermits[class] = p
-	}
-	return p
-}
-
-// declaredLifecycle calls d.Lifecycle on its own goroutine, holding one of the
-// class's permits until it returns, and waits for it only until LookupTimeout or
-// ctx ends. A panic in the provider is returned as an error.
-func declaredLifecycle(ctx context.Context, class string, d aei.LifecycleDeclarer) (aei.Lifecycle, error) {
-	permits := permitsFor(class)
-	select {
-	case permits <- struct{}{}:
-	default:
-		return aei.Lifecycle{}, fmt.Errorf("earlier lifecycle lookups for the provider have not returned")
-	}
-	type result struct {
-		lc  aei.Lifecycle
-		err error
-	}
-	done := make(chan result, 1)
-	go func() {
-		defer func() { <-permits }()
-		defer func() {
-			if v := recover(); v != nil {
-				done <- result{err: fmt.Errorf("lifecycle lookup panicked: %v", v)}
-			}
+		l = &lookup{done: make(chan struct{}), deadline: time.Now().Add(LookupTimeout)}
+		lookups[key] = l
+		go func() {
+			defer func() {
+				if v := recover(); v != nil {
+					l.err = fmt.Errorf("lifecycle lookup panicked: %v", v)
+				}
+				lookupMu.Lock()
+				if lookups[key] == l {
+					delete(lookups, key)
+				}
+				lookupMu.Unlock()
+				close(l.done)
+			}()
+			l.lc = d.Lifecycle()
 		}()
-		done <- result{lc: d.Lifecycle()}
-	}()
-	timer := time.NewTimer(LookupTimeout)
+	}
+	lookupMu.Unlock()
+
+	result := func() (aei.Lifecycle, bool, error) { return l.lc, false, l.err }
+	select {
+	case <-l.done:
+		return result()
+	default:
+	}
+	timer := time.NewTimer(time.Until(l.deadline))
 	defer timer.Stop()
 	select {
-	case r := <-done:
-		return r.lc, r.err
+	case <-l.done:
+		return result()
 	case <-timer.C:
-		return aei.Lifecycle{}, fmt.Errorf("lifecycle lookup did not finish within %s", LookupTimeout)
+		select {
+		case <-l.done:
+			return result()
+		default:
+		}
+		return aei.Lifecycle{}, true, fmt.Errorf("lifecycle lookup did not finish within %s", LookupTimeout)
 	case <-ctx.Done():
-		return aei.Lifecycle{}, fmt.Errorf("lifecycle lookup: %w", ctx.Err())
+		return aei.Lifecycle{}, true, fmt.Errorf("lifecycle lookup: %w", ctx.Err())
 	}
 }
 
-// Error is a rejected requirement. Reason is the condition reason to record.
+// Error is a requirement admission could not grant. Reason is the condition
+// reason to record when the run is failed. Temporary marks a requirement that
+// could not be checked yet, because the provider's lifecycle lookup did not finish
+// in time: the run must not be dispatched, but it should be retried rather than
+// failed.
 type Error struct {
-	Reason string
-	msg    string
+	Reason    string
+	Temporary bool
+	msg       string
 }
 
 func (e *Error) Error() string { return e.msg }
@@ -106,19 +129,20 @@ func (e *Error) Error() string { return e.msg }
 // EffectiveLifecycle returns the lifecycle runs of class get on launcher, the
 // provider built from that class: what the provider declares, with any lifecycle
 // capability the class advertises added. known is false when the provider
-// declares no lifecycle, or when the lookup fails (err says why); the lifecycle is
-// then unknown, whatever the class advertises.
-func EffectiveLifecycle(ctx context.Context, class *aeiv1.AgentProviderClass, launcher aei.Launcher) (lc aei.Lifecycle, known bool, err error) {
+// declares no lifecycle, or when the lookup fails (err says why, and temporary
+// whether it may yet succeed); the lifecycle is then unknown, whatever the class
+// advertises.
+func EffectiveLifecycle(ctx context.Context, class *aeiv1.AgentProviderClass, launcher aei.Launcher) (lc aei.Lifecycle, known, temporary bool, err error) {
 	d, ok := launcher.(aei.LifecycleDeclarer)
 	if !ok {
-		return aei.Lifecycle{}, false, nil
+		return aei.Lifecycle{}, false, false, nil
 	}
-	name := ""
+	var key lookupKey
 	if class != nil {
-		name = class.Name
+		key = lookupKey{name: class.Name, uid: string(class.UID), generation: class.Generation}
 	}
-	if lc, err = declaredLifecycle(ctx, name, d); err != nil {
-		return aei.Lifecycle{}, false, err
+	if lc, temporary, err = declaredLifecycle(ctx, key, d); err != nil {
+		return aei.Lifecycle{}, false, temporary, err
 	}
 	if class != nil {
 		for _, c := range class.Spec.Capabilities {
@@ -132,15 +156,17 @@ func EffectiveLifecycle(ctx context.Context, class *aeiv1.AgentProviderClass, la
 			}
 		}
 	}
-	return lc, true, nil
+	return lc, true, false, nil
 }
 
 // CheckLifecycle admits or rejects a run's runtimeLifecycle and statePersistence
 // requirements against the provider bound to its class. An empty value states no
 // requirement; a value the API does not define is rejected, never ignored. A
-// provider whose lifecycle is unknown — it declares none, or the lookup fails —
-// cannot satisfy perRun or none, because nothing says it delivers them. The
-// provider is consulted only when a requirement needs it.
+// provider whose lifecycle is unknown — it declares none, or its lookup panics —
+// cannot satisfy perRun or none, because nothing says it delivers them. A lookup
+// that does not finish in time returns a Temporary Error: the run is not
+// dispatched, and the caller retries. The provider is consulted only when a
+// requirement needs it.
 // Requirements.Isolation is not read here: it is admitted by
 // AgentProviderClass.CheckIsolation.
 func CheckLifecycle(ctx context.Context, class *aeiv1.AgentProviderClass, launcher aei.Launcher, req aeiv1.Requirements) error {
@@ -166,7 +192,11 @@ func CheckLifecycle(ctx context.Context, class *aeiv1.AgentProviderClass, launch
 	if class != nil {
 		name, provider = class.Name, class.Spec.Provider
 	}
-	lc, known, lookupErr := EffectiveLifecycle(ctx, class, launcher)
+	lc, known, temporary, lookupErr := EffectiveLifecycle(ctx, class, launcher)
+	if temporary {
+		return &Error{Temporary: true, msg: fmt.Sprintf(
+			"run requirements cannot be checked yet: the runtime lifecycle of provider %q of class %q is not known: %v", provider, name, lookupErr)}
+	}
 	unknown := fmt.Sprintf("provider %q of class %q does not declare its runtime lifecycle", provider, name)
 	if lookupErr != nil {
 		unknown = fmt.Sprintf("the runtime lifecycle of provider %q of class %q is unknown: %v", provider, name, lookupErr)

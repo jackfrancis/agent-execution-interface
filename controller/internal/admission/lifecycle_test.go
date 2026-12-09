@@ -3,6 +3,7 @@ package admission
 import (
 	"context"
 	"errors"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -129,34 +130,104 @@ func namedClass(name string) *aeiv1.AgentProviderClass {
 	return c
 }
 
-// TestLifecycleLookupIsBounded: a provider whose Lifecycle blocks makes its
-// lifecycle unknown after LookupTimeout, so a requirement fails closed instead of
-// holding the caller; once its class's permits are held by stuck calls, further
-// lookups for it fail at once; and other classes are unaffected.
-func TestLifecycleLookupIsBounded(t *testing.T) {
+// counting is a healthy provider whose Lifecycle waits for gate, counting calls.
+type counting struct {
+	undeclared
+	gate  chan struct{}
+	calls *atomic.Int32
+}
+
+func (c counting) Lifecycle() aei.Lifecycle { c.calls.Add(1); <-c.gate; return aei.Lifecycle{} }
+
+func temporary(err error) bool {
+	var ae *Error
+	return errors.As(err, &ae) && ae.Temporary
+}
+
+// TestOverlappingLookupsShareOneCall: concurrent admissions for one healthy class
+// all succeed, sharing a single Lifecycle call rather than racing for slots.
+func TestOverlappingLookupsShareOneCall(t *testing.T) {
+	defer func(d time.Duration) { LookupTimeout = d }(LookupTimeout)
+	LookupTimeout = 5 * time.Second
+
+	p := counting{gate: make(chan struct{}), calls: new(atomic.Int32)}
+	const n = 5
+	errs := make(chan error, n)
+	for i := 0; i < n; i++ {
+		go func() {
+			errs <- CheckLifecycle(context.Background(), namedClass("overlap-class"), p, aeiv1.Requirements{RuntimeLifecycle: "perRun"})
+		}()
+	}
+	time.Sleep(100 * time.Millisecond) // let every admission join the call in flight
+	close(p.gate)
+	for i := 0; i < n; i++ {
+		if err := <-errs; err != nil {
+			t.Fatalf("overlapping admission %d rejected on a healthy provider: %v", i, err)
+		}
+	}
+	if got := p.calls.Load(); got != 1 {
+		t.Fatalf("Lifecycle called %d times for %d overlapping admissions, want 1", got, n)
+	}
+}
+
+// TestStuckLookupIsTemporaryAndBounded: a provider whose Lifecycle blocks makes the
+// requirement temporarily uncheckable, never satisfied. Later admissions wait
+// only until the stuck call's own deadline, which has passed, and start no new
+// call; other classes are unaffected.
+func TestStuckLookupIsTemporaryAndBounded(t *testing.T) {
 	defer func(d time.Duration) { LookupTimeout = d }(LookupTimeout)
 	LookupTimeout = 50 * time.Millisecond
 
-	stuck := blocking{release: make(chan struct{})}
-	defer close(stuck.release)
+	stuck := counting{gate: make(chan struct{}), calls: new(atomic.Int32)}
+	defer close(stuck.gate)
 	req := aeiv1.Requirements{RuntimeLifecycle: "perRun"}
-	for i := 0; i < lookupsPerClass+2; i++ {
+	if err := CheckLifecycle(context.Background(), namedClass("stuck-class"), stuck, req); !temporary(err) {
+		t.Fatalf("first lookup: CheckLifecycle = %v, want a temporary error", err)
+	}
+	for i := 0; i < 3; i++ {
 		start := time.Now()
-		err := CheckLifecycle(context.Background(), namedClass("stuck-class"), stuck, req)
-		var ae *Error
-		if !errors.As(err, &ae) || ae.Reason != ReasonRuntimeLifecycleNotSatisfied {
-			t.Fatalf("lookup %d: CheckLifecycle = %v, want RuntimeLifecycleNotSatisfied", i, err)
+		if err := CheckLifecycle(context.Background(), namedClass("stuck-class"), stuck, req); !temporary(err) {
+			t.Fatalf("lookup %d: CheckLifecycle = %v, want a temporary error", i, err)
 		}
-		if took := time.Since(start); took > LookupTimeout+time.Second {
-			t.Fatalf("lookup %d held the caller for %s", i, took)
+		if took := time.Since(start); took >= LookupTimeout {
+			t.Fatalf("lookup %d waited %s on a call already past its deadline", i, took)
 		}
+	}
+	if got := stuck.calls.Load(); got != 1 {
+		t.Fatalf("Lifecycle called %d times on a stuck provider, want 1", got)
 	}
 	if err := CheckLifecycle(context.Background(), namedClass("healthy-class"), perRun, req); err != nil {
 		t.Fatalf("a stuck provider in another class blocked this one: %v", err)
 	}
-	// No requirement never consults the provider, so it is not held either.
+	// No requirement never consults the provider.
 	if err := CheckLifecycle(context.Background(), namedClass("stuck-class"), stuck, aeiv1.Requirements{RuntimeLifecycle: "any"}); err != nil {
 		t.Fatalf("no requirement on a stuck provider: %v", err)
+	}
+}
+
+// TestReplacedClassGetsFreshLookup: a class recreated (new UID) or edited (new
+// generation) under the same name is not held up by a call stuck on the launcher
+// built from its previous revision.
+func TestReplacedClassGetsFreshLookup(t *testing.T) {
+	defer func(d time.Duration) { LookupTimeout = d }(LookupTimeout)
+	LookupTimeout = 50 * time.Millisecond
+
+	stuck := counting{gate: make(chan struct{}), calls: new(atomic.Int32)}
+	defer close(stuck.gate)
+	req := aeiv1.Requirements{RuntimeLifecycle: "perRun"}
+	old := namedClass("replaced-class")
+	old.UID, old.Generation = "uid-1", 1
+	if err := CheckLifecycle(context.Background(), old, stuck, req); !temporary(err) {
+		t.Fatalf("stuck revision: CheckLifecycle = %v, want a temporary error", err)
+	}
+	edited := old.DeepCopy()
+	edited.Generation = 2
+	recreated := old.DeepCopy()
+	recreated.UID = "uid-2"
+	for _, c := range []*aeiv1.AgentProviderClass{edited, recreated} {
+		if err := CheckLifecycle(context.Background(), c, perRun, req); err != nil {
+			t.Fatalf("class %s generation %d: %v, want admitted by its own launcher", c.UID, c.Generation, err)
+		}
 	}
 }
 
@@ -166,17 +237,18 @@ func TestLifecycleLookupHonorsContext(t *testing.T) {
 	defer close(stuck.release)
 	ctx, cancel := context.WithCancel(context.Background())
 	cancel()
-	if err := CheckLifecycle(ctx, namedClass("cancelled-class"), stuck, aeiv1.Requirements{StatePersistence: "none"}); err == nil {
-		t.Fatal("admitted with a cancelled lookup")
+	if err := CheckLifecycle(ctx, namedClass("cancelled-class"), stuck, aeiv1.Requirements{StatePersistence: "none"}); !temporary(err) {
+		t.Fatalf("CheckLifecycle = %v, want a temporary error", err)
 	}
 }
 
 // TestLifecycleLookupContainsPanic: a provider that panics in Lifecycle fails the
-// requirement closed rather than crashing the caller.
+// requirement closed, as a mismatch rather than a temporary error, instead of
+// crashing the caller.
 func TestLifecycleLookupContainsPanic(t *testing.T) {
 	err := CheckLifecycle(context.Background(), namedClass("panic-class"), panicking{}, aeiv1.Requirements{RuntimeLifecycle: "perRun"})
 	var ae *Error
-	if !errors.As(err, &ae) || ae.Reason != ReasonRuntimeLifecycleNotSatisfied {
-		t.Fatalf("CheckLifecycle = %v, want RuntimeLifecycleNotSatisfied", err)
+	if !errors.As(err, &ae) || ae.Reason != ReasonRuntimeLifecycleNotSatisfied || ae.Temporary {
+		t.Fatalf("CheckLifecycle = %v, want a permanent RuntimeLifecycleNotSatisfied", err)
 	}
 }

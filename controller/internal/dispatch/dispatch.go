@@ -231,8 +231,20 @@ func (h *Handler) dispatch(w http.ResponseWriter, r *http.Request) {
 	if err := admission.CheckLifecycle(r.Context(), class, launcher, requirements); err != nil {
 		code := http.StatusUnprocessableEntity
 		var ae *admission.Error
-		if errors.As(err, &ae) && ae.Reason == admission.ReasonInvalidRequirements {
-			code = http.StatusBadRequest
+		if errors.As(err, &ae) {
+			switch {
+			case ae.Temporary:
+				// The provider's lifecycle is not known yet: nothing was started, and
+				// the caller may retry, as for any other transient refusal.
+				if timedOut(w, r) {
+					return
+				}
+				w.Header().Set("Retry-After", overloadRetryAfter)
+				http.Error(w, err.Error(), http.StatusServiceUnavailable)
+				return
+			case ae.Reason == admission.ReasonInvalidRequirements:
+				code = http.StatusBadRequest
+			}
 		}
 		http.Error(w, err.Error(), code)
 		return

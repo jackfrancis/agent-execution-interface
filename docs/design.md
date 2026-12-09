@@ -335,8 +335,10 @@ checkpoint and nothing carried into another run; it is not a promise of teardown
 at completion (a per-run pod or Sandbox can outlive its completion callback until
 its container exits or it is reaped, unseen by other runs). A class's `DURABLE`, `MULTIPLEXED` and `SNAPSHOT`
 capabilities can only add to that declaration, never remove from it. A provider
-that declares nothing, or whose declaration cannot be read within a short bound,
-cannot satisfy `perRun` or `statePersistence: none`. An
+that declares nothing cannot satisfy `perRun` or `statePersistence: none`. A
+declaration that cannot be read within a short bound is not a mismatch: the run
+is not dispatched, and is retried (the `AgentRun` is requeued; the data plane
+answers a retryable `503`). An
 omitted requirement states none. Both ingresses (the `AgentRun` reconciler and the
 data-plane dispatch) check this before anything is dispatched; a rejected
 `AgentRun` fails with reason `RuntimeLifecycleNotSatisfied`,

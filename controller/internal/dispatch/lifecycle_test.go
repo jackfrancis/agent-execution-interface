@@ -5,6 +5,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"testing"
+	"time"
 
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/runtime"
@@ -13,6 +14,7 @@ import (
 	"github.com/jackfrancis/agent-execution-interface/aei"
 	"github.com/jackfrancis/agent-execution-interface/control"
 	aeiv1 "github.com/jackfrancis/agent-execution-interface/controller/api/v1alpha1"
+	"github.com/jackfrancis/agent-execution-interface/controller/internal/admission"
 )
 
 // lifecycleLauncher is a capturing provider that declares a lifecycle.
@@ -31,7 +33,23 @@ var (
 	undeclaredLauncher = &specCapture{specs: make(chan aei.RunSpec, 8)}
 )
 
+// gatedLifecycle is a provider whose Lifecycle waits for gate before declaring a
+// per-run runtime: slow while the gate is shut, stuck if it never opens.
+type gatedLifecycle struct {
+	*specCapture
+	gate chan struct{}
+}
+
+func (g gatedLifecycle) Lifecycle() aei.Lifecycle { <-g.gate; return aei.Lifecycle{} }
+
+var (
+	slowLauncher  = gatedLifecycle{&specCapture{specs: make(chan aei.RunSpec, 8)}, make(chan struct{})}
+	stuckLauncher = gatedLifecycle{&specCapture{specs: make(chan aei.RunSpec, 8)}, make(chan struct{})}
+)
+
 func init() {
+	aei.Register("test-slow", func(aei.Config) (aei.Launcher, error) { return slowLauncher, nil })
+	aei.Register("test-stuck", func(aei.Config) (aei.Launcher, error) { return stuckLauncher, nil })
 	aei.Register("test-durable", func(aei.Config) (aei.Launcher, error) { return durableLauncher, nil })
 	aei.Register("test-perrun", func(aei.Config) (aei.Launcher, error) { return perRunLauncher, nil })
 	aei.Register("test-undeclared", func(aei.Config) (aei.Launcher, error) { return undeclaredLauncher, nil })
@@ -48,13 +66,13 @@ func newLifecycleServer(t *testing.T, provider string, caps ...string) *httptest
 	app := &aeiv1.AgentApp{
 		ObjectMeta: metav1.ObjectMeta{Name: "pyfer", Namespace: "team"},
 		Spec: aeiv1.AgentAppSpec{
-			ProviderClassName: "lifecycle",
+			ProviderClassName: "lifecycle-" + provider,
 			Dispatchers:       []string{"pyfer"},
 			Identity:          aeiv1.AgentAppIdentity{Audience: "pyfer-agent"},
 		},
 	}
 	class := &aeiv1.AgentProviderClass{
-		ObjectMeta: metav1.ObjectMeta{Name: "lifecycle"},
+		ObjectMeta: metav1.ObjectMeta{Name: "lifecycle-" + provider}, // per provider: lookup state is per class
 		Spec: aeiv1.AgentProviderClassSpec{
 			Provider:       provider,
 			Capabilities:   caps,
@@ -208,3 +226,43 @@ func TestDispatchAdmitsSatisfiedRequirements(t *testing.T) {
 		})
 	}
 }
+
+// TestDispatchOverlappingRequestsOnHealthyProvider: overlapping dispatches to one
+// class whose provider answers slowly are all admitted.
+func TestDispatchOverlappingRequestsOnHealthyProvider(t *testing.T) {
+	slowLauncher.gate = make(chan struct{}) // fresh per run, so the test repeats
+	srv := newLifecycleServer(t, "test-slow")
+	const n = 3
+	codes := make(chan int, n)
+	for i := 0; i < n; i++ {
+		go func() { codes <- dispatchWith(t, srv, aeiv1.Requirements{RuntimeLifecycle: "perRun"}) }()
+	}
+	time.Sleep(100 * time.Millisecond) // all three are waiting on the lookup
+	close(slowLauncher.gate)
+	for i := 0; i < n; i++ {
+		if code := <-codes; code != http.StatusAccepted {
+			t.Fatalf("overlapping dispatch %d: status = %d, want 202", i, code)
+		}
+		<-slowLauncher.specs
+	}
+}
+
+// TestDispatchStuckLifecycleIsRetryable: a provider whose lifecycle cannot be read
+// in time gets a retryable 503 — nothing was started — not a 422 policy refusal.
+func TestDispatchStuckLifecycleIsRetryable(t *testing.T) {
+	defer func(d time.Duration) { admission.LookupTimeout = d }(admission.LookupTimeout)
+	admission.LookupTimeout = 50 * time.Millisecond
+
+	srv := newLifecycleServer(t, "test-stuck")
+	resp := do(t, http.MethodPost, srv.URL+"/aei/v1alpha1/dispatch", "pyfer", dispatchRequest{
+		App: "pyfer", TaskRef: "item://1", TimeoutSeconds: 30,
+		Requirements: dispatchRequirements{StatePersistence: ptr("none")},
+	})
+	defer resp.Body.Close()
+	if resp.StatusCode != http.StatusServiceUnavailable || resp.Header.Get("Retry-After") == "" {
+		t.Fatalf("status = %d, Retry-After = %q; want 503 with Retry-After", resp.StatusCode, resp.Header.Get("Retry-After"))
+	}
+	drained(t, stuckLauncher.specCapture)
+}
+
+func ptr(s string) *string { return &s }
