@@ -18,6 +18,7 @@ import (
 	"github.com/jackfrancis/agent-execution-interface/control"
 	aeiv1 "github.com/jackfrancis/agent-execution-interface/controller/api/v1alpha1"
 	"github.com/jackfrancis/agent-execution-interface/controller/internal/classpolicy"
+	"github.com/jackfrancis/agent-execution-interface/controller/internal/launchercache"
 )
 
 // countingLauncher counts launches and reports place's placement for a run.
@@ -54,7 +55,8 @@ func reconcileLifecycleRun(t *testing.T, class *aeiv1.AgentProviderClass, l *cou
 	c := fake.NewClientBuilder().WithScheme(scheme).WithStatusSubresource(&aeiv1.AgentRun{}).WithObjects(class, run).Build()
 	r := &AgentRunReconciler{
 		Client: c, Scheme: scheme, Plane: control.New(control.Config{Secret: []byte("test-key")}),
-		inflight: map[types.UID]bool{}, launchers: map[string]aei.Launcher{class.Name: l},
+		inflight:  map[types.UID]bool{},
+		launchers: launchercache.New(func(*aeiv1.AgentProviderClass) (aei.Launcher, error) { return l, nil }),
 	}
 	key := types.NamespacedName{Name: run.Name, Namespace: run.Namespace}
 	if _, err := r.Reconcile(context.Background(), ctrl.Request{NamespacedName: key}); err != nil {

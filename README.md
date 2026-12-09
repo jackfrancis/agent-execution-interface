@@ -95,9 +95,9 @@ make public-key KUBECONFIG=/path/to/kubeconfig
 - To reserve nodes for agent runs, taint them and pass the taint as
   `RUNTIME_TOLERATIONS=key=value:NoSchedule` (the class's `tolerations` parameter):
   every isolated run's pod then tolerates it, and pods without the toleration stay
-  off those nodes. It is kept across re-applies like `ISOLATION_CLASS`. After
-  changing it on a running install, restart the controller, which reads a class
-  when it first uses it.
+  off those nodes. It is kept across re-applies like `ISOLATION_CLASS`. A change
+  to a class on a running install applies to runs dispatched after it, with no
+  controller restart; runs already started keep the settings they started with.
 - Every run's pod meets the Kubernetes Pod Security `restricted` profile: it runs as
   UID/GID 65532 (the class's `runAsUser` parameter, `RUNTIME_RUN_AS_USER`; never
   root), with the runtime's default seccomp profile, no privilege escalation, no

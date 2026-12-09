@@ -24,6 +24,7 @@ import (
 	aeiv1 "github.com/jackfrancis/agent-execution-interface/controller/api/v1alpha1"
 	"github.com/jackfrancis/agent-execution-interface/controller/internal/classpolicy"
 	"github.com/jackfrancis/agent-execution-interface/controller/internal/identity"
+	"github.com/jackfrancis/agent-execution-interface/controller/internal/launchercache"
 )
 
 // +kubebuilder:rbac:groups=agents.x-k8s.io,resources=agentruns,verbs=get;list;watch;update;patch
@@ -42,7 +43,7 @@ type AgentRunReconciler struct {
 
 	mu        sync.Mutex
 	inflight  map[types.UID]bool
-	launchers map[string]aei.Launcher // resolved provider per class name
+	launchers *launchercache.Cache // resolved provider per class incarnation and spec
 }
 
 // Reconcile drives an AgentRun to a terminal phase: resolve its class, build the
@@ -90,13 +91,19 @@ func (r *AgentRunReconciler) Reconcile(ctx context.Context, req ctrl.Request) (c
 		}
 		return ctrl.Result{}, r.fail(ctx, &run, "IdentityNotAuthorized", err)
 	}
-	launcher, err := r.launcherFor(class)
+	launcher, built, err := r.launcherFor(class)
 	if err != nil {
 		return ctrl.Result{}, r.fail(ctx, &run, "ProviderBuildFailed", err)
 	}
 	if err := classpolicy.CheckPlacement(class, launcher, spec); err != nil {
 		ctrl.LoggerFrom(ctx).Error(err, "provider class placement refused", "namespace", run.Namespace)
 		return ctrl.Result{}, r.fail(ctx, &run, "PlacementNotPermitted", classpolicy.Tenant(err))
+	}
+	// Resolve the class again before dispatching: one deleted, recreated or edited
+	// since the checks above must not run with the settings it had then. Requeue,
+	// so the next reconcile admits the run against the class as it is now.
+	if fresh, err := r.resolveClass(ctx, run.Spec.ProviderClassName); err != nil || !built.Matches(fresh) {
+		return ctrl.Result{}, launchercache.ErrClassChanged
 	}
 
 	run.Status.Phase = aeiv1.PhaseRunning
@@ -169,19 +176,17 @@ func (r *AgentRunReconciler) resolveClass(ctx context.Context, name string) (*ae
 	return nil, fmt.Errorf("no providerClassName set and no default AgentProviderClass")
 }
 
-// launcherFor builds (and caches) the provider bound to a class.
-func (r *AgentRunReconciler) launcherFor(class *aeiv1.AgentProviderClass) (aei.Launcher, error) {
+// launcherFor returns the provider built from this exact class (its UID and spec,
+// so an edited or recreated class gets a new one) and the fingerprint it was
+// built from.
+func (r *AgentRunReconciler) launcherFor(class *aeiv1.AgentProviderClass) (aei.Launcher, launchercache.Fingerprint, error) {
 	r.mu.Lock()
-	defer r.mu.Unlock()
-	if l, ok := r.launchers[class.Name]; ok {
-		return l, nil
+	if r.launchers == nil {
+		r.launchers = launchercache.New(nil)
 	}
-	l, err := aei.Build(class.Spec.Provider, aei.Config{Params: class.Spec.Parameters})
-	if err != nil {
-		return nil, err
-	}
-	r.launchers[class.Name] = l
-	return l, nil
+	c := r.launchers
+	r.mu.Unlock()
+	return c.Get(class)
 }
 
 func (r *AgentRunReconciler) fail(ctx context.Context, run *aeiv1.AgentRun, reason string, cause error) error {
@@ -215,7 +220,7 @@ func (r *AgentRunReconciler) SetupWithManager(mgr ctrl.Manager) error {
 		r.inflight = map[types.UID]bool{}
 	}
 	if r.launchers == nil {
-		r.launchers = map[string]aei.Launcher{}
+		r.launchers = launchercache.New(nil)
 	}
 	return ctrl.NewControllerManagedBy(mgr).For(&aeiv1.AgentRun{}).Named("agentrun").Complete(r)
 }

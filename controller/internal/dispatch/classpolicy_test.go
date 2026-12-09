@@ -18,6 +18,7 @@ import (
 	"github.com/jackfrancis/agent-execution-interface/control"
 	aeiv1 "github.com/jackfrancis/agent-execution-interface/controller/api/v1alpha1"
 	"github.com/jackfrancis/agent-execution-interface/controller/internal/classpolicy"
+	"github.com/jackfrancis/agent-execution-interface/controller/internal/launchercache"
 )
 
 // placingLauncher counts launches and reports the placement place gives for a run,
@@ -56,7 +57,7 @@ func lifecycleServer(t *testing.T, app string, class *aeiv1.AgentProviderClass, 
 	c := fake.NewClientBuilder().WithScheme(scheme).WithObjects(a, class).Build()
 	plane := control.New(control.Config{Secret: []byte("k")})
 	h := NewHandler(plane, echoAuth{namespace: "team"}, c)
-	h.launchers[class.Name] = cachedLauncher{launcher: l, driver: class.Spec.Provider}
+	h.launchers = launchercache.New(func(*aeiv1.AgentProviderClass) (aei.Launcher, error) { return l, nil })
 	mux := http.NewServeMux()
 	plane.RegisterRoutes(mux)
 	h.RegisterRoutes(mux)
