@@ -60,3 +60,47 @@ func TestSessionScopeEmptySession(t *testing.T) {
 		t.Fatalf("scope = %q, want empty for a session-less run", got)
 	}
 }
+
+// TestWorkingSetScopeBindsAuthority: the working-set scope adds the run's
+// audience and canonical scope set to the owner and session, so a turn with less
+// (or different) authority never shares a set built under more.
+func TestWorkingSetScopeBindsAuthority(t *testing.T) {
+	base := aei.WorkingSetScope("team-a", "gofer", "alice", "aud", []string{"repo:read", "signals:read"}, "thread")
+	if base == "" || !strings.HasPrefix(base, "v1:") {
+		t.Fatalf("scope = %q", base)
+	}
+	if aei.WorkingSetScope("team-a", "gofer", "alice", "aud", []string{"signals:read", "repo:read", "repo:read"}, "thread") != base {
+		t.Fatal("scope order and duplicates must not change the working-set scope")
+	}
+	for name, other := range map[string]string{
+		"fewer scopes": aei.WorkingSetScope("team-a", "gofer", "alice", "aud", []string{"signals:read"}, "thread"),
+		"no scopes":    aei.WorkingSetScope("team-a", "gofer", "alice", "aud", nil, "thread"),
+		"audience":     aei.WorkingSetScope("team-a", "gofer", "alice", "aud2", []string{"repo:read", "signals:read"}, "thread"),
+		"subject":      aei.WorkingSetScope("team-a", "gofer", "bob", "aud", []string{"repo:read", "signals:read"}, "thread"),
+		"app":          aei.WorkingSetScope("team-a", "scout", "alice", "aud", []string{"repo:read", "signals:read"}, "thread"),
+		"namespace":    aei.WorkingSetScope("team-b", "gofer", "alice", "aud", []string{"repo:read", "signals:read"}, "thread"),
+		"session":      aei.WorkingSetScope("team-a", "gofer", "alice", "aud", []string{"repo:read", "signals:read"}, "thread-2"),
+		"owner scope":  aei.SessionScope("team-a", "gofer", "alice", "thread"),
+		"scope shift":  aei.WorkingSetScope("team-a", "gofer", "alice", "aud", []string{"repo:readsignals:read"}, "thread"),
+	} {
+		if other == base {
+			t.Errorf("a different %s shares the working-set scope", name)
+		}
+	}
+	if aei.WorkingSetScope("team-a", "gofer", "alice", "aud", nil, "") != "" {
+		t.Fatal("a session-less run has no working-set scope")
+	}
+}
+
+// TestValidateSession: sessions up to MaxSessionLength bytes are admitted.
+func TestValidateSession(t *testing.T) {
+	if err := aei.ValidateSession(strings.Repeat("s", aei.MaxSessionLength)); err != nil {
+		t.Fatalf("max-length session refused: %v", err)
+	}
+	if err := aei.ValidateSession(""); err != nil {
+		t.Fatalf("empty session refused: %v", err)
+	}
+	if aei.ValidateSession(strings.Repeat("s", aei.MaxSessionLength+1)) == nil {
+		t.Fatal("oversized session admitted")
+	}
+}

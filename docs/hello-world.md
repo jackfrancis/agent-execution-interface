@@ -270,12 +270,14 @@ derive the new router name before upgrading:
    `aei-runtime`). For `actorHost`, scope only the expanded first DNS label and
    preserve its remaining suffix; for `actor`, scope the expanded actor label.
 2. Hash the bytes `namespace + NUL + template`, then append `NUL + raw app` if
-   `template` contains `{app}`, then `NUL + session scope` if it contains
-   `{session}`. The session scope is empty for a session-less run; otherwise it
-   is `aei.SessionScope(namespace, app, subject, session)`, which binds the
-   session to its owner (docs/runtime-abi.md §1.5). The full `actorHost` template **including its suffix** is the
-   hash input, not just its first label. Encode the first 12 SHA-256 bytes as
-   24 lowercase hex characters.
+   `template` contains `{app}`. If `template` contains `{session}`: for a
+   session-less run append a single `NUL`; for a run with a session, prepend
+   the bytes `0x01 + "aei-owner-session-v1" + NUL` to the whole input and
+   append `NUL + aei.SessionScope(namespace, app, subject, session)`, which
+   binds the session to its owner (docs/runtime-abi.md §1.5). The full
+   `actorHost` template **including its suffix** is the hash input, not just
+   its first label. Encode the first 12 SHA-256 bytes as 24 lowercase hex
+   characters.
 3. Sanitize `<namespace>-<expanded first label>`: lowercase, replace runs of
    non-`[a-z0-9-]` with `-`, trim outer hyphens, truncate to 63 characters and
    trim again. If empty use `aei-runtime`; if longer than 38, truncate to 38
@@ -284,13 +286,17 @@ derive the new router name before upgrading:
 
 **Per-session actor migration.** A `{session}` actor name is now keyed by the
 session's owner (namespace, app and delegated subject), so each existing
-per-session actor of a namespaced run gets a new name and starts cold on its
-next turn; session-less runs keep their names. Retire the old per-session
-actors once their runs finish.
+per-session actor of a run with a session gets a new name and starts cold on
+its next turn; session-less runs keep their names. The new names use a
+distinct hash input, so none can equal a pre-upgrade name and reuse its
+snapshot. Retire the old per-session actors once their runs finish.
 
 Runs with no namespace (direct `control.Plane` callers) retain their old actor
-names; namespaced `AgentRun`s and `AgentApp`s do not silently fall back to a
-cross-tenant legacy actor.
+names, except that a run with a session under a `{session}` template gets the
+owner-scoped name above (steps 2 and 3 with an empty namespace). Apart from
+that, namespace-free routing pools by template alone, so use it only within a
+single trust domain. Namespaced `AgentRun`s and `AgentApp`s do not silently
+fall back to a cross-tenant legacy actor.
 
 An empty app image means "use the standing actor as provisioned" rather than
 asserting an image digest. This also permits another app in the same namespace

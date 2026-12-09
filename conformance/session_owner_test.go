@@ -2,6 +2,7 @@ package conformance
 
 import (
 	"context"
+	"fmt"
 	"net/http/httptest"
 	"strings"
 	"testing"
@@ -39,21 +40,27 @@ func (c *capturingPull) PullsCredential() bool { return true }
 // TestSessionWorkingSetBoundToOwner runs the whole path: the control plane mints
 // tickets for runs that share one session key, the runtime redeems each at the
 // real /redeem, and the working-set cache serves a warm set only to the owner
-// that built it. A different subject, app or namespace reusing the key rebuilds
-// its own set; the same owner's next turn is warm.
+// that built it, with the same authority. A different subject, app or namespace
+// reusing the key — or the same owner without the scopes the set was built
+// under — rebuilds its own set; the same owner's next turn is warm.
 func TestSessionWorkingSetBoundToOwner(t *testing.T) {
 	plane := control.New(control.Config{Secret: []byte(strings.Repeat("test-key-", 4))})
 	srv := httptest.NewServer(plane.Handler())
 	defer srv.Close()
 	launcher := &capturingPull{controlURL: srv.URL + "/aei/v1alpha1", sent: make(chan map[string]string, 1)}
 
-	const session = "conformance-shared-session"
-	type origin struct{ ns, app, sub string }
+	// Unique per invocation: the runtime cache is process-global, so a repeated
+	// run (-count=N) must not find an earlier invocation's warm entries.
+	session := fmt.Sprintf("conformance-shared-session-%d", time.Now().UnixNano())
+	type origin struct {
+		ns, app, sub string
+		scopes       []string
+	}
 	turn := func(o origin) (string, bool) {
 		t.Helper()
 		if _, err := plane.Submit(context.Background(), launcher, aei.RunSpec{
 			AppNamespace: o.ns, App: o.app, Session: session, Deadline: 2 * time.Second,
-			Identity: aei.IdentityRequest{Subject: o.sub, Audience: "aud"},
+			Identity: aei.IdentityRequest{Subject: o.sub, Audience: "aud", Scopes: o.scopes},
 		}); err != nil {
 			t.Fatal(err)
 		}
@@ -63,7 +70,10 @@ func TestSessionWorkingSetBoundToOwner(t *testing.T) {
 		case <-time.After(2 * time.Second):
 			t.Fatal("run was not dispatched")
 		}
-		rt, err := aeiruntime.Load(context.Background(), func(string) string { return "" }, md)
+		// The runtime's trusted environment names the broker, as a standing
+		// actor's does; only then may an attested scope key the shared cache.
+		env := map[string]string{aeiruntime.EnvControlURL: launcher.controlURL}
+		rt, err := aeiruntime.Load(context.Background(), func(k string) string { return env[k] }, md)
 		if err != nil {
 			t.Fatalf("Load: %v", err)
 		}
@@ -77,15 +87,16 @@ func TestSessionWorkingSetBoundToOwner(t *testing.T) {
 		return v, s.Warm()
 	}
 
-	alice := origin{"team-a", "gofer", "alice"}
+	alice := origin{"team-a", "gofer", "alice", []string{"repo:read"}}
 	if v, warm := turn(alice); warm || v != "private-to-team-a/gofer/alice" {
 		t.Fatalf("alice turn 1 = %q warm=%v", v, warm)
 	}
 	for _, o := range []origin{
-		{"team-a", "gofer", "bob"},
-		{"team-a", "gofer", ""},
-		{"team-a", "scout", "alice"},
-		{"team-b", "gofer", "alice"},
+		{"team-a", "gofer", "bob", alice.scopes},
+		{"team-a", "gofer", "", alice.scopes},
+		{"team-a", "scout", "alice", alice.scopes},
+		{"team-b", "gofer", "alice", alice.scopes},
+		{"team-a", "gofer", "alice", nil}, // same owner, without the delegated permission
 	} {
 		want := "private-to-" + o.ns + "/" + o.app + "/" + o.sub
 		if v, warm := turn(o); warm || v != want {

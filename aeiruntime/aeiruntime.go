@@ -166,10 +166,12 @@ type Runtime struct {
 	// retries by the run deadline (oneShotReportPlan).
 	oneShot bool
 
-	// sessionScope keys this run's session working set (session.go): the
-	// broker-attested owner-bound scope when the ticket attests this run's
-	// session, else a scope private to this Runtime.
+	// sessionScope and sessionStore locate this run's session working set
+	// (session.go): the trusted broker's attested scope in the process-global
+	// store when the ticket attests this run's session, else a store private to
+	// this Runtime. Both are unset for a session-less run.
 	sessionScope string
+	sessionStore *sessionStore
 
 	// model is the app's model share for the SDK's own completion report, set by
 	// SetModelTiming from any goroutine and read by runTask once fn returns.
@@ -191,7 +193,27 @@ type modelTiming struct {
 // caller always holds a live credential and never sees the pull/push distinction.
 // metadata is nil for a workload substrate (env transport) and the A2A message
 // metadata for a durable one.
+//
+// A session's working set is shared with other runs in the process only when the
+// ticket was redeemed at the broker the process environment names (getenv), so
+// task metadata that selects another broker cannot place entries in, or read
+// them from, the shared cache.
 func Load(ctx context.Context, getenv func(string) string, metadata map[string]string) (*Runtime, error) {
+	return load(ctx, getenv, metadata, envBroker(getenv))
+}
+
+// envBroker is the broker URL the trusted process environment names: its
+// AEI_BROKER_URL, else its AEI_CONTROL_URL ("" if neither is set).
+func envBroker(getenv func(string) string) string {
+	if b := strings.TrimRight(getenv(EnvBrokerURL), "/"); b != "" {
+		return b
+	}
+	return strings.TrimRight(getenv(EnvControlURL), "/")
+}
+
+// load is Load with the trusted broker given explicitly: the broker whose
+// attestation may key the process-global session cache ("" trusts none).
+func load(ctx context.Context, getenv func(string) string, metadata map[string]string, trustedBroker string) (*Runtime, error) {
 	get := func(key string) string {
 		if metadata != nil {
 			if v, ok := metadata[key]; ok && v != "" {
@@ -255,14 +277,18 @@ func Load(ctx context.Context, getenv func(string) string, metadata map[string]s
 		}
 		rt.cred = c.Value
 		rt.ticketRunID, rt.ticketActorHost = c.RunID, c.ActorHost
-		// Share the session's working set across runs only under the owner the
-		// trusted broker attests for exactly this session.
-		if rt.spec.Session != "" && c.Session == rt.spec.Session && c.SessionScope != "" {
-			rt.sessionScope = "owner:" + c.SessionScope
+		// Share the session's working set across runs only under the scope a
+		// trusted broker attests for exactly this session. The broker is part of
+		// the key, so one process serving several brokers never mixes them.
+		if rt.spec.Session != "" && trustedBroker != "" && brokerURL == trustedBroker &&
+			c.Session == rt.spec.Session && c.SessionScope != "" {
+			rt.sessionScope, rt.sessionStore = brokerURL+"\x00"+c.SessionScope, sessions
 		}
 	}
-	if rt.sessionScope == "" && rt.spec.Session != "" {
-		rt.sessionScope = privateSessionScope()
+	if rt.sessionStore == nil && rt.spec.Session != "" {
+		// Unattested: a store of this run's own, so calls within the run still share
+		// one build and the value is released with the Runtime.
+		rt.sessionScope, rt.sessionStore = "run", newSessionStore(1)
 	}
 	// The credential rides an Authorization header on every later call; one the
 	// client cannot send would make Complete retry a permanent failure.

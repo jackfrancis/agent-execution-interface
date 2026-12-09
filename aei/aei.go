@@ -102,10 +102,11 @@ type RunSpec struct {
 	// turns; a stateless provider (k8s-job, agent-sandbox) ignores it — each run gets a
 	// fresh workload that reconstructs the working set from the app's durable seed, so
 	// correctness never depends on it, only latency. Empty ⇒ an ordinary one-shot run.
-	// Carried as AEI_SESSION. The key is caller-chosen, so session state (a
-	// per-session actor, the runtime's working-set cache) is keyed by SessionScope —
-	// the session bound to its origin namespace, app and subject — never by the
-	// raw key, and runs share it only when dispatched as the same owner.
+	// Carried as AEI_SESSION, at most MaxSessionLength bytes. The key is
+	// caller-chosen, so session state is never keyed by the raw key: a per-session
+	// actor by SessionScope (the session bound to its origin namespace, app and
+	// subject), and the runtime's working-set cache by WorkingSetScope (owner plus
+	// the run's audience and scopes).
 	Session string
 }
 

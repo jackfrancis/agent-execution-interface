@@ -181,12 +181,13 @@ func optionsFromConfig(cfg aei.Config) Options {
 }
 
 // resolveActorHost builds the A2A actor host for one run. Namespaced runs get a
-// tenant-scoped first label even for a literal actorHost; namespace-free direct
-// runs keep the original host. A literal actor is shared only within one namespace.
+// tenant-scoped first label even for a literal actorHost, and so does any run
+// with a session under a {session} template; other namespace-free direct runs
+// keep the original host. A literal actor is shared only within one namespace.
 func (o Options) resolveActorHost(spec aei.RunSpec) string {
 	if o.ActorHost != "" {
 		host := expandTokens(o.ActorHost, spec)
-		if spec.AppNamespace == "" {
+		if !needsScopedLabel(o.ActorHost, spec) {
 			return host
 		}
 		label, suffix, hasSuffix := strings.Cut(host, ".")
@@ -212,11 +213,24 @@ func (o Options) resolveActor(spec aei.RunSpec) (actor, atespace string) {
 	if actor == "" {
 		actor = defaultActor
 	}
-	if spec.AppNamespace != "" {
+	if needsScopedLabel(template, spec) {
 		actor = scopedActorLabel(template, actor, spec)
 	}
 	return actor, o.Atespace
 }
+
+// needsScopedLabel reports whether a run's actor label carries the scoping hash:
+// every namespaced run, and any run with a session under a {session} template, so
+// a per-session actor is bound to its session's owner even for a namespace-free
+// direct run. Other namespace-free runs keep their unhashed legacy names; that
+// mode pools by template alone and is meant for a single trust domain.
+func needsScopedLabel(template string, spec aei.RunSpec) bool {
+	return spec.AppNamespace != "" || (spec.Session != "" && strings.Contains(template, sessionToken))
+}
+
+// ownerSessionKeyPrefix domain-separates owner-scoped per-session actor keys
+// from every key format used before them.
+const ownerSessionKeyPrefix = "\x01aei-owner-session-v1\x00"
 
 // scopedActorLabel gives namespaced runs distinct actors even when their app or
 // session values normalize to the same DNS label, and gives each session owner
@@ -228,11 +242,17 @@ func scopedActorLabel(template, expanded string, spec aei.RunSpec) string {
 		key += "\x00" + spec.App
 	}
 	if strings.Contains(template, sessionToken) {
-		// A session key is caller-chosen, so a per-session actor is keyed by the
-		// session's owner-bound scope (origin namespace, app and delegated subject),
-		// never the raw key: two principals that pick the same session get distinct
-		// actors. A session-less run keeps the shared-pool name.
-		key += "\x00" + spec.SessionScope()
+		if spec.Session == "" {
+			key += "\x00" // session-less: the unchanged shared-pool name
+		} else {
+			// A session key is caller-chosen, so a per-session actor is keyed by the
+			// session's owner-bound scope (origin namespace, app and delegated
+			// subject), never the raw key: two principals that pick the same session
+			// get distinct actors. The leading \x01 can never begin an older key
+			// (which began with a namespace), so no raw session string can make a
+			// new name equal a pre-upgrade one and reuse its snapshot.
+			key = ownerSessionKeyPrefix + key + "\x00" + spec.SessionScope()
+		}
 	}
 	sum := sha256.Sum256([]byte(key))
 	const suffixLen = 24 // 96-bit suffix; leave room for the readable DNS label

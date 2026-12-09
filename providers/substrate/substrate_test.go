@@ -12,7 +12,8 @@ import (
 )
 
 // TestResolveActorHost covers namespace-free direct runs, which keep the original
-// per-app, app-less, and literal-actor routing behavior.
+// per-app, app-less, and literal-actor routing behavior; a run with a session
+// under a {session} template gets an owner-scoped label (the hash suffix).
 func TestResolveActorHost(t *testing.T) {
 	const suffix = "aei.actors.resources.substrate.ate.dev" // defaultAtespace.defaultDNSSuffix
 
@@ -22,6 +23,8 @@ func TestResolveActorHost(t *testing.T) {
 		app     string
 		session string
 		want    string
+		// scoped: want is the readable label, followed by the owner-scoped hash.
+		scoped bool
 	}{
 		{
 			name:   "per-app template resolves to the app",
@@ -82,7 +85,8 @@ func TestResolveActorHost(t *testing.T) {
 			params:  map[string]string{"actor": "{app}-{session}"},
 			app:     "gofer",
 			session: "T123",
-			want:    "gofer-t123." + suffix,
+			want:    "gofer-t123",
+			scoped:  true,
 		},
 		{
 			name:    "per-session template, session-less run pools into the shared default",
@@ -95,19 +99,25 @@ func TestResolveActorHost(t *testing.T) {
 			name:    "session-only template targets the session actor",
 			params:  map[string]string{"actor": "{session}"},
 			session: "T123",
-			want:    "t123." + suffix,
+			want:    "t123",
+			scoped:  true,
 		},
 		{
 			name:    "session is sanitized to a DNS-1123 label",
 			params:  map[string]string{"actor": "{session}"},
 			session: "Thread #7",
-			want:    "thread-7." + suffix,
+			want:    "thread-7",
+			scoped:  true,
 		},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
 			opts := optionsFromConfig(aei.Config{Params: tc.params})
-			if got := opts.resolveActorHost(aei.RunSpec{App: tc.app, Session: tc.session}); got != tc.want {
+			spec := aei.RunSpec{App: tc.app, Session: tc.session}
+			if tc.scoped {
+				tc.want += "-" + ownerSessionDigest(tc.params["actor"], spec) + "." + suffix
+			}
+			if got := opts.resolveActorHost(spec); got != tc.want {
 				t.Errorf("resolveActorHost(app=%q) = %q, want %q", tc.app, got, tc.want)
 			}
 		})
@@ -312,12 +322,83 @@ func TestSessionActorBoundToOwner(t *testing.T) {
 	if perSession.resolveActorHost(noSession) != perSession.resolveActorHost(run("team-a", "gofer", "bob", "")) {
 		t.Fatal("session-less runs of one app must still pool")
 	}
-	sum := sha256.Sum256([]byte("team-a\x00{app}-{session}\x00gofer\x00" + alice.SessionScope()))
-	if actor, _ := perSession.resolveActor(alice); !strings.HasSuffix(actor, "-"+hex.EncodeToString(sum[:12])) {
+	if actor, _ := perSession.resolveActor(alice); !strings.HasSuffix(actor, "-"+ownerSessionDigest("{app}-{session}", alice)) {
 		t.Fatalf("actor %q does not use the documented owner-bound digest", actor)
 	}
 	literal := optionsFromConfig(aei.Config{Params: map[string]string{"actor": "aei-runtime"}})
 	if literal.resolveActorHost(alice) != literal.resolveActorHost(others["subject"]) {
 		t.Fatal("a literal actor still pools within its namespace (the runtime cache separates owners)")
+	}
+}
+
+// ownerSessionDigest is the documented hash suffix of an owner-scoped per-session
+// actor (docs/hello-world.md): SHA-256 of the domain prefix, namespace, template,
+// app (for an {app} template) and the session's owner-bound scope, first 12 bytes.
+func ownerSessionDigest(template string, spec aei.RunSpec) string {
+	key := "\x01aei-owner-session-v1\x00" + spec.AppNamespace + "\x00" + template
+	if strings.Contains(template, "{app}") {
+		key += "\x00" + spec.App
+	}
+	sum := sha256.Sum256([]byte(key + "\x00" + spec.SessionScope()))
+	return hex.EncodeToString(sum[:12])
+}
+
+// TestOwnerSessionNamesNeverMatchLegacy: before owner scoping, a namespaced
+// per-session actor hashed the raw session where the scope now goes. A raw
+// session chosen to equal a new scope must still produce a different name, so an
+// upgrade never reuses a pre-upgrade snapshot; session-less names are unchanged.
+func TestOwnerSessionNamesNeverMatchLegacy(t *testing.T) {
+	const template = "{app}-{session}"
+	legacy := func(spec aei.RunSpec) string {
+		sum := sha256.Sum256([]byte(spec.AppNamespace + "\x00" + template + "\x00" + spec.App + "\x00" + spec.Session))
+		name := sanitizeLabel(spec.AppNamespace + "-" + expandTokens(template, spec))
+		if len(name) > 38 {
+			name = strings.Trim(name[:38], "-")
+		}
+		return name + "-" + hex.EncodeToString(sum[:12])
+	}
+	opts := optionsFromConfig(aei.Config{Params: map[string]string{"actor": template}})
+	victim := aei.RunSpec{AppNamespace: "team-a", App: "a-very-long-application-name-for-truncation", Session: "thread",
+		Identity: aei.IdentityRequest{Subject: "alice"}}
+	crafted := victim
+	crafted.Session = victim.SessionScope() // an old-style raw session equal to the new scope
+	got, _ := opts.resolveActor(victim)
+	if got == legacy(crafted) {
+		t.Fatalf("owner-scoped name %q equals a legacy name", got)
+	}
+	sessionless := aei.RunSpec{AppNamespace: "team-a", App: "gofer"}
+	if got, _ := opts.resolveActor(sessionless); got != legacy(sessionless) {
+		t.Fatalf("session-less name changed: %q, legacy %q", got, legacy(sessionless))
+	}
+}
+
+// TestNamespaceFreeSessionActorBoundToOwner: a direct (namespace-free) run with a
+// session under a {session} template is still routed by its owner, so distinct
+// subjects or apps never receive tickets for one actor; namespace-free runs
+// without a session keep their legacy names.
+func TestNamespaceFreeSessionActorBoundToOwner(t *testing.T) {
+	alice := aei.RunSpec{App: "gofer", Session: "thread", Identity: aei.IdentityRequest{Subject: "alice"}}
+	bob := alice
+	bob.Identity.Subject = "bob"
+	scout := alice
+	scout.App = "scout"
+	for _, params := range []map[string]string{
+		{"actor": "{session}"},
+		{"actorHost": "{session}.pool.example.com"},
+		{"actorHost": "{session}"},
+	} {
+		l := New(nil, optionsFromConfig(aei.Config{Params: params}))
+		host := l.TicketActorHost(alice)
+		if host == l.TicketActorHost(bob) || host == l.TicketActorHost(scout) || host != l.TicketActorHost(alice) {
+			t.Errorf("%v: namespace-free session actors not bound to their owner: %q", params, host)
+		}
+		label, _, _ := strings.Cut(host, ".")
+		if errs := validation.IsDNS1123Label(label); len(errs) != 0 {
+			t.Errorf("%v: label %q is not a DNS label: %v", params, label, errs)
+		}
+	}
+	perApp := optionsFromConfig(aei.Config{Params: map[string]string{"actor": "{app}"}})
+	if got := perApp.resolveActorHost(alice); got != "gofer."+defaultAtespace+"."+defaultDNSSuffix {
+		t.Fatalf("namespace-free per-app actor changed: %q", got)
 	}
 }

@@ -7,7 +7,6 @@ import (
 	"os"
 	"strconv"
 	"sync"
-	"sync/atomic"
 )
 
 // This file is the runtime half of durable sessions (docs design sketch): a
@@ -23,13 +22,16 @@ import (
 //
 // Ownership: AEI_SESSION is chosen by whoever dispatches the run, so it names a
 // conversation, not an owner, and a standing actor may serve several principals.
-// The cache is therefore keyed by the session's owner-bound scope, which the
-// trusted broker attests when the runtime redeems its ticket: the run's verified
-// origin namespace, app and delegated subject plus its session. Runs share a warm
-// working set only when the platform dispatched them as the same owner and
-// session. A run whose ownership is not attested (a pushed credential, or a
-// broker that does not attest the session) gets a scope private to its Runtime:
-// Working may reuse the set within that run, but never across runs.
+// The cache is therefore keyed by the scope the trusted broker attests when the
+// runtime redeems its ticket — the run's verified origin namespace, app and
+// delegated subject, its credential audience and scopes, and its session — plus
+// that broker's identity. Runs share a warm working set only when the platform
+// dispatched them as the same owner, with the same authority, for the same
+// session. A run whose scope is not attested by a trusted broker (a pushed
+// credential, a broker chosen by task metadata, a broker that does not attest
+// the session, or a run with no verified owner) gets a store of its own: Working
+// may reuse the set within that run, but never across runs, and the set is
+// released with the run.
 
 // defaultSessionCacheMax bounds how many distinct sessions' working sets a standing
 // actor holds warm at once. It matters only for an actor shared across sessions (a
@@ -52,7 +54,7 @@ func sessionCacheMax() int {
 // Working.
 type Session struct {
 	key   string // AEI_SESSION, as the app sees it
-	scope string // cache key: the owner-bound scope (see the file comment)
+	scope string // cache key within store (see the file comment)
 	store *sessionStore
 	warm  bool
 }
@@ -60,17 +62,7 @@ type Session struct {
 // Session returns a handle to this run's session working set. An empty AEI_SESSION
 // (a one-shot run) yields a handle that never caches — Working always rebuilds.
 func (r *Runtime) Session() *Session {
-	return &Session{key: r.spec.Session, scope: r.sessionScope, store: sessions}
-}
-
-// privateScopeSeq numbers the scopes of runs whose session owner is not attested.
-// A counter never repeats within the process, so a private scope can never name
-// another run's working set.
-var privateScopeSeq atomic.Uint64
-
-// privateSessionScope returns a fresh cache scope no other run can share.
-func privateSessionScope() string {
-	return "run:" + strconv.FormatUint(privateScopeSeq.Add(1), 10)
+	return &Session{key: r.spec.Session, scope: r.sessionScope, store: r.sessionStore}
 }
 
 // Key returns the session id ("" for a one-shot run).
@@ -91,8 +83,8 @@ func (s *Session) Warm() bool { return s != nil && s.warm }
 // truth: rebuild MUST reconstruct it from durable inputs (the app's seed), because a
 // cold resume, an evicted entry, or a stateless substrate all call it.
 func Working[T any](ctx context.Context, s *Session, rebuild func(context.Context) (T, error)) (T, error) {
-	if s == nil || s.key == "" || s.scope == "" {
-		return rebuild(ctx) // one-shot, or no owner scope: no caching
+	if s == nil || s.key == "" || s.scope == "" || s.store == nil {
+		return rebuild(ctx) // one-shot, or no scope: no caching
 	}
 	v, err, warm := s.store.load(ctx, s.scope, func(ctx context.Context) (any, error) {
 		return rebuild(ctx)
