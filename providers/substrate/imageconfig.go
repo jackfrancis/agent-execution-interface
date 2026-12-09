@@ -2,8 +2,12 @@ package substrate
 
 import (
 	"context"
+	"crypto/sha256"
+	"crypto/sha512"
+	"encoding/hex"
 	"encoding/json"
 	"fmt"
+	"hash"
 	"io"
 	"net"
 	"net/http"
@@ -54,7 +58,11 @@ type registryEndpoint struct {
 // third-party dependency — the package stays net/http-only. Durable images are always
 // digest-pinned, so it resolves the manifest + config for a single digest, following
 // a Bearer-token challenge when the registry issues one (anonymous pulls from public
-// registries) and an image index down to this platform's manifest.
+// registries) and an image index down to this platform's manifest. Every document is
+// content-addressed: the top-level manifest or index, the platform manifest and the
+// config blob are each hashed, as the exact bytes the registry sent, against the digest
+// that named them before they are decoded, so neither the registry nor anything on the
+// path to it can change the command stamped for a digest-pinned image.
 type registryResolver struct {
 	hc             *http.Client
 	rewrites       map[string]registryEndpoint
@@ -226,17 +234,23 @@ func (r *registryResolver) checkRedirect(req *http.Request, via []*http.Request)
 }
 
 // resolve returns the image's Entrypoint ++ Cmd (the OCI process args), erroring if
-// the image declares neither (a durable actor needs a process command).
+// the image declares neither (a durable actor needs a process command). The ref must
+// be pinned to a sha256 or sha512 digest: a tag names mutable content that cannot be
+// verified, and the durable ActorTemplate rejects tags anyway, so a tag ref fails here
+// before any registry request.
 func (r *registryResolver) resolve(ctx context.Context, imageRef string) ([]string, error) {
 	registry, repo, id, err := parseImageRef(imageRef)
 	if err != nil {
 		return nil, err
 	}
+	if err := checkContentDigest(id); err != nil {
+		return nil, fmt.Errorf("image ref %q must be pinned to a verifiable digest: %w", imageRef, err)
+	}
 	host, scheme := r.endpoint(registry)
 	s := &regSession{r: r, host: host, scheme: scheme, repo: repo}
 
 	var man manifestDoc
-	if err := s.get(ctx, "/manifests/"+id, acceptManifests, &man); err != nil {
+	if err := s.get(ctx, "/manifests/", id, acceptManifests, &man); err != nil {
 		return nil, fmt.Errorf("fetch manifest %s: %w", imageRef, err)
 	}
 	// An index (multi-arch): pick this platform's manifest and fetch it.
@@ -248,8 +262,11 @@ func (r *registryResolver) resolve(ctx context.Context, imageRef string) ([]stri
 		if !validImageDigest(d) {
 			return nil, fmt.Errorf("image index %s has invalid manifest digest %q", imageRef, d)
 		}
+		if err := checkContentDigest(d); err != nil {
+			return nil, fmt.Errorf("image index %s manifest: %w", imageRef, err)
+		}
 		man = manifestDoc{}
-		if err := s.get(ctx, "/manifests/"+d, acceptManifests, &man); err != nil {
+		if err := s.get(ctx, "/manifests/", d, acceptManifests, &man); err != nil {
 			return nil, fmt.Errorf("fetch platform manifest %s: %w", imageRef, err)
 		}
 	}
@@ -259,8 +276,11 @@ func (r *registryResolver) resolve(ctx context.Context, imageRef string) ([]stri
 	if !validImageDigest(man.Config.Digest) {
 		return nil, fmt.Errorf("manifest %s has invalid config digest %q", imageRef, man.Config.Digest)
 	}
+	if err := checkContentDigest(man.Config.Digest); err != nil {
+		return nil, fmt.Errorf("manifest %s config: %w", imageRef, err)
+	}
 	var cfg imageConfigDoc
-	if err := s.get(ctx, "/blobs/"+man.Config.Digest, "application/json", &cfg); err != nil {
+	if err := s.get(ctx, "/blobs/", man.Config.Digest, "application/json", &cfg); err != nil {
 		return nil, fmt.Errorf("fetch image config %s: %w", imageRef, err)
 	}
 	cmd := append(append([]string{}, cfg.Config.Entrypoint...), cfg.Config.Cmd...)
@@ -293,25 +313,85 @@ type regSession struct {
 	token  string
 }
 
-// get fetches url path (relative to /v2/<repo>) and decodes the JSON body into out.
-func (s *regSession) get(ctx context.Context, path, accept string, out any) error {
-	body, err := s.do(ctx, s.scheme+"://"+s.host+"/v2/"+s.repo+path, accept, true)
+// get fetches the content-addressed document at kind+digest (relative to /v2/<repo>),
+// verifies the exact response bytes against digest, and only then decodes the JSON
+// body into out.
+func (s *regSession) get(ctx context.Context, kind, digest, accept string, out any) error {
+	body, err := s.do(ctx, s.scheme+"://"+s.host+"/v2/"+s.repo+kind+digest, accept, true)
 	if err != nil {
 		return err
 	}
 	defer body.Close()
-	return decodeRegistryJSON(body, maxRegistryDocumentBytes, out)
-}
-
-func decodeRegistryJSON(body io.Reader, maxBytes int64, out any) error {
-	data, err := io.ReadAll(io.LimitReader(body, maxBytes+1))
+	data, err := readRegistryBody(body, maxRegistryDocumentBytes)
 	if err != nil {
 		return err
 	}
-	if int64(len(data)) > maxBytes {
-		return fmt.Errorf("registry response exceeds %d-byte limit", maxBytes)
+	if err := verifyContentDigest(data, digest); err != nil {
+		return err
 	}
 	return json.Unmarshal(data, out)
+}
+
+func decodeRegistryJSON(body io.Reader, maxBytes int64, out any) error {
+	data, err := readRegistryBody(body, maxBytes)
+	if err != nil {
+		return err
+	}
+	return json.Unmarshal(data, out)
+}
+
+func readRegistryBody(body io.Reader, maxBytes int64) ([]byte, error) {
+	data, err := io.ReadAll(io.LimitReader(body, maxBytes+1))
+	if err != nil {
+		return nil, err
+	}
+	if int64(len(data)) > maxBytes {
+		return nil, fmt.Errorf("registry response exceeds %d-byte limit", maxBytes)
+	}
+	return data, nil
+}
+
+// contentDigestHash returns a fresh hash for digest and its expected lowercase-hex
+// encoding. Only sha256 and sha512 are accepted, and the encoding must be exactly
+// the algorithm's lowercase-hex length (the OCI image-spec form).
+func contentDigestHash(digest string) (hash.Hash, string, error) {
+	alg, encoded, ok := strings.Cut(digest, ":")
+	if !ok {
+		return nil, "", fmt.Errorf("invalid digest %q: want <algorithm>:<hex>", digest)
+	}
+	var h hash.Hash
+	switch alg {
+	case "sha256":
+		h = sha256.New()
+	case "sha512":
+		h = sha512.New()
+	default:
+		return nil, "", fmt.Errorf("unsupported digest algorithm %q in %q: want sha256 or sha512", alg, digest)
+	}
+	if len(encoded) != hex.EncodedLen(h.Size()) || strings.Trim(encoded, "0123456789abcdef") != "" {
+		return nil, "", fmt.Errorf("invalid %s digest %q: want %d lowercase hex characters", alg, digest, hex.EncodedLen(h.Size()))
+	}
+	return h, encoded, nil
+}
+
+// checkContentDigest reports whether digest is one the resolver can verify.
+func checkContentDigest(digest string) error {
+	_, _, err := contentDigestHash(digest)
+	return err
+}
+
+// verifyContentDigest hashes data (the exact registry bytes, never re-encoded JSON)
+// and fails unless it matches digest.
+func verifyContentDigest(data []byte, digest string) error {
+	h, encoded, err := contentDigestHash(digest)
+	if err != nil {
+		return err
+	}
+	_, _ = h.Write(data)
+	if hex.EncodeToString(h.Sum(nil)) != encoded {
+		return fmt.Errorf("registry content does not match digest %s", digest)
+	}
+	return nil
 }
 
 // do issues the GET, transparently answering a single Bearer-token challenge.
@@ -436,7 +516,7 @@ func parseImageRef(ref string) (registry, repo, id string, err error) {
 		name, id = ref[:i], ref[i+1:]
 		digestRef = true
 	} else if i := strings.LastIndex(ref, ":"); i >= 0 && !strings.Contains(ref[i+1:], "/") {
-		name, id = ref[:i], ref[i+1:] // a tag (durable requires a digest, but support both)
+		name, id = ref[:i], ref[i+1:] // a tag: parsed here, but resolve requires a digest
 	}
 	if name == "" || id == "" {
 		return "", "", "", fmt.Errorf("image ref %q: expected <registry>/<repo>@<digest>", ref)
