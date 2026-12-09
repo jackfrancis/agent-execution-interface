@@ -19,6 +19,9 @@ rules:
   # egress one. It lists a namespace's policies to refuse one that also governs
   # egress, and may update or delete only its own egress policy (by name): update to
   # keep it current, delete to undo one it created as an admin took egress back.
+  # It never updates a namespace: one that already exists is used only if it carries
+  # the run owner's marks (agents.x-k8s.io/runtime-owner, and for an app the
+  # runtime-origin-namespace and -app annotations).
   # Omit these rules if every class pins runs to a single, admin-pre-provisioned
   # namespace (a plain literal, not an {app} template).
   - apiGroups: [""]

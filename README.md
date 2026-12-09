@@ -102,7 +102,30 @@ make public-key KUBECONFIG=/path/to/kubeconfig
   `RUNTIME_READ_ONLY_ROOT=true` makes the image read-only, and `RUNTIME_SCRATCH=2Gi`
   gives it a writable `/tmp` of that size. All are kept across re-applies like
   `RUNTIME_TOLERATIONS`; the class sample documents each.
-- A runtime namespace AEI creates (`{app}-runtime`) enforces `restricted`, denies all
+- Under a per-app class (`namespace: "{app}-runtime"`), each app (an app name in one
+  namespace) gets a runtime namespace of its own, named for the app's namespace and
+  name plus a hash of both: app `gofer` in namespace `gofer` runs in
+  `gofer-gofer-runtime-<hash>`. App-less runs (a plain `AgentRun`) share
+  `aei-runtime-pool`. AEI marks a namespace it creates with its owner (label
+  `agents.x-k8s.io/runtime-owner=app` or `pool`; for an app, annotations
+  `agents.x-k8s.io/runtime-origin-namespace` and `agents.x-k8s.io/runtime-origin-app`,
+  also set as labels where they fit), and places runs only in a namespace that
+  carries the run's owner. It refuses an existing namespace with no owner or another
+  owner, and never uses `default`, `kube-system`, `kube-public`, `kube-node-lease`,
+  `aei-system` or its own namespace. Find an app's runtime namespace with
+  `kubectl get ns -l agents.x-k8s.io/runtime-origin-namespace=gofer,agents.x-k8s.io/runtime-origin-app=gofer`.
+  AEI creates no ServiceAccount: runs use the class's `serviceAccount` (or `default`)
+  in their own runtime namespace.
+  - Upgrading from an AEI that named these `<app>-runtime` (pool `aei-runtime`):
+    runs move to the new namespaces, created on their first run; AEI does not reuse
+    or change the old ones, which an older AEI created without an owner. Recreate
+    anything you added to an old one (a ServiceAccount the class names, its RBAC or
+    workload identity, pull secrets, an egress hand-off) in the new one, and update
+    anything that selects the old name (a NetworkPolicy allowing an app's runtime in,
+    say: select on the owner labels instead). Delete the old namespaces once their
+    runs have finished. To pre-provision a new namespace before its first run,
+    create it under its new name with the owner's label and annotations.
+- A runtime namespace AEI creates enforces `restricted`, denies all
   ingress, and by default leaves its egress to AEI (label
   `agents.x-k8s.io/runtime-egress=aei`). There AEI keeps an egress NetworkPolicy,
   `aei-runtime-egress`, that allows every pod and every outside address except the
@@ -116,10 +139,10 @@ make public-key KUBECONFIG=/path/to/kubeconfig
     say), set the class's `runtimeEgress` to `admin` (`RUNTIME_EGRESS=admin`) before
     the first run: AEI then creates namespaces without the label and adds no egress
     policy.
-  - A namespace an older AEI created (or yours) has no label: AEI adds no egress
-    policy there and never changes its labels. Once nothing else restricts its
-    egress, hand it to AEI and enforce `restricted`:
-    `kubectl label ns <app>-runtime agents.x-k8s.io/runtime-egress=aei pod-security.kubernetes.io/enforce=restricted`.
+  - A runtime namespace you created and gave its owner's marks has no egress
+    label: AEI adds no egress policy there and never changes its labels. Once
+    nothing else restricts its egress, hand it to AEI and enforce `restricted`:
+    `kubectl label ns <runtime namespace> agents.x-k8s.io/runtime-egress=aei pod-security.kubernetes.io/enforce=restricted`.
   - Where egress is AEI's, another Kubernetes NetworkPolicy that governs egress
     (whatever pods it selects) fails the namespace's runs. AEI does not look for an
     engine's own policies: don't add them there. AEI keeps its own policy current,

@@ -142,7 +142,7 @@ func (l *Launcher) Dispatch(ctx context.Context, spec aei.RunSpec, cred aei.Cred
 	}
 	ns, managed := runtimespec.Namespace(l.opts.Namespace, spec)
 	if managed {
-		if err := runtimespec.EnsureRuntimeNamespace(ctx, l.client, ns, l.opts.Egress); err != nil {
+		if err := runtimespec.EnsureRuntimeNamespace(ctx, l.client, ns, runtimespec.RunOwner(spec), l.opts.Egress); err != nil {
 			return aei.Handle{Provider: providerName, Namespace: ns}, fmt.Errorf("k8s-job: %w", err)
 		}
 	}

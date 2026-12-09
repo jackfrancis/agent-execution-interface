@@ -12,6 +12,7 @@ import (
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/runtime"
 	"k8s.io/apimachinery/pkg/runtime/schema"
+	"k8s.io/apimachinery/pkg/util/validation"
 	"k8s.io/client-go/kubernetes/fake"
 	k8stesting "k8s.io/client-go/testing"
 
@@ -20,28 +21,112 @@ import (
 
 // TestNamespaceResolution covers the admin placement policy the class parameter
 // expresses: a per-app template, its app-less pool, admin-owned literals, and the
-// empty fallback — plus which of those AEI itself provisions (managed).
+// empty fallback — plus which of those AEI itself provisions (managed). The per-app
+// name is pinned: changing how it is derived would move every app's runs to a new
+// namespace on upgrade.
 func TestNamespaceResolution(t *testing.T) {
 	for _, tc := range []struct {
 		name        string
 		param       string
-		app         string
+		appNS, app  string
 		wantNS      string
 		wantManaged bool
 	}{
-		{"per-app template", "{app}-runtime", "gofer", "gofer-runtime", true},
-		{"per-app pools app-less runs", "{app}-runtime", "", "aei-runtime", true},
-		{"per-app sanitizes the app", "{app}-runtime", "Gofer_App", "gofer-app-runtime", true},
-		{"literal is admin-owned", "team-a", "gofer", "team-a", false},
-		{"empty falls back to default", "", "gofer", "default", false},
+		{"per-app template", "{app}-runtime", "gofer", "gofer", "gofer-gofer-runtime-evgnxj2bnbiui", true},
+		{"per-app pools app-less runs", "{app}-runtime", "", "", PoolNamespace, true},
+		{"declarative app-less runs pool too", "{app}-runtime", "team-a", "", PoolNamespace, true},
+		{"literal is admin-owned", "team-a", "gofer", "gofer", "team-a", false},
+		{"empty falls back to default", "", "gofer", "gofer", "default", false},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			ns, managed := Namespace(tc.param, aei.RunSpec{App: tc.app})
+			ns, managed := Namespace(tc.param, aei.RunSpec{AppNamespace: tc.appNS, App: tc.app})
 			if ns != tc.wantNS || managed != tc.wantManaged {
-				t.Fatalf("Namespace(%q, app=%q) = (%q, %v), want (%q, %v)",
-					tc.param, tc.app, ns, managed, tc.wantNS, tc.wantManaged)
+				t.Fatalf("Namespace(%q, %s/%s) = (%q, %v), want (%q, %v)",
+					tc.param, tc.appNS, tc.app, ns, managed, tc.wantNS, tc.wantManaged)
 			}
 		})
+	}
+}
+
+// checkManagedName fails t unless ns is a valid namespace name with an owner-hash
+// suffix that is neither the pool nor a protected namespace.
+func checkManagedName(t *testing.T, ns string) {
+	t.Helper()
+	if errs := validation.IsDNS1123Label(ns); len(errs) > 0 {
+		t.Errorf("%q is not a valid namespace name: %v", ns, errs)
+	}
+	if i := strings.LastIndexByte(ns, '-'); i < 0 || len(ns)-i-1 != hashSuffixLen {
+		t.Errorf("%q does not end in a %d-character owner hash", ns, hashSuffixLen)
+	}
+	if ns == PoolNamespace || protectedNamespaces[ns] {
+		t.Errorf("app-derived %q is the pool or a protected namespace", ns)
+	}
+}
+
+// TestNamespaceSeparatesTenants: the same app name in two tenant namespaces, names
+// that sanitize or truncate to the same text, and names that join to the same text
+// all get distinct runtime namespaces.
+func TestNamespaceSeparatesTenants(t *testing.T) {
+	long := strings.Repeat("a", 70)
+	for _, tc := range []struct {
+		name string
+		a, b aei.RunSpec
+	}{
+		{"same app, two tenants", aei.RunSpec{AppNamespace: "team-a", App: "gofer"}, aei.RunSpec{AppNamespace: "team-b", App: "gofer"}},
+		{"case and underscores", aei.RunSpec{AppNamespace: "t", App: "My_App"}, aei.RunSpec{AppNamespace: "t", App: "my-app"}},
+		{"dots", aei.RunSpec{AppNamespace: "t", App: "a.b"}, aei.RunSpec{AppNamespace: "t", App: "a-b"}},
+		{"namespace/app boundary", aei.RunSpec{AppNamespace: "team-a", App: "b"}, aei.RunSpec{AppNamespace: "team", App: "a-b"}},
+		{"separator in the name", aei.RunSpec{AppNamespace: "a/b", App: "c"}, aei.RunSpec{AppNamespace: "a", App: "b/c"}},
+		{"no namespace vs a namespace", aei.RunSpec{App: "gofer"}, aei.RunSpec{AppNamespace: "gofer", App: ""}},
+		{"long names sharing a 63-char prefix", aei.RunSpec{AppNamespace: "t", App: long + "-one"}, aei.RunSpec{AppNamespace: "t", App: long + "-two"}},
+		{"long namespaces sharing a prefix", aei.RunSpec{AppNamespace: strings.Repeat("n", 62) + "1", App: "x"}, aei.RunSpec{AppNamespace: strings.Repeat("n", 62) + "2", App: "x"}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			na, _ := Namespace("{app}-runtime", tc.a)
+			nb, _ := Namespace("{app}-runtime", tc.b)
+			if na == nb {
+				t.Fatalf("%+v and %+v share runtime namespace %q", tc.a, tc.b, na)
+			}
+			for _, ns := range []string{na, nb} {
+				if ns != PoolNamespace {
+					checkManagedName(t, ns)
+				}
+			}
+		})
+	}
+}
+
+// TestNamespaceNeverThePool: no app, whatever its name, namespace or template, is
+// placed in the app-less pool or a protected namespace, and every name fits.
+func TestNamespaceNeverThePool(t *testing.T) {
+	templates := []string{"{app}-runtime", "{app}", "aei-{app}", "{app}-pool", "aei-runtime-{app}", "kube-{app}", strings.Repeat("x", 80) + "{app}", "___{app}___"}
+	apps := []string{"aei", "pool", "runtime", "aei-runtime", "aei-runtime-pool", "kube-system", "default", "aei-system", "_", "-", strings.Repeat("z", 253)}
+	origins := []string{"", "default", "aei", "kube-system", strings.Repeat("o", 63)}
+	for _, tpl := range templates {
+		for _, app := range apps {
+			for _, origin := range origins {
+				ns, managed := Namespace(tpl, aei.RunSpec{AppNamespace: origin, App: app})
+				if !managed {
+					t.Fatalf("Namespace(%q, %s/%s) is not managed", tpl, origin, app)
+				}
+				checkManagedName(t, ns)
+			}
+		}
+	}
+	// The pool itself is still where app-less runs go.
+	if ns, managed := Namespace("{app}-runtime", aei.RunSpec{}); ns != PoolNamespace || !managed {
+		t.Errorf("app-less run placed in (%q, %v), want (%q, true)", ns, managed, PoolNamespace)
+	}
+}
+
+// TestRunOwner: an app's runs belong to that app in its namespace; app-less runs to
+// the pool.
+func TestRunOwner(t *testing.T) {
+	if got := RunOwner(aei.RunSpec{AppNamespace: "team-a", App: "gofer"}); got != (Owner{Namespace: "team-a", App: "gofer"}) {
+		t.Errorf("app run owner = %+v", got)
+	}
+	if got := RunOwner(aei.RunSpec{AppNamespace: "team-a"}); got != (Owner{Pool: true}) {
+		t.Errorf("app-less run owner = %+v, want the pool", got)
 	}
 }
 
@@ -51,7 +136,7 @@ func TestNamespaceResolution(t *testing.T) {
 func TestEnsureRuntimeNamespace(t *testing.T) {
 	kube := fake.NewSimpleClientset()
 	ctx := context.Background()
-	if err := EnsureRuntimeNamespace(ctx, kube, "gofer-runtime", EgressAEI); err != nil {
+	if err := EnsureRuntimeNamespace(ctx, kube, "gofer-runtime", gofer, EgressAEI); err != nil {
 		t.Fatalf("first ensure: %v", err)
 	}
 	ns, err := kube.CoreV1().Namespaces().Get(ctx, "gofer-runtime", metav1.GetOptions{})
@@ -104,7 +189,7 @@ func TestEnsureRuntimeNamespace(t *testing.T) {
 	if len(np.Spec.PolicyTypes) != 1 || np.Spec.PolicyTypes[0] != networkingv1.PolicyTypeIngress {
 		t.Errorf("want policyTypes=[Ingress] (egress open), got %v", np.Spec.PolicyTypes)
 	}
-	if err := EnsureRuntimeNamespace(ctx, kube, "gofer-runtime", EgressAEI); err != nil {
+	if err := EnsureRuntimeNamespace(ctx, kube, "gofer-runtime", gofer, EgressAEI); err != nil {
 		t.Fatalf("second ensure is not idempotent: %v", err)
 	}
 }
@@ -126,20 +211,40 @@ func adminEgress(ns string) *networkingv1.NetworkPolicy {
 	}
 }
 
+// gofer is the owner of the "gofer-runtime" namespace the egress tests use.
+var gofer = Owner{Namespace: "gofer", App: "gofer"}
+
+// namespaceObj is an existing runtime namespace with labels, owned by gofer.
 func namespaceObj(name string, labels map[string]string) *corev1.Namespace {
-	return &corev1.Namespace{ObjectMeta: metav1.ObjectMeta{Name: name, Labels: labels}}
+	ns := ownerlessNS(name, labels)
+	ownerLabels, annotations := ownershipMarks(gofer)
+	for k, v := range ownerLabels {
+		ns.Labels[k] = v
+	}
+	ns.Annotations = annotations
+	return ns
+}
+
+// ownerlessNS is an existing namespace with labels and no AEI runtime owner.
+func ownerlessNS(name string, labels map[string]string) *corev1.Namespace {
+	l := map[string]string{}
+	for k, v := range labels {
+		l[k] = v
+	}
+	return &corev1.Namespace{ObjectMeta: metav1.ObjectMeta{Name: name, Labels: l}}
 }
 
 var egressOwned = map[string]string{EgressOwnerLabel: EgressOwnerAEI}
 
 // TestEnsureRuntimeNamespaceUnlabelledLeavesEgress: an existing namespace AEI was not
-// given egress in (one an older AEI made, or an admin's) gets the deny-ingress policy
-// but no egress policy, since AEI cannot see every engine's policies there and its
-// own could widen them. Its labels are not touched.
+// given egress in (an admin's, adopted for the app with its owner marks) gets the
+// deny-ingress policy but no egress policy, since AEI cannot see every engine's
+// policies there and its own could widen them. Its labels are not touched.
 func TestEnsureRuntimeNamespaceUnlabelledLeavesEgress(t *testing.T) {
 	ctx := context.Background()
-	kube := fake.NewSimpleClientset(namespaceObj("gofer-runtime", map[string]string{"app.kubernetes.io/managed-by": "aei"}))
-	if err := EnsureRuntimeNamespace(ctx, kube, "gofer-runtime", EgressAEI); err != nil {
+	before := namespaceObj("gofer-runtime", map[string]string{"app.kubernetes.io/managed-by": "aei"})
+	kube := fake.NewSimpleClientset(before.DeepCopy())
+	if err := EnsureRuntimeNamespace(ctx, kube, "gofer-runtime", gofer, EgressAEI); err != nil {
 		t.Fatalf("ensure: %v", err)
 	}
 	if _, err := kube.NetworkingV1().NetworkPolicies("gofer-runtime").Get(ctx, egressPolicy, metav1.GetOptions{}); err == nil {
@@ -149,7 +254,7 @@ func TestEnsureRuntimeNamespaceUnlabelledLeavesEgress(t *testing.T) {
 		t.Errorf("deny-ingress policy not created: %v", err)
 	}
 	ns, _ := kube.CoreV1().Namespaces().Get(ctx, "gofer-runtime", metav1.GetOptions{})
-	if len(ns.Labels) != 1 {
+	if !reflect.DeepEqual(ns.Labels, before.Labels) {
 		t.Errorf("existing namespace's labels changed: %v", ns.Labels)
 	}
 }
@@ -163,7 +268,7 @@ func TestEnsureRuntimeNamespaceOptIn(t *testing.T) {
 		Spec:       networkingv1.NetworkPolicySpec{PolicyTypes: []networkingv1.PolicyType{networkingv1.PolicyTypeIngress}},
 	}
 	kube := fake.NewSimpleClientset(namespaceObj("gofer-runtime", egressOwned), ingressOnly)
-	if err := EnsureRuntimeNamespace(ctx, kube, "gofer-runtime", EgressAEI); err != nil {
+	if err := EnsureRuntimeNamespace(ctx, kube, "gofer-runtime", gofer, EgressAEI); err != nil {
 		t.Fatalf("ensure: %v", err)
 	}
 	if _, err := kube.NetworkingV1().NetworkPolicies("gofer-runtime").Get(ctx, egressPolicy, metav1.GetOptions{}); err != nil {
@@ -178,7 +283,7 @@ func TestEnsureRuntimeNamespaceOptIn(t *testing.T) {
 func TestEnsureRuntimeNamespaceEgressConflict(t *testing.T) {
 	ctx := context.Background()
 	kube := fake.NewSimpleClientset(namespaceObj("gofer-runtime", egressOwned), adminEgress("gofer-runtime"))
-	err := EnsureRuntimeNamespace(ctx, kube, "gofer-runtime", EgressAEI)
+	err := EnsureRuntimeNamespace(ctx, kube, "gofer-runtime", gofer, EgressAEI)
 	if err == nil || !strings.Contains(err.Error(), "monitoring-dns-only") {
 		t.Fatalf("ensure beside an admin egress policy = %v, want an error naming it", err)
 	}
@@ -188,13 +293,13 @@ func TestEnsureRuntimeNamespaceEgressConflict(t *testing.T) {
 
 	// Added after AEI's.
 	kube = fake.NewSimpleClientset()
-	if err := EnsureRuntimeNamespace(ctx, kube, "gofer-runtime", EgressAEI); err != nil {
+	if err := EnsureRuntimeNamespace(ctx, kube, "gofer-runtime", gofer, EgressAEI); err != nil {
 		t.Fatalf("first ensure: %v", err)
 	}
 	if _, err := kube.NetworkingV1().NetworkPolicies("gofer-runtime").Create(ctx, adminEgress("gofer-runtime"), metav1.CreateOptions{}); err != nil {
 		t.Fatal(err)
 	}
-	if err := EnsureRuntimeNamespace(ctx, kube, "gofer-runtime", EgressAEI); err == nil || !strings.Contains(err.Error(), "monitoring-dns-only") {
+	if err := EnsureRuntimeNamespace(ctx, kube, "gofer-runtime", gofer, EgressAEI); err == nil || !strings.Contains(err.Error(), "monitoring-dns-only") {
 		t.Fatalf("ensure with both egress policies = %v, want an error naming the admin's", err)
 	}
 }
@@ -207,7 +312,7 @@ func TestEnsureRuntimeNamespaceUpdatesStalePolicy(t *testing.T) {
 	stale := RuntimeEgressPolicy("gofer-runtime")
 	stale.Spec.Egress[1].To[1].IPBlock.Except = []string{"fd00:ec2::254/128"}
 	kube := fake.NewSimpleClientset(namespaceObj("gofer-runtime", egressOwned), stale)
-	if err := EnsureRuntimeNamespace(ctx, kube, "gofer-runtime", EgressAEI); err != nil {
+	if err := EnsureRuntimeNamespace(ctx, kube, "gofer-runtime", gofer, EgressAEI); err != nil {
 		t.Fatalf("ensure: %v", err)
 	}
 	got, err := kube.NetworkingV1().NetworkPolicies("gofer-runtime").Get(ctx, egressPolicy, metav1.GetOptions{})
@@ -222,7 +327,7 @@ func TestEnsureRuntimeNamespaceUpdatesStalePolicy(t *testing.T) {
 	foreign.Labels = nil
 	foreign.Spec.Egress = foreign.Spec.Egress[:1]
 	kube = fake.NewSimpleClientset(namespaceObj("gofer-runtime", egressOwned), foreign)
-	if err := EnsureRuntimeNamespace(ctx, kube, "gofer-runtime", EgressAEI); err == nil || !strings.Contains(err.Error(), "did not create") {
+	if err := EnsureRuntimeNamespace(ctx, kube, "gofer-runtime", gofer, EgressAEI); err == nil || !strings.Contains(err.Error(), "did not create") {
 		t.Fatalf("ensure with a foreign %s = %v, want an error", egressPolicy, err)
 	}
 	got, _ = kube.NetworkingV1().NetworkPolicies("gofer-runtime").Get(ctx, egressPolicy, metav1.GetOptions{})
@@ -237,7 +342,7 @@ func TestEnsureRuntimeNamespaceUpdatesStalePolicy(t *testing.T) {
 func TestEnsureRuntimeNamespaceAdminEgress(t *testing.T) {
 	ctx := context.Background()
 	kube := fake.NewSimpleClientset()
-	if err := EnsureRuntimeNamespace(ctx, kube, "gofer-runtime", EgressAdmin); err != nil {
+	if err := EnsureRuntimeNamespace(ctx, kube, "gofer-runtime", gofer, EgressAdmin); err != nil {
 		t.Fatalf("ensure: %v", err)
 	}
 	ns, _ := kube.CoreV1().Namespaces().Get(ctx, "gofer-runtime", metav1.GetOptions{})
@@ -269,7 +374,7 @@ func TestParseEgressMode(t *testing.T) {
 func TestEnsureRuntimeNamespaceEgressHandback(t *testing.T) {
 	ctx := context.Background()
 	kube := fake.NewSimpleClientset()
-	if err := EnsureRuntimeNamespace(ctx, kube, "gofer-runtime", EgressAEI); err != nil {
+	if err := EnsureRuntimeNamespace(ctx, kube, "gofer-runtime", gofer, EgressAEI); err != nil {
 		t.Fatalf("first ensure: %v", err)
 	}
 	// The admin installs a broker-only policy and removes the label, as the conflict
@@ -282,21 +387,21 @@ func TestEnsureRuntimeNamespaceEgressHandback(t *testing.T) {
 	if _, err := kube.CoreV1().Namespaces().Update(ctx, ns, metav1.UpdateOptions{}); err != nil {
 		t.Fatal(err)
 	}
-	err := EnsureRuntimeNamespace(ctx, kube, "gofer-runtime", EgressAEI)
+	err := EnsureRuntimeNamespace(ctx, kube, "gofer-runtime", gofer, EgressAEI)
 	if err == nil || !strings.Contains(err.Error(), "delete networkpolicy "+egressPolicy) {
 		t.Fatalf("ensure with AEI's policy left behind = %v, want an error saying to delete it", err)
 	}
 	if err := kube.NetworkingV1().NetworkPolicies("gofer-runtime").Delete(ctx, egressPolicy, metav1.DeleteOptions{}); err != nil {
 		t.Fatal(err)
 	}
-	if err := EnsureRuntimeNamespace(ctx, kube, "gofer-runtime", EgressAEI); err != nil {
+	if err := EnsureRuntimeNamespace(ctx, kube, "gofer-runtime", gofer, EgressAEI); err != nil {
 		t.Fatalf("ensure after the handback: %v", err)
 	}
 
 	own := RuntimeEgressPolicy("gofer-runtime")
 	own.Labels = nil
 	kube = fake.NewSimpleClientset(namespaceObj("gofer-runtime", nil), own)
-	if err := EnsureRuntimeNamespace(ctx, kube, "gofer-runtime", EgressAEI); err != nil {
+	if err := EnsureRuntimeNamespace(ctx, kube, "gofer-runtime", gofer, EgressAEI); err != nil {
 		t.Errorf("an admin's same-named policy in an admin namespace: %v", err)
 	}
 }
@@ -337,7 +442,7 @@ func TestEnsureRuntimeNamespaceConcurrentCreate(t *testing.T) {
 				}
 				return true, nil, apierrors.NewAlreadyExists(npResource, egressPolicy)
 			})
-			err := EnsureRuntimeNamespace(ctx, kube, "gofer-runtime", EgressAEI)
+			err := EnsureRuntimeNamespace(ctx, kube, "gofer-runtime", gofer, EgressAEI)
 			if tc.wantErr != "" {
 				if err == nil || !strings.Contains(err.Error(), tc.wantErr) {
 					t.Fatalf("err = %v, want %q", err, tc.wantErr)
@@ -374,7 +479,7 @@ func TestEnsureRuntimeNamespaceConcurrentUpdate(t *testing.T) {
 		}
 		return true, nil, apierrors.NewConflict(npResource, egressPolicy, nil)
 	})
-	if err := EnsureRuntimeNamespace(ctx, kube, "gofer-runtime", EgressAEI); err != nil {
+	if err := EnsureRuntimeNamespace(ctx, kube, "gofer-runtime", gofer, EgressAEI); err != nil {
 		t.Fatalf("ensure after losing the update: %v", err)
 	}
 	if conflicts != 1 {
@@ -385,7 +490,7 @@ func TestEnsureRuntimeNamespaceConcurrentUpdate(t *testing.T) {
 	kube.PrependReactor("update", "networkpolicies", func(k8stesting.Action) (bool, runtime.Object, error) {
 		return true, nil, apierrors.NewConflict(npResource, egressPolicy, nil)
 	})
-	if err := EnsureRuntimeNamespace(ctx, kube, "gofer-runtime", EgressAEI); err == nil || !strings.Contains(err.Error(), "retry") {
+	if err := EnsureRuntimeNamespace(ctx, kube, "gofer-runtime", gofer, EgressAEI); err == nil || !strings.Contains(err.Error(), "retry") {
 		t.Fatalf("ensure conflicting every time = %v, want a bounded failure", err)
 	}
 }
@@ -434,7 +539,7 @@ func TestEnsureRuntimeNamespaceHandbackMidDispatch(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			kube := fake.NewSimpleClientset(namespaceObj("gofer-runtime", egressOwned))
 			tc.hook(t, kube)
-			err := EnsureRuntimeNamespace(ctx, kube, "gofer-runtime", EgressAEI)
+			err := EnsureRuntimeNamespace(ctx, kube, "gofer-runtime", gofer, EgressAEI)
 			if err == nil || !strings.Contains(err.Error(), "stopped leaving egress to AEI") {
 				t.Fatalf("ensure = %v, want the dispatch to fail on the withdrawn label", err)
 			}
@@ -442,7 +547,7 @@ func TestEnsureRuntimeNamespaceHandbackMidDispatch(t *testing.T) {
 				t.Errorf("%s exists after the handback (err %v)", egressPolicy, err)
 			}
 			// The next dispatch sees an admin-owned namespace with nothing of AEI's.
-			if err := EnsureRuntimeNamespace(ctx, kube, "gofer-runtime", EgressAEI); err != nil {
+			if err := EnsureRuntimeNamespace(ctx, kube, "gofer-runtime", gofer, EgressAEI); err != nil {
 				t.Errorf("next dispatch: %v", err)
 			}
 		})
@@ -482,7 +587,7 @@ func TestEnsureRuntimeNamespaceRecheckReadFails(t *testing.T) {
 				t.Error("AEI's policy was deleted on a failed read")
 				return false, nil, nil
 			})
-			err := EnsureRuntimeNamespace(ctx, kube, "gofer-runtime", EgressAEI)
+			err := EnsureRuntimeNamespace(ctx, kube, "gofer-runtime", gofer, EgressAEI)
 			if (err != nil) != tc.wantErr {
 				t.Fatalf("ensure = %v, want error %v", err, tc.wantErr)
 			}
@@ -516,10 +621,188 @@ func TestEnsureRuntimeNamespaceRollbackPreconditions(t *testing.T) {
 		pre = a.(k8stesting.DeleteActionImpl).DeleteOptions.Preconditions
 		return false, nil, nil
 	})
-	if err := EnsureRuntimeNamespace(ctx, kube, "gofer-runtime", EgressAEI); err == nil {
+	if err := EnsureRuntimeNamespace(ctx, kube, "gofer-runtime", gofer, EgressAEI); err == nil {
 		t.Fatal("dispatch succeeded after the handback")
 	}
 	if pre == nil || pre.UID == nil || *pre.UID != "uid-1" || pre.ResourceVersion == nil || *pre.ResourceVersion != "7" {
 		t.Errorf("rollback preconditions = %+v, want UID uid-1 and resourceVersion 7", pre)
+	}
+}
+
+// TestEnsureRuntimeNamespaceOwnerMarks: a namespace AEI creates carries its owner's
+// marks, and the owner's next run is placed there. An app name too long for a label
+// value is still exact in the annotation, which is what ownership is decided by.
+func TestEnsureRuntimeNamespaceOwnerMarks(t *testing.T) {
+	ctx := context.Background()
+	longApp := strings.Repeat("a", 100)
+	for _, tc := range []struct {
+		name          string
+		owner         Owner
+		wantLabels    map[string]string
+		wantNoLabels  []string
+		wantAnnotated map[string]string
+	}{
+		{"app", Owner{Namespace: "team-a", App: "gofer"},
+			map[string]string{RuntimeOwnerLabel: OwnerKindApp, RuntimeOriginNamespace: "team-a", RuntimeOriginApp: "gofer"},
+			nil, map[string]string{RuntimeOriginNamespace: "team-a", RuntimeOriginApp: "gofer"}},
+		{"long app", Owner{Namespace: "team-a", App: longApp},
+			map[string]string{RuntimeOwnerLabel: OwnerKindApp, RuntimeOriginNamespace: "team-a"},
+			[]string{RuntimeOriginApp}, map[string]string{RuntimeOriginNamespace: "team-a", RuntimeOriginApp: longApp}},
+		{"pool", Owner{Pool: true}, map[string]string{RuntimeOwnerLabel: OwnerKindPool}, []string{RuntimeOriginNamespace, RuntimeOriginApp}, nil},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			kube := fake.NewSimpleClientset()
+			name := PoolNamespace
+			if !tc.owner.Pool {
+				name, _ = Namespace("{app}-runtime", aei.RunSpec{AppNamespace: tc.owner.Namespace, App: tc.owner.App})
+			}
+			if err := EnsureRuntimeNamespace(ctx, kube, name, tc.owner, EgressAEI); err != nil {
+				t.Fatalf("ensure: %v", err)
+			}
+			ns, err := kube.CoreV1().Namespaces().Get(ctx, name, metav1.GetOptions{})
+			if err != nil {
+				t.Fatal(err)
+			}
+			for k, v := range tc.wantLabels {
+				if ns.Labels[k] != v {
+					t.Errorf("label %s = %q, want %q", k, ns.Labels[k], v)
+				}
+			}
+			for _, k := range tc.wantNoLabels {
+				if _, ok := ns.Labels[k]; ok {
+					t.Errorf("unexpected label %s=%q", k, ns.Labels[k])
+				}
+			}
+			if !reflect.DeepEqual(ns.Annotations, tc.wantAnnotated) && !(len(ns.Annotations) == 0 && len(tc.wantAnnotated) == 0) {
+				t.Errorf("annotations = %v, want %v", ns.Annotations, tc.wantAnnotated)
+			}
+			if err := EnsureRuntimeNamespace(ctx, kube, name, tc.owner, EgressAEI); err != nil {
+				t.Errorf("owner's next run refused: %v", err)
+			}
+		})
+	}
+}
+
+// TestEnsureRuntimeNamespaceSeparatesTenants: the same app name in two tenant
+// namespaces gets two namespaces, each owned by its tenant, so each tenant's pods run
+// under its own namespace's ServiceAccount; neither tenant is placed in the other's.
+func TestEnsureRuntimeNamespaceSeparatesTenants(t *testing.T) {
+	ctx := context.Background()
+	kube := fake.NewSimpleClientset()
+	a := aei.RunSpec{AppNamespace: "team-a", App: "gofer"}
+	b := aei.RunSpec{AppNamespace: "team-b", App: "gofer"}
+	nsA, _ := Namespace("{app}-runtime", a)
+	nsB, _ := Namespace("{app}-runtime", b)
+	if nsA == nsB {
+		t.Fatalf("both tenants placed in %q", nsA)
+	}
+	for _, tc := range []struct {
+		ns   string
+		spec aei.RunSpec
+	}{{nsA, a}, {nsB, b}} {
+		if err := EnsureRuntimeNamespace(ctx, kube, tc.ns, RunOwner(tc.spec), EgressAEI); err != nil {
+			t.Fatalf("ensure %s for %s: %v", tc.ns, tc.spec.AppNamespace, err)
+		}
+	}
+	if err := EnsureRuntimeNamespace(ctx, kube, nsA, RunOwner(b), EgressAEI); err == nil || !strings.Contains(err.Error(), `owner app "gofer" in namespace "team-a"`) {
+		t.Errorf("team-b placed in team-a's namespace: %v", err)
+	}
+	if err := EnsureRuntimeNamespace(ctx, kube, nsB, RunOwner(a), EgressAEI); err == nil {
+		t.Error("team-a placed in team-b's namespace")
+	}
+}
+
+// TestEnsureRuntimeNamespaceRefuses: AEI places nothing, and adds no policy, in a
+// namespace that is protected, or that exists without the run owner's marks.
+func TestEnsureRuntimeNamespaceRefuses(t *testing.T) {
+	ctx := context.Background()
+	defer func(f func() string) { managerNamespace = f }(managerNamespace)
+	managerNamespace = func() string { return "aei-manager" }
+	teamA := Owner{Namespace: "team-a", App: "gofer"}
+	teamB := Owner{Namespace: "team-b", App: "gofer"}
+	marked := func(name string, o Owner) *corev1.Namespace {
+		ns := ownerlessNS(name, nil)
+		l, a := ownershipMarks(o)
+		ns.Labels, ns.Annotations = l, a
+		return ns
+	}
+	forged := marked("team-a-x", teamA)
+	forged.Annotations[RuntimeOriginApp] = "gofer2" // same labels, different exact app
+	for _, tc := range []struct {
+		name     string
+		ns       string
+		existing *corev1.Namespace
+		owner    Owner
+		want     string
+	}{
+		{"legacy namespace an older AEI created", "gofer-runtime", ownerlessNS("gofer-runtime", map[string]string{"app.kubernetes.io/managed-by": "aei", EgressOwnerLabel: EgressOwnerAEI}), teamA, "no AEI runtime owner"},
+		{"admin's namespace", "team-a-x", ownerlessNS("team-a-x", nil), teamA, "no AEI runtime owner"},
+		{"another tenant's", "team-b-x", marked("team-b-x", teamB), teamA, `owner app "gofer" in namespace "team-b"`},
+		{"same labels, another exact app", "team-a-x", forged, teamA, `owner app "gofer2"`},
+		{"the pool, for an app", PoolNamespace, marked(PoolNamespace, Owner{Pool: true}), teamA, "owner the app-less run pool"},
+		{"an app's, for the pool", "team-a-x", marked("team-a-x", teamA), Owner{Pool: true}, `owner app "gofer" in namespace "team-a"`},
+		{"legacy pool", PoolNamespace, ownerlessNS(PoolNamespace, map[string]string{"app.kubernetes.io/managed-by": "aei"}), Owner{Pool: true}, "no AEI runtime owner"},
+		{"unknown owner kind", "team-a-x", ownerlessNS("team-a-x", map[string]string{RuntimeOwnerLabel: "someone"}), teamA, "unknown"},
+		{"default", "default", marked("default", teamA), teamA, "protected"},
+		{"kube-system", "kube-system", marked("kube-system", teamA), teamA, "protected"},
+		{"kube-public", "kube-public", nil, teamA, "protected"},
+		{"kube-node-lease", "kube-node-lease", nil, teamA, "protected"},
+		{"aei-system", "aei-system", marked("aei-system", Owner{Pool: true}), Owner{Pool: true}, "protected"},
+		{"manager's namespace", "aei-manager", nil, teamA, "protected"},
+		{"no owner", "team-a-x", nil, Owner{}, "no owner"},
+		{"no name", "", nil, teamA, "no namespace"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			var objs []runtime.Object
+			if tc.existing != nil {
+				objs = append(objs, tc.existing)
+			}
+			kube := fake.NewSimpleClientset(objs...)
+			err := EnsureRuntimeNamespace(ctx, kube, tc.ns, tc.owner, EgressAEI)
+			if err == nil || !strings.Contains(err.Error(), tc.want) {
+				t.Fatalf("ensure = %v, want an error containing %q", err, tc.want)
+			}
+			for _, a := range kube.Actions() {
+				if a.GetVerb() != "get" {
+					t.Errorf("refused ensure still did %s %s", a.GetVerb(), a.GetResource().Resource)
+				}
+			}
+		})
+	}
+}
+
+// TestEnsureRuntimeNamespaceCreateRace: when another writer creates the namespace
+// between AEI's read and its create, AEI checks the winner's owner before using it.
+func TestEnsureRuntimeNamespaceCreateRace(t *testing.T) {
+	ctx := context.Background()
+	nsGVR := schema.GroupVersionResource{Version: "v1", Resource: "namespaces"}
+	for _, tc := range []struct {
+		name    string
+		winner  Owner
+		wantErr bool
+	}{
+		{"same owner won", Owner{Namespace: "team-a", App: "gofer"}, false},
+		{"another owner won", Owner{Namespace: "team-b", App: "gofer"}, true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			kube := fake.NewSimpleClientset()
+			kube.PrependReactor("create", "namespaces", func(a k8stesting.Action) (bool, runtime.Object, error) {
+				ns := a.(k8stesting.CreateAction).GetObject().(*corev1.Namespace).DeepCopy()
+				l, ann := ownershipMarks(tc.winner)
+				ns.Labels, ns.Annotations = l, ann
+				if err := kube.Tracker().Create(nsGVR, ns, ""); err != nil {
+					return true, nil, err
+				}
+				return true, nil, apierrors.NewAlreadyExists(nsGVR.GroupResource(), ns.Name)
+			})
+			err := EnsureRuntimeNamespace(ctx, kube, "team-a-x", Owner{Namespace: "team-a", App: "gofer"}, EgressAEI)
+			if (err != nil) != tc.wantErr {
+				t.Fatalf("ensure = %v, want error %v", err, tc.wantErr)
+			}
+			_, perr := kube.NetworkingV1().NetworkPolicies("team-a-x").Get(ctx, denyIngressPolicy, metav1.GetOptions{})
+			if tc.wantErr != apierrors.IsNotFound(perr) {
+				t.Errorf("deny-ingress policy present = %v, want %v", perr == nil, !tc.wantErr)
+			}
+		})
 	}
 }
