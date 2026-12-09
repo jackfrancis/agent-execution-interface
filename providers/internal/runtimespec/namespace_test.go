@@ -1030,3 +1030,24 @@ func TestAdoptCommandClearsPool(t *testing.T) {
 		t.Errorf("after adoption: %s", p)
 	}
 }
+
+// TestBindsOrigin: only a run placed in its own app's namespace needs its origin
+// namespace pinned; a literal namespace, the default and the pool do not.
+func TestBindsOrigin(t *testing.T) {
+	app := aei.RunSpec{AppNamespace: "team-a", App: "gofer"}
+	for _, tc := range []struct {
+		param string
+		spec  aei.RunSpec
+		want  bool
+	}{
+		{"{app}-runtime", app, true},
+		{"runtime", app, false},
+		{"", app, false},
+		{"{app}-runtime", aei.RunSpec{AppNamespace: "team-a"}, false}, // the pool
+		{"{app}-runtime", aei.RunSpec{App: "gofer"}, false},           // no origin namespace
+	} {
+		if got := BindsOrigin(tc.param, tc.spec); got != tc.want {
+			t.Errorf("BindsOrigin(%q, %+v) = %v, want %v", tc.param, tc.spec, got, tc.want)
+		}
+	}
+}

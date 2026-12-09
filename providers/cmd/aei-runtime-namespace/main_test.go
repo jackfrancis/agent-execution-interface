@@ -59,7 +59,8 @@ func TestRuntimeNamespaceCommand(t *testing.T) {
 // namespace that is unmarked, another tenant's, or marked for an origin namespace
 // since deleted and created again, rather than overwriting its marks.
 func TestRuntimeNamespaceVerify(t *testing.T) {
-	staged, err := runArgs(t, "", append(goferArgs, "-o", "yaml")...)
+	// Staged with the admin owning egress (no runtime-egress label).
+	staged, err := runArgs(t, "", append(goferArgs, "-runtime-egress", "admin", "-o", "yaml")...)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -77,11 +78,33 @@ func TestRuntimeNamespaceVerify(t *testing.T) {
 		{"recreated origin", staged, []string{"-template", "{app}-runtime", "-namespace", "gofer", "-app", "gofer", "-origin-uid", "u2"}, "deleted and created again"},
 		{"another app's name", staged, []string{"-template", "{app}-runtime", "-namespace", "gofer", "-app", "other", "-origin-uid", "u1"}, "is not this owner's"},
 		{"not a namespace", "{", goferArgs, "read the namespace"},
+		{"lacks the requested egress owner", staged, append(goferArgs, "-runtime-egress", "aei"), "AEI would install no egress policy"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			if _, err := runArgs(t, tc.in, append(tc.args, "-verify")...); err == nil || !strings.Contains(err.Error(), tc.want) {
 				t.Errorf("verify = %v, want %q", err, tc.want)
 			}
 		})
+	}
+}
+
+// TestRuntimeNamespaceVerifyEgress: given -runtime-egress, -verify also checks the
+// namespace's egress owner, which AEI never changes on an existing namespace;
+// without it, egress is not checked.
+func TestRuntimeNamespaceVerifyEgress(t *testing.T) {
+	for _, staged := range []string{"aei", "admin"} {
+		manifest, err := runArgs(t, "", append(goferArgs, "-runtime-egress", staged, "-o", "yaml")...)
+		if err != nil {
+			t.Fatal(err)
+		}
+		for _, want := range []string{"aei", "admin"} {
+			_, err := runArgs(t, manifest, append(goferArgs, "-runtime-egress", want, "-verify")...)
+			if (err == nil) != (staged == want) {
+				t.Errorf("staged %s, verify -runtime-egress %s: err = %v", staged, want, err)
+			}
+		}
+		if _, err := runArgs(t, manifest, append(goferArgs, "-verify")...); err != nil {
+			t.Errorf("staged %s, verify without -runtime-egress: %v", staged, err)
+		}
 	}
 }

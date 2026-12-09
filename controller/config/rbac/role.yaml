@@ -21,9 +21,9 @@ rules:
   - apiGroups: ["authentication.k8s.io"]
     resources: ["tokenreviews"]
     verbs: ["create"]
-  # Dispatch reads the caller's namespace for its UID, which each run carries so
-  # per-app runtime placement can tell that namespace from a later one of the same
-  # name. Read-only, and only get: the read is uncached.
+  # For per-app runtime placement, dispatch reads the caller's namespace for its
+  # UID, which the run carries so the provider can tell that namespace from a later
+  # one of the same name. Read-only, and only get: the read is uncached.
   - apiGroups: [""]
     resources: ["namespaces"]
     verbs: ["get"]

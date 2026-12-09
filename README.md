@@ -119,10 +119,12 @@ make public-key KUBECONFIG=/path/to/kubeconfig
     `kube-system`, `kube-public`, `kube-node-lease`, `aei-system` or its own
     namespace. The refusal prints the `kubectl` command that adopts the namespace for
     the run's owner, for an admin who has checked it.
-  - Dispatch reads the app's namespace UID when it authorizes a run (the controller
-    needs `get` on namespaces, in `controller/config/rbac/role.yaml`), and the run
-    carries it. A run still queued when its namespace is deleted and created again
-    is refused rather than placed as the new namespace's.
+  - For these runs, dispatch reads the app's namespace UID and then the AgentApp
+    straight from the API server, not the cache, and authorizes against that app (the
+    controller needs `get` on namespaces, in `controller/config/rbac/role.yaml`). The
+    run carries the UID. A run still queued when its namespace is deleted and created
+    again is refused rather than placed as the new namespace's. Runs on other classes
+    make neither read.
   - Anyone who can label or annotate namespaces can mark one for any owner, so keep
     that right with cluster admins before selecting on these labels in a
     NetworkPolicy.
@@ -146,18 +148,22 @@ make public-key KUBECONFIG=/path/to/kubeconfig
        `kubectl get ns <old> -o jsonpath='{.metadata.labels.agents\.x-k8s\.io/runtime-egress}'`.
        A new app with no old namespace follows the class's `runtimeEgress`.
     2. Create the new namespace, never apply over one: with
-       `ARGS=(-template '{app}-runtime' -namespace <ns> -app <app> -origin-uid "$(kubectl get ns <ns> -o jsonpath='{.metadata.uid}')" -runtime-egress <aei|admin>)`,
+       `origin_uid="$(kubectl get ns <ns> -o jsonpath='{.metadata.uid}')"` and
+       `ARGS=(-template '{app}-runtime' -namespace <ns> -app <app> -origin-uid "$origin_uid" -runtime-egress <aei|admin>)`,
        run `go -C providers run ./cmd/aei-runtime-namespace "${ARGS[@]}" -o yaml | kubectl create -f -`.
-       If it already exists, check its marks instead of overwriting them:
+       If it already exists, check its marks, and that its egress owner is the one
+       chosen in step 1, instead of overwriting them:
        `kubectl get ns <new> -o yaml | go -C providers run ./cmd/aei-runtime-namespace "${ARGS[@]}" -verify`.
        Adopt a namespace that fails the check only deliberately, with the command
        AEI's refusal prints.
     3. In each, recreate what the old one had: your egress NetworkPolicies, a
        ServiceAccount the class names, its RBAC or workload identity, pull secrets.
-    4. Point anything that selected an old name (a NetworkPolicy letting an app's
-       runtime in, say) at the new namespace or its owner labels.
+    4. Wherever something selects an old namespace (a NetworkPolicy letting an
+       app's runtime in, say), ADD the new namespace or its owner labels beside it.
+       Keep the old selector: runs still going in the old namespace need it.
     5. Re-apply `controller/config/rbac/role.yaml`, then upgrade the controller.
-       Delete the old namespaces once their runs finish.
+    6. Once an old namespace's last run finishes, remove its selectors from step 4,
+       then delete it.
 - A runtime namespace AEI creates enforces `restricted`, denies all
   ingress, and by default leaves its egress to AEI (label
   `agents.x-k8s.io/runtime-egress=aei`). There AEI keeps an egress NetworkPolicy,

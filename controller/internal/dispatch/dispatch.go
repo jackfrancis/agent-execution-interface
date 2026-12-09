@@ -24,6 +24,7 @@ import (
 
 	authnv1 "k8s.io/api/authentication/v1"
 	corev1 "k8s.io/api/core/v1"
+	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/types"
 	"k8s.io/client-go/kubernetes"
@@ -57,9 +58,9 @@ type Handler struct {
 	plane  *control.Plane
 	auth   Authenticator
 	client client.Client
-	// namespaces reads a caller's namespace for its UID (see SetNamespaceReader);
-	// nil leaves RunSpec.AppNamespaceUID empty.
-	namespaces client.Reader
+	// live reads, uncached, a caller's namespace and AgentApp for runs whose provider
+	// binds them to their origin (see SetLiveReader); nil refuses such runs.
+	live client.Reader
 
 	mu        sync.Mutex
 	launchers map[string]cachedLauncher // provider class name -> resolved launcher
@@ -93,25 +94,66 @@ func NewHandler(plane *control.Plane, auth Authenticator, c client.Client) *Hand
 	}
 }
 
-// SetNamespaceReader gives the handler a reader for Namespaces, ideally an uncached
-// one (the manager's API reader), so it need not watch every namespace. With it each
-// run carries the UID its namespace had when the run was authorized
-// (RunSpec.AppNamespaceUID), which a provider that places runs per app checks before
-// it provisions; without it, such providers refuse the run.
-func (h *Handler) SetNamespaceReader(r client.Reader) { h.namespaces = r }
+// SetLiveReader gives the handler an uncached reader (the manager's API reader), so
+// it need not watch every namespace. A run whose provider binds it to its origin
+// (aei.OriginBoundLauncher, such as per-app runtime namespaces) is admitted only
+// through it: the handler reads the caller's namespace UID, then the AgentApp, both
+// live, and the run carries that UID (RunSpec.AppNamespaceUID). Other runs never use
+// it. Without it, runs that need it are refused.
+func (h *Handler) SetLiveReader(r client.Reader) { h.live = r }
 
-// namespaceUID is the UID of namespace ns, or "" if there is no reader or the read
-// fails (logged: a provider that needs the UID then refuses the run, saying why).
-func (h *Handler) namespaceUID(ctx context.Context, ns string) string {
-	if h.namespaces == nil {
-		return ""
+// pinOrigin reads, live and in this order, the caller's namespace UID and the
+// AgentApp it dispatches as. Reading the UID first means the app read afterwards is
+// that namespace's (or the namespace is gone and the provider refuses the run for
+// its UID), never a registration cached from a namespace since deleted. It answers
+// the request itself when it fails.
+func (h *Handler) pinOrigin(w http.ResponseWriter, r *http.Request, namespace, appName string) (aeiv1.AgentApp, string, bool) {
+	var app aeiv1.AgentApp
+	log := ctrl.LoggerFrom(r.Context()).WithName("dispatch")
+	if h.live == nil {
+		log.Info("no live reader configured; refusing a run whose provider binds it to its origin namespace", "namespace", namespace, "app", appName)
+		http.Error(w, "dispatch cannot verify the app's namespace", http.StatusInternalServerError)
+		return app, "", false
 	}
-	var obj corev1.Namespace
-	if err := h.namespaces.Get(ctx, types.NamespacedName{Name: ns}, &obj); err != nil {
-		ctrl.LoggerFrom(ctx).WithName("dispatch").Info("could not read the caller's namespace UID; per-app runtime placement will refuse this run", "namespace", ns, "err", err.Error())
-		return ""
+	var ns corev1.Namespace
+	if err := h.live.Get(r.Context(), types.NamespacedName{Name: namespace}, &ns); err != nil {
+		if timedOut(w, r) {
+			return app, "", false
+		}
+		log.Info("could not read the caller's namespace", "namespace", namespace, "err", err.Error())
+		http.Error(w, "could not verify the app's namespace; nothing was started, retry", http.StatusServiceUnavailable)
+		return app, "", false
 	}
-	return string(obj.UID)
+	if err := h.live.Get(r.Context(), types.NamespacedName{Namespace: namespace, Name: appName}, &app); err != nil {
+		if timedOut(w, r) {
+			return app, "", false
+		}
+		if apierrors.IsNotFound(err) {
+			http.Error(w, "unknown app", http.StatusNotFound)
+			return app, "", false
+		}
+		log.Info("could not read the app", "namespace", namespace, "app", appName, "err", err.Error())
+		http.Error(w, "could not read the app; nothing was started, retry", http.StatusServiceUnavailable)
+		return app, "", false
+	}
+	return app, string(ns.UID), true
+}
+
+// admitCaller checks the caller against app: a declared dispatcher, requesting no
+// scope outside the app's ceiling. It answers the request itself when it refuses.
+func admitCaller(w http.ResponseWriter, app *aeiv1.AgentApp, caller Caller, requested []string) ([]string, bool) {
+	// Authorize: the caller SA must be a declared dispatcher of the app.
+	if !contains(app.Spec.Dispatchers, caller.ServiceAccount) {
+		http.Error(w, "caller not authorized for app", http.StatusForbidden)
+		return nil, false
+	}
+	// Least privilege: the run may request no scope outside the app's ceiling.
+	scopes, okScopes := boundScopes(requested, app.Spec.Identity.MaxScopes)
+	if !okScopes {
+		http.Error(w, "requested scope exceeds app policy", http.StatusForbidden)
+		return nil, false
+	}
+	return scopes, true
 }
 
 // RegisterRoutes mounts the data-plane routes on mux (alongside the runtime ABI).
@@ -157,10 +199,6 @@ func (h *Handler) dispatch(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	// The namespace's UID is read before the app, so a namespace deleted and created
-	// again from here on (the run may wait in the queue) cannot pass as this one.
-	namespaceUID := h.namespaceUID(r.Context(), caller.Namespace)
-
 	// The app registration lives in the caller's own namespace.
 	var app aeiv1.AgentApp
 	if err := h.client.Get(r.Context(), types.NamespacedName{Namespace: caller.Namespace, Name: req.App}, &app); err != nil {
@@ -170,15 +208,8 @@ func (h *Handler) dispatch(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, "unknown app", http.StatusNotFound)
 		return
 	}
-	// Authorize: the caller SA must be a declared dispatcher of the app.
-	if !contains(app.Spec.Dispatchers, caller.ServiceAccount) {
-		http.Error(w, "caller not authorized for app", http.StatusForbidden)
-		return
-	}
-	// Least privilege: the run may request no scope outside the app's ceiling.
-	scopes, okScopes := boundScopes(req.Identity.Scopes, app.Spec.Identity.MaxScopes)
-	if !okScopes {
-		http.Error(w, "requested scope exceeds app policy", http.StatusForbidden)
+	scopes, ok := admitCaller(w, &app, caller, req.Identity.Scopes)
+	if !ok {
 		return
 	}
 
@@ -190,6 +221,32 @@ func (h *Handler) dispatch(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, "provider class unavailable", http.StatusBadGateway)
 		return
 	}
+	launcher, driver, err := h.launcherForClass(class)
+	if err != nil {
+		http.Error(w, "provider unavailable", http.StatusBadGateway)
+		return
+	}
+
+	// A provider that binds the run to its origin namespace provisions for the UID
+	// the run carries. Pin it, and admit the run against the AgentApp read live after
+	// it, not the cached one above: after the namespace is deleted and created again,
+	// the cache may still hold the old tenant's registration.
+	var namespaceUID string
+	if ob, isOB := launcher.(aei.OriginBoundLauncher); isOB && ob.BindsOrigin(aei.RunSpec{App: req.App, AppNamespace: caller.Namespace}) {
+		live, uid, ok := h.pinOrigin(w, r, caller.Namespace, req.App)
+		if !ok {
+			return
+		}
+		if live.Spec.ProviderClassName != app.Spec.ProviderClassName {
+			http.Error(w, "the app changed during dispatch; nothing was started, retry", http.StatusServiceUnavailable)
+			return
+		}
+		if scopes, ok = admitCaller(w, &live, caller, req.Identity.Scopes); !ok {
+			return
+		}
+		app, namespaceUID = live, uid
+	}
+
 	requestedIdentity := aei.IdentityRequest{
 		Subject: req.Identity.Subject, Scopes: scopes, Audience: app.Spec.Identity.Audience,
 	}
@@ -208,11 +265,6 @@ func (h *Handler) dispatch(w http.ResponseWriter, r *http.Request) {
 	isolation := class.ResolveIsolation("")
 	if err := class.CheckIsolation(isolation, ""); err != nil {
 		http.Error(w, err.Error(), http.StatusUnprocessableEntity)
-		return
-	}
-	launcher, driver, err := h.launcherForClass(class)
-	if err != nil {
-		http.Error(w, "provider unavailable", http.StatusBadGateway)
 		return
 	}
 

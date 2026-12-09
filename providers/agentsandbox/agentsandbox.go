@@ -115,9 +115,16 @@ type Launcher struct {
 }
 
 var (
-	_ aei.Launcher      = (*Launcher)(nil)
-	_ aei.AsyncLauncher = (*Launcher)(nil)
+	_ aei.Launcher            = (*Launcher)(nil)
+	_ aei.AsyncLauncher       = (*Launcher)(nil)
+	_ aei.OriginBoundLauncher = (*Launcher)(nil)
 )
+
+// BindsOrigin reports whether spec runs in its app's own runtime namespace (a
+// per-app {app} namespace parameter), so it must carry its origin namespace UID.
+func (l *Launcher) BindsOrigin(spec aei.RunSpec) bool {
+	return runtimespec.BindsOrigin(l.opts.Namespace, spec)
+}
 
 // New builds a Launcher over the given dynamic client. build uses it in-cluster;
 // tests use it with a dynamic fake.

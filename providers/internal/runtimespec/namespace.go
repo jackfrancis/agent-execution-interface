@@ -75,6 +75,15 @@ func Namespace(param string, spec aei.RunSpec) (ns string, managed bool) {
 	return "default", false
 }
 
+// BindsOrigin reports whether Namespace places spec in a namespace owned by its
+// origin app, which EnsureRuntimeNamespace accepts only for the origin namespace UID
+// the run carries (aei.OriginBoundLauncher).
+func BindsOrigin(param string, spec aei.RunSpec) bool {
+	_, managed := Namespace(param, spec)
+	o := RunOwner(spec)
+	return managed && !o.Pool && o.Namespace != ""
+}
+
 // appNamespace is the managed runtime namespace for origin (originNS, app) under
 // template param (see Namespace).
 func appNamespace(param, originNS, app string) string {

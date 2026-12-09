@@ -7,11 +7,12 @@
 // Stage a namespace with kubectl create, never apply, so an existing namespace's
 // owner marks are never overwritten:
 //
-//	UID="$(kubectl get ns gofer -o jsonpath='{.metadata.uid}')"
-//	ARGS=(-template '{app}-runtime' -namespace gofer -app gofer -origin-uid "$UID" -runtime-egress aei)
+//	origin_uid="$(kubectl get ns gofer -o jsonpath='{.metadata.uid}')"
+//	ARGS=(-template '{app}-runtime' -namespace gofer -app gofer -origin-uid "$origin_uid" -runtime-egress aei)
 //	go -C providers run ./cmd/aei-runtime-namespace "${ARGS[@]}" -o yaml | kubectl create -f -
 //
-// If it already exists, check its marks instead (it prints why AEI would refuse it):
+// If it already exists, check its marks instead (it prints why AEI would refuse it,
+// and, given -runtime-egress, whether the namespace's egress owner differs):
 //
 //	kubectl get ns "$(go -C providers run ./cmd/aei-runtime-namespace "${ARGS[@]}")" -o yaml |
 //	  go -C providers run ./cmd/aei-runtime-namespace "${ARGS[@]}" -verify
@@ -43,6 +44,18 @@ func main() {
 	}
 }
 
+// egressProblem says how ns's egress owner differs from mode, or "" if it does not.
+func egressProblem(ns *corev1.Namespace, mode runtimespec.EgressMode) string {
+	label := runtimespec.EgressOwnerLabel + "=" + runtimespec.EgressOwnerAEI
+	switch has := ns.Labels[runtimespec.EgressOwnerLabel] == runtimespec.EgressOwnerAEI; {
+	case mode != runtimespec.EgressAdmin && !has:
+		return fmt.Sprintf("it lacks %s, so AEI would install no egress policy there (add it with kubectl label ns %s %s, or pass -runtime-egress admin)", label, ns.Name, label)
+	case mode == runtimespec.EgressAdmin && has:
+		return fmt.Sprintf("it has %s, so AEI, not the admin, owns its egress policy (remove it with kubectl label ns %s %s-, or pass -runtime-egress aei)", label, ns.Name, runtimespec.EgressOwnerLabel)
+	}
+	return ""
+}
+
 func run(args []string, in io.Reader, out io.Writer) error {
 	fs := flag.NewFlagSet("aei-runtime-namespace", flag.ContinueOnError)
 	template := fs.String("template", "", `the class's namespace parameter; must contain {app} (e.g. "{app}-runtime")`)
@@ -51,7 +64,7 @@ func run(args []string, in io.Reader, out io.Writer) error {
 	originUID := fs.String("origin-uid", "", "the origin namespace's UID (kubectl get ns <namespace> -o jsonpath='{.metadata.uid}'); required with -o yaml and -verify for an app")
 	egress := fs.String("runtime-egress", "", `who owns the namespace's egress: "aei" (or empty) or "admin". When moving from an old runtime namespace, use its own agents.x-k8s.io/runtime-egress label ("aei" only if it has runtime-egress=aei), not the class's runtimeEgress`)
 	output := fs.String("o", "name", `output: "name", or "yaml" (the Namespace manifest, for kubectl create)`)
-	verify := fs.Bool("verify", false, "read an existing Namespace (YAML or JSON) on stdin and check that AEI would place this owner's runs there")
+	verify := fs.Bool("verify", false, "read an existing Namespace (YAML or JSON) on stdin and check that AEI would place this owner's runs there and, with -runtime-egress, that its egress owner is the one given")
 	if err := fs.Parse(args); err != nil {
 		return err
 	}
@@ -89,6 +102,12 @@ func run(args []string, in io.Reader, out io.Writer) error {
 		}
 		if problem := runtimespec.OwnershipProblem(&ns, owner); problem != "" {
 			return fmt.Errorf("AEI would refuse namespace %q for %s: it has %s", name, owner, problem)
+		}
+		// -runtime-egress given: the namespace must have that egress owner too.
+		egressGiven := false
+		fs.Visit(func(f *flag.Flag) { egressGiven = egressGiven || f.Name == "runtime-egress" })
+		if problem := egressProblem(&ns, mode); egressGiven && problem != "" {
+			return fmt.Errorf("namespace %q is marked for %s, but %s", name, owner, problem)
 		}
 		_, err = fmt.Fprintf(out, "namespace %q is marked for %s\n", name, owner)
 		return err

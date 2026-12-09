@@ -96,8 +96,8 @@ type RunSpec struct {
 	AppNamespace string
 
 	// AppNamespaceUID is the UID of AppNamespace as the control plane read it when it
-	// authorized the run (empty if it could not, or the run has no AppNamespace). A
-	// provider that places runs per app compares it with the namespace's UID when it
+	// authorized the run. It is set for runs of an OriginBoundLauncher that binds them
+	// (empty otherwise). That provider compares it with the namespace's UID when it
 	// provisions, so a run queued before its namespace was deleted and created again
 	// (perhaps for another tenant) is never placed as the new namespace's.
 	AppNamespaceUID string
@@ -238,6 +238,17 @@ type PullCredentialLauncher interface {
 type ActorBoundPullCredentialLauncher interface {
 	PullCredentialLauncher
 	TicketActorHost(spec RunSpec) string
+}
+
+// OriginBoundLauncher is the optional capability of a provider that places a run
+// by its origin (one runtime namespace per AgentApp), so the run must carry
+// RunSpec.AppNamespaceUID. When BindsOrigin reports true for a run, the dispatcher
+// reads that UID live, then authorizes the run against a live read of the AgentApp,
+// never a cached one: a registration cached from a namespace since deleted must not
+// be paired with its replacement's UID. Other providers pay neither read.
+type OriginBoundLauncher interface {
+	Launcher
+	BindsOrigin(spec RunSpec) bool
 }
 
 // Warmer is the optional capability of a provider that materializes long-lived,
