@@ -2,10 +2,12 @@ package dispatch
 
 import (
 	"context"
+	"encoding/json"
 	"fmt"
 	"maps"
 	"net/http"
 	"net/http/httptest"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -108,6 +110,13 @@ func recordClass(uid string) *aeiv1.AgentProviderClass {
 // (recordClass), over a fake client the test edits, with funcs intercepting it.
 func recordServer(t *testing.T, funcs interceptor.Funcs) (*httptest.Server, client.Client) {
 	t.Helper()
+	return recordServerAPI(t, funcs, nil)
+}
+
+// recordServerAPI is recordServer with api as the handler's uncached reader
+// (nil: none, so the final checks read through the client).
+func recordServerAPI(t *testing.T, funcs interceptor.Funcs, api client.Reader) (*httptest.Server, client.Client) {
+	t.Helper()
 	drainLaunches()
 	scheme := runtime.NewScheme()
 	if err := aeiv1.AddToScheme(scheme); err != nil {
@@ -122,7 +131,11 @@ func recordServer(t *testing.T, funcs interceptor.Funcs) (*httptest.Server, clie
 	}
 	c := fake.NewClientBuilder().WithScheme(scheme).WithObjects(app, recordClass("uid-1")).WithInterceptorFuncs(funcs).Build()
 	plane := control.New(control.Config{Secret: []byte("k"), MaxQueued: 512})
-	h := NewHandler(plane, echoAuth{namespace: "team"}, c)
+	var opts []Option
+	if api != nil {
+		opts = append(opts, WithAPIReader(api))
+	}
+	h := NewHandler(plane, echoAuth{namespace: "team"}, c, opts...)
 	mux := http.NewServeMux()
 	plane.RegisterRoutes(mux)
 	h.RegisterRoutes(mux)
@@ -348,11 +361,23 @@ func TestConcurrentDispatchDuringClassEdits(t *testing.T) {
 	close(stop)
 	wg.Wait()
 
-	for range accepted.Load() {
-		got := nextLaunch(t)
-		if _, ok := valid.Load(got.params["namespace"]); !ok {
-			t.Fatalf("a run launched with namespace %q the class never had", got.params["namespace"])
+	// An accepted run whose class changed again before it left the queue fails its
+	// start check and launches nothing, so launches can be fewer than accepted runs.
+	launched := int64(0)
+	for {
+		select {
+		case got := <-recordLaunches:
+			launched++
+			if _, ok := valid.Load(got.params["namespace"]); !ok {
+				t.Fatalf("a run launched with namespace %q the class never had", got.params["namespace"])
+			}
+			continue
+		case <-time.After(500 * time.Millisecond):
 		}
+		break
+	}
+	if launched > accepted.Load() {
+		t.Fatalf("%d launches for %d accepted runs", launched, accepted.Load())
 	}
 	final := editClass(t, c, func(cl *aeiv1.AgentProviderClass) { cl.Spec.Parameters["namespace"] = "final" })
 	if code := dispatchOnce(t, srv); code != http.StatusAccepted {
@@ -360,5 +385,125 @@ func TestConcurrentDispatchDuringClassEdits(t *testing.T) {
 	}
 	if got := nextLaunch(t); got.params["namespace"] != final.Spec.Parameters["namespace"] {
 		t.Fatalf("dispatch after edits ran in namespace %q, want %q", got.params["namespace"], "final")
+	}
+}
+
+func classScheme(t *testing.T) *runtime.Scheme {
+	t.Helper()
+	s := runtime.NewScheme()
+	if err := aeiv1.AddToScheme(s); err != nil {
+		t.Fatal(err)
+	}
+	return s
+}
+
+func terminating(c *aeiv1.AgentProviderClass) *aeiv1.AgentProviderClass {
+	now := metav1.Now()
+	c.DeletionTimestamp, c.Finalizers = &now, []string{"example.com/hold"}
+	return c
+}
+
+// The final class check reads the API server, not the informer cache: while the
+// cache still holds the old class, a revocation, deletion, recreate or deletion in
+// progress the API server has already committed stops the dispatch.
+func TestDispatchFinalCheckReadsAPIServer(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		api  []client.Object
+	}{
+		{"grant revoked", []client.Object{func() *aeiv1.AgentProviderClass {
+			c := recordClass("uid-1")
+			c.Spec.IdentityGrants = nil
+			return c
+		}()}},
+		{"namespace edited", []client.Object{func() *aeiv1.AgentProviderClass {
+			c := recordClass("uid-1")
+			c.Spec.Parameters["namespace"] = "quarantine"
+			return c
+		}()}},
+		{"deleted", nil},
+		{"recreated", []client.Object{recordClass("uid-2")}},
+		{"terminating", []client.Object{terminating(recordClass("uid-1"))}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			api := fake.NewClientBuilder().WithScheme(classScheme(t)).WithObjects(tc.api...).Build()
+			srv, _ := recordServerAPI(t, interceptor.Funcs{}, api) // the client (cache) keeps the old class
+			if code := dispatchOnce(t, srv); code != http.StatusServiceUnavailable {
+				t.Fatalf("dispatch with a stale cache = %d, want 503", code)
+			}
+			noLaunch(t)
+		})
+	}
+
+	// The same class in both: the dispatch goes through.
+	api := fake.NewClientBuilder().WithScheme(classScheme(t)).WithObjects(recordClass("uid-1")).Build()
+	srv, _ := recordServerAPI(t, interceptor.Funcs{}, api)
+	if code := dispatchOnce(t, srv); code != http.StatusAccepted {
+		t.Fatalf("dispatch with an up-to-date cache = %d, want 202", code)
+	}
+	nextLaunch(t)
+}
+
+// A class whose deletion is in progress (held by a finalizer, still readable with
+// its UID and spec) dispatches nothing.
+func TestDispatchTerminatingClassIsUnavailable(t *testing.T) {
+	srv, c := recordServer(t, interceptor.Funcs{})
+	editClass(t, c, func(cl *aeiv1.AgentProviderClass) { cl.Finalizers = []string{"example.com/hold"} })
+	if err := c.Delete(context.Background(), recordClass("uid-1")); err != nil {
+		t.Fatal(err)
+	}
+	if code := dispatchOnce(t, srv); code != http.StatusBadGateway {
+		t.Fatalf("dispatch on a terminating class = %d, want 502", code)
+	}
+	noLaunch(t)
+}
+
+// A run accepted before a class change but not yet started never starts with the
+// old settings: the class is checked again, from the API server, when the run
+// leaves the plane's queue, and the run fails without launching.
+func TestDispatchAcceptedRunRechecksClassAtStart(t *testing.T) {
+	var gets atomic.Int64
+	api := fake.NewClientBuilder().WithScheme(classScheme(t)).WithObjects(recordClass("uid-1")).
+		WithInterceptorFuncs(interceptor.Funcs{
+			Get: func(ctx context.Context, c client.WithWatch, key client.ObjectKey, obj client.Object, opts ...client.GetOption) error {
+				if err := c.Get(ctx, key, obj, opts...); err != nil {
+					return err
+				}
+				// The admin revokes the grant right after the run is accepted.
+				if cl, ok := obj.(*aeiv1.AgentProviderClass); ok && gets.Add(1) == 1 {
+					edited := cl.DeepCopy()
+					edited.Spec.IdentityGrants = nil
+					return c.Update(ctx, edited)
+				}
+				return nil
+			},
+		}).Build()
+	srv, _ := recordServerAPI(t, interceptor.Funcs{}, api)
+	resp := do(t, http.MethodPost, srv.URL+"/aei/v1alpha1/dispatch", "pyfer",
+		dispatchRequest{App: "pyfer", TaskRef: "item://1", TimeoutSeconds: 30})
+	var body struct{ RunID string }
+	err := json.NewDecoder(resp.Body).Decode(&body)
+	_ = resp.Body.Close()
+	if resp.StatusCode != http.StatusAccepted || err != nil {
+		t.Fatalf("dispatch = %d (%v), want 202", resp.StatusCode, err)
+	}
+	noLaunch(t)
+
+	deadline := time.Now().Add(5 * time.Second)
+	for {
+		resp := do(t, http.MethodGet, srv.URL+"/aei/v1alpha1/runs/"+body.RunID, "pyfer", nil)
+		var st struct{ Phase, Message string }
+		_ = json.NewDecoder(resp.Body).Decode(&st)
+		_ = resp.Body.Close()
+		if st.Phase == "Failed" {
+			if !strings.Contains(st.Message, "not started") || !strings.Contains(st.Message, "provider class changed") {
+				t.Fatalf("run message %q, want it not started because the class changed", st.Message)
+			}
+			return
+		}
+		if time.Now().After(deadline) {
+			t.Fatalf("run phase %q, want Failed", st.Phase)
+		}
+		time.Sleep(10 * time.Millisecond)
 	}
 }

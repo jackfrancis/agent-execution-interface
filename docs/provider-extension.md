@@ -139,6 +139,7 @@ gateway ecosystems use — with an in-process gRPC plugin held in reserve.
 ## 7. Resolved decisions
 
 - **Provider selection stays a name on an admin-owned class** (`AgentProviderClass.spec.provider`), resolved by the core controller via `aei.Build`, mirroring `StorageClass`→provisioner. Unchanged.
+- **A provider may implement `io.Closer`.** When an admin edits or recreates a class, the controller retires the launcher built from the old class and calls its `Close`, if it has one. Runs already started on that launcher may still be in flight, so `Close` must not cut them off: release resources once the last call using them finishes. The agent-substrate provider closes its ate-api connection that way.
 - **Non-Go providers need no gRPC to start.** The delegating adapter and controller-per-class paths make the provider persona language-agnostic with zero new machinery; gRPC is an optimization for a specific (single-core-controller + non-Go plugin) case, not a prerequisite.
 - **gRPC, when built, is additive.** It is a `Factory` kind in the existing registry, not a core rewrite — so deferring it forecloses nothing.
 

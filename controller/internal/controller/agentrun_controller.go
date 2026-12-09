@@ -39,6 +39,12 @@ type AgentRunReconciler struct {
 	// Plane is the shared control plane; the manager serves Plane.Handler() so
 	// runtimes can call /complete, /redeem, /vend.
 	Plane *control.Plane
+	// APIReader is the uncached reader (the manager's GetAPIReader) used to confirm
+	// a run's provider class is unchanged right before the run is dispatched and
+	// again right before it starts. Nil reads through Client, which in a manager
+	// is the informer cache and can briefly miss an edit the API server has
+	// already committed.
+	APIReader client.Reader
 
 	mu        sync.Mutex
 	inflight  map[types.UID]bool
@@ -88,11 +94,16 @@ func (r *AgentRunReconciler) Reconcile(ctx context.Context, req ctrl.Request) (c
 	if err != nil {
 		return ctrl.Result{}, r.fail(ctx, &run, "ProviderBuildFailed", err)
 	}
-	// Resolve the class again before dispatching: one deleted, recreated or edited
-	// since the checks above must not run with the settings it had then. Requeue,
-	// so the next reconcile admits the run against the class as it is now.
-	if fresh, err := r.resolveClass(ctx, run.Spec.ProviderClassName); err != nil || !built.Matches(fresh) {
-		return ctrl.Result{}, launchercache.ErrClassChanged
+	// Resolve the class again, from the API server, before dispatching: one
+	// deleted, recreated, edited or terminating since the checks above must not run
+	// with the settings it had then. Requeue, so the next reconcile admits the run
+	// against the class as it is now. The same check runs again when the run
+	// leaves the plane's queue to start; a change in between fails the run.
+	recheck := func(ctx context.Context) error {
+		return launchercache.Recheck(ctx, r.classReader(), run.Spec.ProviderClassName, built)
+	}
+	if err := recheck(ctx); err != nil {
+		return ctrl.Result{}, err
 	}
 
 	run.Status.Phase = aeiv1.PhaseRunning
@@ -105,7 +116,7 @@ func (r *AgentRunReconciler) Reconcile(ctx context.Context, req ctrl.Request) (c
 		return ctrl.Result{}, err
 	}
 
-	go r.runAndReport(req.NamespacedName, launcher, spec, class.Name)
+	go r.runAndReport(req.NamespacedName, launcher, spec, class.Name, recheck)
 	dispatched = true
 	return ctrl.Result{}, nil
 }
@@ -114,9 +125,10 @@ func (r *AgentRunReconciler) Reconcile(ctx context.Context, req ctrl.Request) (c
 // it races the callback, the watch, and the deadline) and records the terminal
 // outcome on the AgentRun's status, retrying on write conflicts. className is the
 // launcher's provider class, its stable identity for the plane's per-provider
-// credential-check bound.
-func (r *AgentRunReconciler) runAndReport(nn types.NamespacedName, launcher aei.Launcher, spec aei.RunSpec, className string) {
-	res, _ := r.Plane.RunWithOptions(context.Background(), launcher, spec, control.WithProviderClass(className))
+// credential-check bound. startCheck runs when the run leaves the plane's queue,
+// before its credential is minted; an error fails the run without starting it.
+func (r *AgentRunReconciler) runAndReport(nn types.NamespacedName, launcher aei.Launcher, spec aei.RunSpec, className string, startCheck func(context.Context) error) {
+	res, _ := r.Plane.RunWithOptions(context.Background(), launcher, spec, control.WithProviderClass(className), control.WithStartCheck(startCheck))
 
 	_ = retry.RetryOnConflict(retry.DefaultRetry, func() error {
 		var run aeiv1.AgentRun
@@ -144,25 +156,21 @@ func (r *AgentRunReconciler) runAndReport(nn types.NamespacedName, launcher aei.
 }
 
 // resolveClass fetches the named AgentProviderClass, or the cluster default when
-// the name is empty.
+// the name is empty. A class being deleted is unavailable.
 func (r *AgentRunReconciler) resolveClass(ctx context.Context, name string) (*aeiv1.AgentProviderClass, error) {
-	if name != "" {
-		var c aeiv1.AgentProviderClass
-		if err := r.Get(ctx, types.NamespacedName{Name: name}, &c); err != nil {
-			return nil, fmt.Errorf("provider class %q: %w", name, err)
-		}
-		return &c, nil
+	c, err := launchercache.Resolve(ctx, r.Client, name)
+	if err != nil && name != "" {
+		return nil, fmt.Errorf("provider class %q: %w", name, err)
 	}
-	var list aeiv1.AgentProviderClassList
-	if err := r.List(ctx, &list); err != nil {
-		return nil, err
+	return c, err
+}
+
+// classReader is where the final class checks read: the API server when set.
+func (r *AgentRunReconciler) classReader() client.Reader {
+	if r.APIReader != nil {
+		return r.APIReader
 	}
-	for i := range list.Items {
-		if list.Items[i].Annotations[aeiv1.IsDefaultClassAnnotation] == "true" {
-			return &list.Items[i], nil
-		}
-	}
-	return nil, fmt.Errorf("no providerClassName set and no default AgentProviderClass")
+	return r.Client
 }
 
 // launcherFor returns the provider built from this exact class (its UID and spec,

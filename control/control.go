@@ -455,7 +455,7 @@ func (p *Plane) RunWithOptions(ctx context.Context, launcher aei.Launcher, spec 
 
 	// race releases admission when the create gives its slot back, which for a
 	// blocking Launch can be after Run returns.
-	res, _, err = p.race(ctx, launcher, spec, done, release, providerKey(launcher, o.class), nil)
+	res, _, err = p.race(ctx, launcher, spec, done, release, providerKey(launcher, o.class), nil, o.startCheck)
 	// Commit through the Store, first writer wins, and report what it holds, so
 	// Run and GET /runs/{id} agree: an outcome a peer replica recorded first (a
 	// /complete, or a /redeem that failed to mint) is this run's outcome, even
@@ -542,7 +542,7 @@ func (p *Plane) Submit(_ context.Context, launcher aei.Launcher, spec aei.RunSpe
 		// bounded only by the run deadline (the universal backstop).
 		ctx, cancel := withRunDeadline(context.Background(), spec)
 		defer cancel()
-		res, h, _ := p.race(ctx, launcher, spec, done, release, providerKey(launcher, o.class), clock)
+		res, h, _ := p.race(ctx, launcher, spec, done, release, providerKey(launcher, o.class), clock, o.startCheck)
 		// The run's times end where its outcome was decided, not after the store
 		// write below: freezing the clock here keeps a slow write from stretching
 		// the run or its queue wait, and a Dispatch that returns after the
@@ -564,8 +564,9 @@ func (p *Plane) Submit(_ context.Context, launcher aei.Launcher, spec aei.RunSpe
 type SubmitOption func(*submitOptions)
 
 type submitOptions struct {
-	provider string
-	class    string
+	provider   string
+	class      string
+	startCheck func(context.Context) error
 }
 
 // WithProvider names the provider the caller resolved for the run (e.g. the
@@ -586,6 +587,17 @@ func WithProvider(name string) SubmitOption {
 // timeout.
 func WithProviderClass(name string) SubmitOption {
 	return func(o *submitOptions) { o.class = name }
+}
+
+// WithStartCheck sets a check the run must pass to start. The plane calls it once
+// the run holds its create slot — after any wait in the queue — and before it
+// mints the run's credential or calls the provider, under the run's create
+// budget. An error fails the run without starting it: no credential is minted and
+// the provider is never called. A caller uses it to confirm that what the run was
+// admitted against (for example its provider class) still holds when the
+// workload is about to start, not only when the run was accepted.
+func WithStartCheck(check func(ctx context.Context) error) SubmitOption {
+	return func(o *submitOptions) { o.startCheck = check }
 }
 
 // observe reports a run's terminal outcome to the metrics Observer (the metrics
@@ -804,7 +816,7 @@ func (p *Plane) winner(runID string) (RunState, bool) {
 // run instead of being dropped. clock, when non-nil, is stamped when the run gets
 // its create slot and when an async Dispatch returns (queue wait and dispatch
 // latency metrics).
-func (p *Plane) race(ctx context.Context, launcher aei.Launcher, spec aei.RunSpec, done chan aei.Result, created func(), provKey any, clock *runClock) (aei.Result, aei.Handle, error) {
+func (p *Plane) race(ctx context.Context, launcher aei.Launcher, spec aei.RunSpec, done chan aei.Result, created func(), provKey any, clock *runClock, startCheck func(context.Context) error) (aei.Result, aei.Handle, error) {
 	type outcome struct {
 		res         aei.Result
 		dispatchErr error
@@ -891,6 +903,21 @@ func (p *Plane) race(ctx context.Context, launcher aei.Launcher, spec aei.RunSpe
 				return fmt.Errorf("control: provider create did not finish within %s: %w", p.createTimeout, err)
 			}
 			return err
+		}
+		// The caller's start check (WithStartCheck) runs now that the run is out of
+		// the queue, before anything is minted or created, so a run admitted
+		// against something that has since changed never starts.
+		if startCheck != nil {
+			if err := startCheck(createCtx); err != nil {
+				if ctx.Err() != nil {
+					err = context.Cause(ctx)
+				} else {
+					err = createErr(fmt.Errorf("control: run not started: %w", err))
+				}
+				endCreate()
+				notDispatched(err)
+				return
+			}
 		}
 		// Minting runs under the deadline too: a slow credential issuer cannot
 		// hold the run open, and a run whose deadline passed while its credential

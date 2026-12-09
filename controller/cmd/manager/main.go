@@ -106,7 +106,9 @@ func main() {
 		os.Exit(1)
 	}
 	auth := buildAuthenticator(clientset, dispatchAudience, log)
-	disp := dispatch.NewHandler(plane, auth, mgr.GetClient())
+	// Class checks right before a run is accepted or started read the API server,
+	// not the informer cache, so a committed class edit or deletion is never missed.
+	disp := dispatch.NewHandler(plane, auth, mgr.GetClient(), dispatch.WithAPIReader(mgr.GetAPIReader()))
 
 	// Two listeners, so a NetworkPolicy (which matches ports, not paths) can admit
 	// runtime pods and Prometheus to the ABI while only apps reach dispatch. The
@@ -129,7 +131,7 @@ func main() {
 		}
 	}
 
-	r := &ctrlpkg.AgentRunReconciler{Client: mgr.GetClient(), Scheme: mgr.GetScheme(), Plane: plane}
+	r := &ctrlpkg.AgentRunReconciler{Client: mgr.GetClient(), APIReader: mgr.GetAPIReader(), Scheme: mgr.GetScheme(), Plane: plane}
 	if err := r.SetupWithManager(mgr); err != nil {
 		log.Error(err, "unable to set up reconciler")
 		os.Exit(1)
@@ -137,7 +139,7 @@ func main() {
 
 	// Eagerly warm durable apps' actors (a no-op for per-run providers) so the first
 	// dispatch does not pay the golden-snapshot cold start.
-	appWarmer := &ctrlpkg.AgentAppReconciler{Client: mgr.GetClient(), Scheme: mgr.GetScheme()}
+	appWarmer := &ctrlpkg.AgentAppReconciler{Client: mgr.GetClient(), APIReader: mgr.GetAPIReader(), Scheme: mgr.GetScheme()}
 	if err := appWarmer.SetupWithManager(mgr); err != nil {
 		log.Error(err, "unable to set up agentapp warming reconciler")
 		os.Exit(1)

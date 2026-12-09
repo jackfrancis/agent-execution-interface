@@ -53,9 +53,10 @@ type Authenticator interface {
 // Handler serves the data-plane dispatch API. It holds the shared control plane
 // (so /complete callbacks correlate) and resolves a launcher per provider class.
 type Handler struct {
-	plane  *control.Plane
-	auth   Authenticator
-	client client.Client
+	plane     *control.Plane
+	auth      Authenticator
+	client    client.Client
+	apiReader client.Reader // uncached reads for the final class checks; nil uses client
 
 	launchers *launchercache.Cache // launcher per provider class incarnation and spec
 
@@ -70,16 +71,40 @@ type owner struct{ Namespace, App string }
 // short back-off is enough for the queue to drain.
 const overloadRetryAfter = "1"
 
+// Option configures a Handler.
+type Option func(*Handler)
+
+// WithAPIReader sets the uncached reader (the manager's GetAPIReader) the handler
+// uses to confirm, right before a run is accepted and again right before it
+// starts, that its provider class is unchanged. Without it those checks read
+// through the handler's client, which in a manager is the informer cache and can
+// briefly miss a class edit or deletion the API server has already committed.
+func WithAPIReader(r client.Reader) Option {
+	return func(h *Handler) { h.apiReader = r }
+}
+
 // NewHandler builds a dispatch handler over the shared plane, an authenticator,
 // and a Kubernetes client (used to read AgentApp / AgentProviderClass).
-func NewHandler(plane *control.Plane, auth Authenticator, c client.Client) *Handler {
-	return &Handler{
+func NewHandler(plane *control.Plane, auth Authenticator, c client.Client, opts ...Option) *Handler {
+	h := &Handler{
 		plane:     plane,
 		auth:      auth,
 		client:    c,
 		launchers: launchercache.New(nil),
 		owners:    map[string]owner{},
 	}
+	for _, opt := range opts {
+		opt(h)
+	}
+	return h
+}
+
+// classReader is where the final class checks read: the API server when set.
+func (h *Handler) classReader() client.Reader {
+	if h.apiReader != nil {
+		return h.apiReader
+	}
+	return h.client
 }
 
 // RegisterRoutes mounts the data-plane routes on mux (alongside the runtime ABI).
@@ -191,10 +216,17 @@ func (h *Handler) dispatch(w http.ResponseWriter, r *http.Request) {
 		Identity:     requestedIdentity, // the app fixes the audience; the admin grant bounds it
 		Deadline:     control.DeadlineFromSeconds(req.TimeoutSeconds),
 	}
-	// Resolve the class again right before launching: one deleted, recreated or
-	// edited since the checks above (a revoked grant, another namespace, endpoint
-	// or provider) must not be dispatched with the settings it had when admitted.
-	if fresh, err := h.resolveClass(r.Context(), app.Spec.ProviderClassName); err != nil || !built.Matches(fresh) {
+	// Resolve the class again, from the API server, right before accepting the
+	// run: one deleted, recreated, edited or terminating since the checks above (a
+	// revoked grant, another namespace, endpoint or provider) must not be
+	// dispatched with the settings it had when admitted. The same check runs again
+	// when the run leaves the plane's queue to start (WithStartCheck), so a run
+	// accepted before a change but not yet started never starts with the old
+	// settings either.
+	recheck := func(ctx context.Context) error {
+		return launchercache.Recheck(ctx, h.classReader(), app.Spec.ProviderClassName, built)
+	}
+	if err := recheck(r.Context()); err != nil {
 		if timedOut(w, r) {
 			return
 		}
@@ -207,7 +239,7 @@ func (h *Handler) dispatch(w http.ResponseWriter, r *http.Request) {
 	if timedOut(w, r) {
 		return
 	}
-	runID, err := h.plane.Submit(r.Context(), launcher, spec, control.WithProvider(class.Spec.Provider), control.WithProviderClass(class.Name))
+	runID, err := h.plane.Submit(r.Context(), launcher, spec, control.WithProvider(class.Spec.Provider), control.WithProviderClass(class.Name), control.WithStartCheck(recheck))
 	if errors.Is(err, control.ErrOverloaded) {
 		// At the dispatch bound: refuse at once so the caller can back off and
 		// retry, rather than queueing without limit. Nothing was recorded.
@@ -309,23 +341,7 @@ func (h *Handler) launcherForClass(class *aeiv1.AgentProviderClass) (aei.Launche
 }
 
 func (h *Handler) resolveClass(ctx context.Context, name string) (*aeiv1.AgentProviderClass, error) {
-	if name != "" {
-		var c aeiv1.AgentProviderClass
-		if err := h.client.Get(ctx, types.NamespacedName{Name: name}, &c); err != nil {
-			return nil, err
-		}
-		return &c, nil
-	}
-	var list aeiv1.AgentProviderClassList
-	if err := h.client.List(ctx, &list); err != nil {
-		return nil, err
-	}
-	for i := range list.Items {
-		if list.Items[i].Annotations[aeiv1.IsDefaultClassAnnotation] == "true" {
-			return &list.Items[i], nil
-		}
-	}
-	return nil, errors.New("no providerClassName and no default AgentProviderClass")
+	return launchercache.Resolve(ctx, h.client, name)
 }
 
 func (h *Handler) setOwner(runID string, o owner) {

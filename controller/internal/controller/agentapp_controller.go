@@ -2,12 +2,10 @@ package controller
 
 import (
 	"context"
-	"fmt"
 	"sync"
 	"time"
 
 	"k8s.io/apimachinery/pkg/runtime"
-	"k8s.io/apimachinery/pkg/types"
 	ctrl "sigs.k8s.io/controller-runtime"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 	"sigs.k8s.io/controller-runtime/pkg/log"
@@ -33,6 +31,10 @@ const warmRequeue = 30 * time.Second
 type AgentAppReconciler struct {
 	client.Client
 	Scheme *runtime.Scheme
+
+	// APIReader is the uncached reader (the manager's GetAPIReader) used to confirm
+	// the class is unchanged right before warming. Nil reads through Client.
+	APIReader client.Reader
 
 	// build resolves the provider launcher for a class; nil uses the registry
 	// (aei.Build), same as the run reconciler. Overridable in tests.
@@ -67,10 +69,15 @@ func (r *AgentAppReconciler) Reconcile(ctx context.Context, req ctrl.Request) (c
 	if !ok {
 		return ctrl.Result{}, nil // a per-run provider: nothing to pre-provision
 	}
-	// Resolve the class again before warming: one deleted, recreated or edited since
-	// it was resolved must not provision with the settings it had then.
-	if fresh, err := r.resolveClass(ctx, app.Spec.ProviderClassName); err != nil || !built.Matches(fresh) {
-		return ctrl.Result{}, launchercache.ErrClassChanged
+	// Resolve the class again, from the API server, before warming: one deleted,
+	// recreated, edited or terminating since it was resolved must not provision
+	// with the settings it had then.
+	reader := client.Reader(r.Client)
+	if r.APIReader != nil {
+		reader = r.APIReader
+	}
+	if err := launchercache.Recheck(ctx, reader, app.Spec.ProviderClassName, built); err != nil {
+		return ctrl.Result{}, err
 	}
 	spec := aei.RunSpec{App: app.Name, AppNamespace: app.Namespace, Image: app.Spec.Image}
 	if err := warmer.Warm(ctx, spec); err != nil {
@@ -82,25 +89,10 @@ func (r *AgentAppReconciler) Reconcile(ctx context.Context, req ctrl.Request) (c
 	return ctrl.Result{}, nil
 }
 
-// resolveClass gets the named class, or the cluster default when the app names none.
+// resolveClass gets the named class, or the cluster default when the app names
+// none. A class being deleted is unavailable.
 func (r *AgentAppReconciler) resolveClass(ctx context.Context, name string) (*aeiv1.AgentProviderClass, error) {
-	if name != "" {
-		var c aeiv1.AgentProviderClass
-		if err := r.Get(ctx, types.NamespacedName{Name: name}, &c); err != nil {
-			return nil, err
-		}
-		return &c, nil
-	}
-	var list aeiv1.AgentProviderClassList
-	if err := r.List(ctx, &list); err != nil {
-		return nil, err
-	}
-	for i := range list.Items {
-		if list.Items[i].Annotations[aeiv1.IsDefaultClassAnnotation] == "true" {
-			return &list.Items[i], nil
-		}
-	}
-	return nil, fmt.Errorf("no providerClassName and no default AgentProviderClass")
+	return launchercache.Resolve(ctx, r.Client, name)
 }
 
 // launcherFor returns the provider built from this exact class (its UID and spec,

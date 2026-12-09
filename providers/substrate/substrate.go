@@ -16,6 +16,7 @@ import (
 	"crypto/sha256"
 	"encoding/hex"
 	"fmt"
+	"io"
 	"log/slog"
 	"net/http"
 	"os"
@@ -326,6 +327,7 @@ var (
 	_ aei.ActorBoundPullCredentialLauncher = (*Launcher)(nil)
 	_ aei.Warmer                           = (*Launcher)(nil)
 	_ aei.SessionWarmable                  = (*Launcher)(nil)
+	_ io.Closer                            = (*Launcher)(nil)
 )
 
 // warmupBackoffStart/Max bound the dispatch retry when the router reports the actor
@@ -373,6 +375,23 @@ func build(cfg aei.Config) (aei.Launcher, error) {
 			"router", l.opts.RouterURL, "actor", l.opts.actorIdentity(), "atespace", l.opts.Atespace, "autoProvision", l.dyn != nil)
 	}
 	return l, nil
+}
+
+// Close retires the launcher when the controller replaces it (its provider class
+// was edited or recreated). It is safe to call while runs started through the
+// launcher are still under way: the ate-api connection is closed once the last
+// call using it finishes, and only idle registry connections are dropped. A run
+// that provisions after Close still works, on a connection of its own that is
+// closed when it is done.
+func (l *Launcher) Close() error {
+	var err error
+	if c, ok := l.actors.(io.Closer); ok {
+		err = c.Close()
+	}
+	if c, ok := l.entry.(interface{ closeIdleConnections() }); ok {
+		c.closeIdleConnections()
+	}
+	return err
 }
 
 // PullsCredential is true: a durable actor's RAM is snapshotted, so a live token

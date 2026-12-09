@@ -69,9 +69,10 @@ func TestMain(m *testing.M) {
 	}
 
 	reconciler := &AgentRunReconciler{
-		Client: mgr.GetClient(),
-		Scheme: mgr.GetScheme(),
-		Plane:  control.New(control.Config{Secret: []byte("envtest-secret")}),
+		Client:    mgr.GetClient(),
+		APIReader: mgr.GetAPIReader(),
+		Scheme:    mgr.GetScheme(),
+		Plane:     control.New(control.Config{Secret: []byte("envtest-secret")}),
 	}
 	if err := reconciler.SetupWithManager(mgr); err != nil {
 		panic("setup reconciler: " + err.Error())

@@ -5,11 +5,13 @@ import (
 	"errors"
 	"fmt"
 	"maps"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
 
+	apimeta "k8s.io/apimachinery/pkg/api/meta"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/runtime"
 	"k8s.io/apimachinery/pkg/types"
@@ -154,12 +156,18 @@ type runHarness struct {
 
 func newRunHarness(t *testing.T, funcs interceptor.Funcs) *runHarness {
 	t.Helper()
+	return newRunHarnessAPI(t, funcs, nil)
+}
+
+// newRunHarnessAPI is newRunHarness with api as the reconciler's uncached reader.
+func newRunHarnessAPI(t *testing.T, funcs interceptor.Funcs, api client.Reader) *runHarness {
+	t.Helper()
 	drainRecorded()
 	class := cacheClass("cache-run-class", "uid-1")
 	c := fake.NewClientBuilder().WithScheme(cacheScheme(t)).WithStatusSubresource(&aeiv1.AgentRun{}).
 		WithObjects(class).WithInterceptorFuncs(funcs).Build()
 	return &runHarness{t: t, c: c, class: class.Name, r: &AgentRunReconciler{
-		Client: c, Scheme: c.Scheme(), Plane: control.New(control.Config{Secret: []byte("k"), MaxQueued: 512}),
+		Client: c, APIReader: api, Scheme: c.Scheme(), Plane: control.New(control.Config{Secret: []byte("k"), MaxQueued: 512}),
 		inflight: map[types.UID]bool{},
 	}}
 }
@@ -341,17 +349,35 @@ func TestAgentRunConcurrentReconcileDuringClassEdits(t *testing.T) {
 	workers.Wait()
 	close(stop)
 	editor.Wait()
-	for range dispatched.Load() {
-		got := nextRecorded(t)
-		if _, ok := valid.Load(got.params["namespace"]); !ok {
-			t.Fatalf("a run launched with namespace %q the class never had", got.params["namespace"])
+	// A dispatched run whose class changed again before it left the queue fails
+	// its start check and launches nothing, so launches can be fewer than runs.
+	launched := int64(0)
+	for {
+		select {
+		case got := <-recordingLaunches:
+			launched++
+			if _, ok := valid.Load(got.params["namespace"]); !ok {
+				t.Fatalf("a run launched with namespace %q the class never had", got.params["namespace"])
+			}
+			continue
+		case <-time.After(500 * time.Millisecond):
 		}
+		break
+	}
+	if launched > dispatched.Load() {
+		t.Fatalf("%d launches for %d dispatched runs", launched, dispatched.Load())
 	}
 }
 
 // --- AgentApp warmer ---
 
 func warmHarness(t *testing.T, funcs interceptor.Funcs) (client.Client, *AgentAppReconciler, ctrl.Request) {
+	t.Helper()
+	return warmHarnessAPI(t, funcs, nil)
+}
+
+// warmHarnessAPI is warmHarness with api as the warmer's uncached reader.
+func warmHarnessAPI(t *testing.T, funcs interceptor.Funcs, api client.Reader) (client.Client, *AgentAppReconciler, ctrl.Request) {
 	t.Helper()
 	drainRecorded()
 	app := &aeiv1.AgentApp{
@@ -362,7 +388,7 @@ func warmHarness(t *testing.T, funcs interceptor.Funcs) (client.Client, *AgentAp
 		WithObjects(app, cacheClass("cache-warm-class", "uid-1")).WithInterceptorFuncs(funcs).Build()
 	// No build override: the warmer resolves the provider from the registry, as in
 	// a deployed manager.
-	r := &AgentAppReconciler{Client: c, Scheme: c.Scheme()}
+	r := &AgentAppReconciler{Client: c, APIReader: api, Scheme: c.Scheme()}
 	return c, r, ctrl.Request{NamespacedName: types.NamespacedName{Name: app.Name, Namespace: app.Namespace}}
 }
 
@@ -436,61 +462,205 @@ func TestAgentAppRechecksClassBeforeWarm(t *testing.T) {
 	}
 }
 
-// TestAgentRunEnvtestPicksUpClassEdit drives the manager-run reconciler against a
-// real API server: an edit to the class reaches new runs, and so does a delete and
-// recreate, with no manager restart.
-func TestAgentRunEnvtestPicksUpClassEdit(t *testing.T) {
+// staleCacheCases are class states the API server has committed while the
+// informer cache (the reconciler's Client) still holds the original class.
+func staleCacheCases(name string) []struct {
+	name string
+	api  []client.Object
+} {
+	edited := cacheClass(name, "uid-1")
+	edited.Spec.Parameters["namespace"] = "quarantine"
+	gone := cacheClass(name, "uid-1")
+	now := metav1.Now()
+	gone.DeletionTimestamp, gone.Finalizers = &now, []string{"example.com/hold"}
+	return []struct {
+		name string
+		api  []client.Object
+	}{
+		{"edited", []client.Object{edited}},
+		{"deleted", nil},
+		{"recreated", []client.Object{cacheClass(name, "uid-2")}},
+		{"terminating", []client.Object{gone}},
+	}
+}
+
+func TestAgentRunFinalCheckReadsAPIServer(t *testing.T) {
+	for _, tc := range staleCacheCases("cache-run-class") {
+		t.Run(tc.name, func(t *testing.T) {
+			api := fake.NewClientBuilder().WithScheme(cacheScheme(t)).WithObjects(tc.api...).Build()
+			h := newRunHarnessAPI(t, interceptor.Funcs{}, api)
+			if _, err := h.r.Reconcile(context.Background(), h.newRun()); !errors.Is(err, launchercache.ErrClassChanged) {
+				t.Fatalf("reconcile with a stale cache = %v, want ErrClassChanged", err)
+			}
+			noneRecorded(t)
+		})
+	}
+}
+
+func TestAgentRunTerminatingClassFails(t *testing.T) {
+	h := newRunHarness(t, interceptor.Funcs{})
+	updateClass(t, h.c, h.class, func(c *aeiv1.AgentProviderClass) { c.Finalizers = []string{"example.com/hold"} })
+	if err := h.c.Delete(context.Background(), cacheClass(h.class, "uid-1")); err != nil {
+		t.Fatal(err)
+	}
+	req := h.newRun()
+	if _, err := h.r.Reconcile(context.Background(), req); err != nil {
+		t.Fatalf("reconcile: %v", err)
+	}
+	noneRecorded(t)
+	var run aeiv1.AgentRun
+	if err := h.c.Get(context.Background(), req.NamespacedName, &run); err != nil {
+		t.Fatal(err)
+	}
+	cond := apimeta.FindStatusCondition(run.Status.Conditions, "Finished")
+	if run.Status.Phase != aeiv1.PhaseFailed || cond == nil || cond.Reason != "ClassResolutionFailed" {
+		t.Fatalf("run on a terminating class: phase %q, condition %+v; want Failed ClassResolutionFailed", run.Status.Phase, cond)
+	}
+}
+
+// A run dispatched before a class change but not yet started fails without
+// starting: the class is checked again, from the API server, when the run leaves
+// the plane's queue.
+func TestAgentRunRechecksClassAtStart(t *testing.T) {
+	var gets atomic.Int64
+	api := fake.NewClientBuilder().WithScheme(cacheScheme(t)).WithObjects(cacheClass("cache-run-class", "uid-1")).
+		WithInterceptorFuncs(interceptor.Funcs{
+			Get: func(ctx context.Context, c client.WithWatch, key client.ObjectKey, obj client.Object, opts ...client.GetOption) error {
+				if err := c.Get(ctx, key, obj, opts...); err != nil {
+					return err
+				}
+				// The admin edits the class right after the run is dispatched.
+				if cl, ok := obj.(*aeiv1.AgentProviderClass); ok && gets.Add(1) == 1 {
+					edited := cl.DeepCopy()
+					edited.Spec.Parameters["serviceAccount"] = "restricted"
+					return c.Update(ctx, edited)
+				}
+				return nil
+			},
+		}).Build()
+	h := newRunHarnessAPI(t, interceptor.Funcs{}, api)
+	req := h.newRun()
+	if _, err := h.r.Reconcile(context.Background(), req); err != nil {
+		t.Fatalf("reconcile: %v", err)
+	}
+	noneRecorded(t)
+	deadline := time.Now().Add(5 * time.Second)
+	for {
+		var run aeiv1.AgentRun
+		if err := h.c.Get(context.Background(), req.NamespacedName, &run); err != nil {
+			t.Fatal(err)
+		}
+		if run.Status.Phase == aeiv1.PhaseFailed {
+			cond := apimeta.FindStatusCondition(run.Status.Conditions, "Finished")
+			if cond == nil || !strings.Contains(cond.Message, "not started") || !strings.Contains(cond.Message, "provider class changed") {
+				t.Fatalf("Finished condition %+v, want the run not started because the class changed", cond)
+			}
+			return
+		}
+		if time.Now().After(deadline) {
+			t.Fatalf("run phase %q, want Failed", run.Status.Phase)
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+}
+
+func TestAgentAppFinalCheckReadsAPIServer(t *testing.T) {
+	for _, tc := range staleCacheCases("cache-warm-class") {
+		t.Run(tc.name, func(t *testing.T) {
+			api := fake.NewClientBuilder().WithScheme(cacheScheme(t)).WithObjects(tc.api...).Build()
+			_, r, req := warmHarnessAPI(t, interceptor.Funcs{}, api)
+			if _, err := r.Reconcile(context.Background(), req); !errors.Is(err, launchercache.ErrClassChanged) {
+				t.Fatalf("reconcile with a stale cache = %v, want ErrClassChanged", err)
+			}
+			noneRecorded(t)
+		})
+	}
+}
+
+func TestAgentAppTerminatingClassIsNotWarmed(t *testing.T) {
+	c, r, req := warmHarness(t, interceptor.Funcs{})
+	updateClass(t, c, "cache-warm-class", func(cl *aeiv1.AgentProviderClass) { cl.Finalizers = []string{"example.com/hold"} })
+	if err := c.Delete(context.Background(), cacheClass("cache-warm-class", "uid-1")); err != nil {
+		t.Fatal(err)
+	}
+	if res, err := r.Reconcile(context.Background(), req); err != nil || res.RequeueAfter == 0 {
+		t.Fatalf("reconcile on a terminating class = %+v, %v; want a requeue", res, err)
+	}
+	noneRecorded(t)
+}
+
+// TestAgentRunEnvtestClassChanges drives the manager-run reconciler, with its
+// uncached API reader, against a real API server. Every run created after a class
+// change has committed (an edit, a deletion held by a finalizer, a delete and
+// recreate) is admitted against the class as the API server has it, never as the
+// informer cache last saw it, with no manager restart.
+func TestAgentRunEnvtestClassChanges(t *testing.T) {
 	ctx := context.Background()
 	drainRecorded()
-	class := cacheClass("cache-envtest-class", "")
-	if err := k8sClient.Create(ctx, class); err != nil {
+	const name = "cache-envtest-class"
+	key := types.NamespacedName{Name: name}
+	if err := k8sClient.Create(ctx, cacheClass(name, "")); err != nil {
 		t.Fatal(err)
 	}
 	t.Cleanup(func() {
-		_ = k8sClient.Delete(ctx, &aeiv1.AgentProviderClass{ObjectMeta: metav1.ObjectMeta{Name: class.Name}})
+		var c aeiv1.AgentProviderClass
+		if k8sClient.Get(ctx, key, &c) == nil {
+			c.Finalizers = nil
+			_ = k8sClient.Update(ctx, &c)
+			_ = k8sClient.Delete(ctx, &c)
+		}
 	})
 
 	n := 0
-	// runUntil creates runs until one launches with namespace want: the manager's
-	// cache sees an edit shortly after it is written, never only after a restart.
-	runUntil := func(want string) {
+	// run creates one run, waits for it to finish, and returns it and what it
+	// launched with (ok false: it launched nothing).
+	run := func() (aeiv1.AgentRun, classLaunch, bool) {
 		t.Helper()
-		deadline := time.Now().Add(20 * time.Second)
-		for time.Now().Before(deadline) {
-			n++
-			name := fmt.Sprintf("cache-envtest-run-%d", n)
-			run := &aeiv1.AgentRun{
-				ObjectMeta: metav1.ObjectMeta{Name: name, Namespace: "default"},
-				Spec:       aeiv1.AgentRunSpec{ProviderClassName: class.Name, TimeoutSeconds: 30},
-			}
-			if err := k8sClient.Create(ctx, run); err != nil {
-				t.Fatal(err)
-			}
-			t.Cleanup(func() { _ = k8sClient.Delete(ctx, run) })
-			waitForPhase(t, name, 20*time.Second)
-			for {
-				select {
-				case got := <-recordingLaunches:
-					if got.run == name && got.params["namespace"] == want {
-						return
-					}
-					continue
-				case <-time.After(200 * time.Millisecond):
-				}
-				break
-			}
+		n++
+		runName := fmt.Sprintf("cache-envtest-run-%d", n)
+		r := &aeiv1.AgentRun{
+			ObjectMeta: metav1.ObjectMeta{Name: runName, Namespace: "default"},
+			Spec:       aeiv1.AgentRunSpec{ProviderClassName: name, TimeoutSeconds: 30},
 		}
-		t.Fatalf("no run launched with namespace %q", want)
+		if err := k8sClient.Create(ctx, r); err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(func() { _ = k8sClient.Delete(ctx, r) })
+		got := waitForPhase(t, runName, 20*time.Second)
+		select {
+		case l := <-recordingLaunches:
+			if l.run != runName {
+				t.Fatalf("launch for %q while waiting for %q", l.run, runName)
+			}
+			return got, l, true
+		case <-time.After(200 * time.Millisecond):
+			return got, classLaunch{}, false
+		}
+	}
+	wantLaunch := func(ns string) {
+		t.Helper()
+		got, l, ok := run()
+		if got.Status.Phase != aeiv1.PhaseSucceeded || !ok || l.params["namespace"] != ns {
+			t.Fatalf("run %s: phase %q, launched %v with namespace %q; want Succeeded in %q", got.Name, got.Status.Phase, ok, l.params["namespace"], ns)
+		}
 	}
 
-	runUntil("agents")
-	updateClass(t, k8sClient, class.Name, func(c *aeiv1.AgentProviderClass) { c.Spec.Parameters["namespace"] = "edited" })
-	runUntil("edited")
+	wantLaunch("agents")
+	updateClass(t, k8sClient, name, func(c *aeiv1.AgentProviderClass) { c.Spec.Parameters["namespace"] = "edited" })
+	wantLaunch("edited")
 
-	if err := k8sClient.Delete(ctx, &aeiv1.AgentProviderClass{ObjectMeta: metav1.ObjectMeta{Name: class.Name}}); err != nil {
+	// Deletion held by a finalizer: the class stays readable, but no run uses it.
+	updateClass(t, k8sClient, name, func(c *aeiv1.AgentProviderClass) { c.Finalizers = []string{"example.com/hold"} })
+	if err := k8sClient.Delete(ctx, &aeiv1.AgentProviderClass{ObjectMeta: metav1.ObjectMeta{Name: name}}); err != nil {
 		t.Fatal(err)
 	}
-	recreated := cacheClass(class.Name, "")
+	if got, l, ok := run(); got.Status.Phase != aeiv1.PhaseFailed || ok {
+		t.Fatalf("run on a terminating class: phase %q, launched %v (%+v); want Failed, nothing launched", got.Status.Phase, ok, l)
+	}
+
+	// Release it, then recreate under the same name.
+	updateClass(t, k8sClient, name, func(c *aeiv1.AgentProviderClass) { c.Finalizers = nil })
+	recreated := cacheClass(name, "")
 	recreated.Spec.Parameters["namespace"] = "recreated"
 	deadline := time.Now().Add(10 * time.Second)
 	for {
@@ -503,5 +673,5 @@ func TestAgentRunEnvtestPicksUpClassEdit(t *testing.T) {
 		}
 		time.Sleep(100 * time.Millisecond)
 	}
-	runUntil("recreated")
+	wantLaunch("recreated")
 }

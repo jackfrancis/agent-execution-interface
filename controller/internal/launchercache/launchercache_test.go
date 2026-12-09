@@ -10,7 +10,10 @@ import (
 	"testing"
 
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/apimachinery/pkg/runtime"
 	"k8s.io/apimachinery/pkg/types"
+	"sigs.k8s.io/controller-runtime/pkg/client"
+	"sigs.k8s.io/controller-runtime/pkg/client/fake"
 
 	"github.com/jackfrancis/agent-execution-interface/aei"
 	aeiv1 "github.com/jackfrancis/agent-execution-interface/controller/api/v1alpha1"
@@ -190,4 +193,142 @@ func TestConcurrentGetDuringEdits(t *testing.T) {
 		}()
 	}
 	wg.Wait()
+}
+
+func classScheme(t *testing.T) *runtime.Scheme {
+	t.Helper()
+	s := runtime.NewScheme()
+	if err := aeiv1.AddToScheme(s); err != nil {
+		t.Fatal(err)
+	}
+	return s
+}
+
+// terminatingClass is a class held by a finalizer after its deletion began.
+func terminatingClass(name string) *aeiv1.AgentProviderClass {
+	c := baseClass()
+	c.Name = name
+	now := metav1.Now()
+	c.DeletionTimestamp, c.Finalizers = &now, []string{"example.com/hold"}
+	return c
+}
+
+func TestTerminatingClassIsUnavailable(t *testing.T) {
+	ctx := context.Background()
+	fp, err := Of(baseClass())
+	if err != nil {
+		t.Fatal(err)
+	}
+	gone := baseClass()
+	now := metav1.Now()
+	gone.DeletionTimestamp = &now
+	if fp.Matches(gone) {
+		t.Fatal("a terminating class with the same UID and spec matched")
+	}
+
+	def := terminatingClass("old-default")
+	def.Annotations = map[string]string{aeiv1.IsDefaultClassAnnotation: "true"}
+	live := baseClass()
+	live.Name, live.UID = "new-default", "uid-live"
+	live.Annotations = map[string]string{aeiv1.IsDefaultClassAnnotation: "true"}
+	r := fake.NewClientBuilder().WithScheme(classScheme(t)).WithObjects(terminatingClass("standard"), def, live).Build()
+
+	if _, err := Resolve(ctx, r, "standard"); !errors.Is(err, ErrClassTerminating) {
+		t.Fatalf("Resolve(terminating) = %v, want ErrClassTerminating", err)
+	}
+	got, err := Resolve(ctx, r, "")
+	if err != nil || got.Name != "new-default" {
+		t.Fatalf("Resolve(default) = %v, %v; want the live default, skipping the terminating one", got, err)
+	}
+}
+
+// Recheck reads where it is told to: a change only the API server has seen
+// (the informer cache still holds the old class) is caught when Recheck is given
+// the uncached reader.
+func TestRecheckSeesWhatTheReaderSees(t *testing.T) {
+	ctx := context.Background()
+	old := baseClass()
+	fp, err := Of(old)
+	if err != nil {
+		t.Fatal(err)
+	}
+	cache := fake.NewClientBuilder().WithScheme(classScheme(t)).WithObjects(old).Build()
+	if err := Recheck(ctx, cache, "standard", fp); err != nil {
+		t.Fatalf("Recheck(unchanged) = %v", err)
+	}
+
+	for _, tc := range []struct {
+		name string
+		objs []client.Object
+	}{
+		{"grant revoked", []client.Object{func() *aeiv1.AgentProviderClass {
+			c := baseClass()
+			c.Spec.IdentityGrants = nil
+			return c
+		}()}},
+		{"deleted", nil},
+		{"recreated", []client.Object{func() *aeiv1.AgentProviderClass { c := baseClass(); c.UID = "uid-2"; return c }()}},
+		{"terminating", []client.Object{terminatingClass("standard")}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			api := fake.NewClientBuilder().WithScheme(classScheme(t)).WithObjects(tc.objs...).Build()
+			if err := Recheck(ctx, api, "standard", fp); !errors.Is(err, ErrClassChanged) {
+				t.Fatalf("Recheck(api reader) = %v, want ErrClassChanged", err)
+			}
+		})
+	}
+}
+
+// closingLauncher counts Close calls.
+type closingLauncher struct {
+	builtLauncher
+	closed atomic.Int32
+}
+
+func (c *closingLauncher) Close() error { c.closed.Add(1); return nil }
+
+// A launcher superseded by a class change is retired (closed once); the launcher
+// still in use is not.
+func TestSupersededLauncherIsRetired(t *testing.T) {
+	var built []*closingLauncher
+	c := New(func(*aeiv1.AgentProviderClass) (aei.Launcher, error) {
+		l := &closingLauncher{}
+		built = append(built, l)
+		return l, nil
+	})
+	if _, _, err := c.Get(baseClass()); err != nil {
+		t.Fatal(err)
+	}
+	if _, _, err := c.Get(baseClass()); err != nil { // unchanged: reused, not retired
+		t.Fatal(err)
+	}
+	if built[0].closed.Load() != 0 {
+		t.Fatal("a launcher still in use was closed")
+	}
+	edited := baseClass()
+	edited.Spec.Parameters["endpoint"] = "https://new.router"
+	if _, _, err := c.Get(edited); err != nil {
+		t.Fatal(err)
+	}
+	if built[0].closed.Load() != 1 || built[1].closed.Load() != 0 {
+		t.Fatalf("closes: superseded %d, current %d; want 1 and 0", built[0].closed.Load(), built[1].closed.Load())
+	}
+}
+
+// A builder that hands back the same launcher for an edited class (a shared or
+// singleton launcher) does not get it closed under itself.
+func TestSameLauncherIsNotRetired(t *testing.T) {
+	shared := &closingLauncher{}
+	c := New(func(*aeiv1.AgentProviderClass) (aei.Launcher, error) { return shared, nil })
+	if _, _, err := c.Get(baseClass()); err != nil {
+		t.Fatal(err)
+	}
+	edited := baseClass()
+	edited.Spec.Provider = "agent-sandbox"
+	if _, _, err := c.Get(edited); err != nil {
+		t.Fatal(err)
+	}
+	if shared.closed.Load() != 0 {
+		t.Fatal("the launcher handed back again was closed")
+	}
 }
