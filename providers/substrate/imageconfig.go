@@ -15,6 +15,7 @@ import (
 	"net/url"
 	"regexp"
 	"runtime"
+	"strconv"
 	"strings"
 	"time"
 )
@@ -39,6 +40,15 @@ const acceptManifests = "application/vnd.oci.image.index.v1+json," +
 	"application/vnd.docker.distribution.manifest.v2+json"
 
 const (
+	// maxRefPreview and maxDigestPreview bound how much of an image ref or digest an
+	// error quotes: the error ends up in the AgentRun status, whose condition message
+	// is size-limited, and both values can be arbitrarily long.
+	maxRefPreview    = 256
+	maxDigestPreview = 80
+	// maxImageNameLength is the registry's usual limit on <registry>/<repository>,
+	// which also keeps request URLs (quoted by HTTP errors) bounded.
+	maxImageNameLength = 255
+
 	registryDialAttemptTimeout = 5 * time.Second
 	maxRegistryDocumentBytes   = 16 << 20
 	maxRegistryTokenBytes      = 1 << 20
@@ -239,53 +249,54 @@ func (r *registryResolver) checkRedirect(req *http.Request, via []*http.Request)
 // verified, and the durable ActorTemplate rejects tags anyway, so a tag ref fails here
 // before any registry request.
 func (r *registryResolver) resolve(ctx context.Context, imageRef string) ([]string, error) {
+	ref := errorPreview(imageRef, maxRefPreview)
 	registry, repo, id, err := parseImageRef(imageRef)
 	if err != nil {
 		return nil, err
 	}
 	if err := checkContentDigest(id); err != nil {
-		return nil, fmt.Errorf("image ref %q must be pinned to a verifiable digest: %w", imageRef, err)
+		return nil, fmt.Errorf("image ref %s must be pinned to a verifiable digest: %w", ref, err)
 	}
 	host, scheme := r.endpoint(registry)
 	s := &regSession{r: r, host: host, scheme: scheme, repo: repo}
 
 	var man manifestDoc
 	if err := s.get(ctx, "/manifests/", id, acceptManifests, &man); err != nil {
-		return nil, fmt.Errorf("fetch manifest %s: %w", imageRef, err)
+		return nil, fmt.Errorf("fetch manifest %s: %w", ref, err)
 	}
 	// An index (multi-arch): pick this platform's manifest and fetch it.
 	if len(man.Manifests) > 0 {
 		d := pickPlatform(man.Manifests)
 		if d == "" {
-			return nil, fmt.Errorf("image index %s has no linux/%s manifest", imageRef, runtime.GOARCH)
+			return nil, fmt.Errorf("image index %s has no linux/%s manifest", ref, runtime.GOARCH)
 		}
 		if !validImageDigest(d) {
-			return nil, fmt.Errorf("image index %s has invalid manifest digest %q", imageRef, d)
+			return nil, fmt.Errorf("image index %s has invalid manifest digest %s", ref, errorPreview(d, maxDigestPreview))
 		}
 		if err := checkContentDigest(d); err != nil {
-			return nil, fmt.Errorf("image index %s manifest: %w", imageRef, err)
+			return nil, fmt.Errorf("image index %s manifest: %w", ref, err)
 		}
 		man = manifestDoc{}
 		if err := s.get(ctx, "/manifests/", d, acceptManifests, &man); err != nil {
-			return nil, fmt.Errorf("fetch platform manifest %s: %w", imageRef, err)
+			return nil, fmt.Errorf("fetch platform manifest %s: %w", ref, err)
 		}
 	}
 	if man.Config.Digest == "" {
-		return nil, fmt.Errorf("manifest %s has no config blob", imageRef)
+		return nil, fmt.Errorf("manifest %s has no config blob", ref)
 	}
 	if !validImageDigest(man.Config.Digest) {
-		return nil, fmt.Errorf("manifest %s has invalid config digest %q", imageRef, man.Config.Digest)
+		return nil, fmt.Errorf("manifest %s has invalid config digest %s", ref, errorPreview(man.Config.Digest, maxDigestPreview))
 	}
 	if err := checkContentDigest(man.Config.Digest); err != nil {
-		return nil, fmt.Errorf("manifest %s config: %w", imageRef, err)
+		return nil, fmt.Errorf("manifest %s config: %w", ref, err)
 	}
 	var cfg imageConfigDoc
 	if err := s.get(ctx, "/blobs/", man.Config.Digest, "application/json", &cfg); err != nil {
-		return nil, fmt.Errorf("fetch image config %s: %w", imageRef, err)
+		return nil, fmt.Errorf("fetch image config %s: %w", ref, err)
 	}
 	cmd := append(append([]string{}, cfg.Config.Entrypoint...), cfg.Config.Cmd...)
 	if len(cmd) == 0 {
-		return nil, fmt.Errorf("image %s declares no entrypoint or cmd; a durable actor needs a process command (the image must define its runtime entrypoint, as the isolated substrates already require)", imageRef)
+		return nil, fmt.Errorf("image %s declares no entrypoint or cmd; a durable actor needs a process command (the image must define its runtime entrypoint, as the isolated substrates already require)", ref)
 	}
 	return cmd, nil
 }
@@ -357,7 +368,7 @@ func readRegistryBody(body io.Reader, maxBytes int64) ([]byte, error) {
 func contentDigestHash(digest string) (hash.Hash, string, error) {
 	alg, encoded, ok := strings.Cut(digest, ":")
 	if !ok {
-		return nil, "", fmt.Errorf("invalid digest %q: want <algorithm>:<hex>", digest)
+		return nil, "", fmt.Errorf("invalid digest %s: want <algorithm>:<hex>", errorPreview(digest, maxDigestPreview))
 	}
 	var h hash.Hash
 	switch alg {
@@ -366,12 +377,22 @@ func contentDigestHash(digest string) (hash.Hash, string, error) {
 	case "sha512":
 		h = sha512.New()
 	default:
-		return nil, "", fmt.Errorf("unsupported digest algorithm %q in %q: want sha256 or sha512", alg, digest)
+		return nil, "", fmt.Errorf("unsupported digest algorithm %s: want sha256 or sha512", errorPreview(alg, maxDigestPreview))
 	}
 	if len(encoded) != hex.EncodedLen(h.Size()) || strings.Trim(encoded, "0123456789abcdef") != "" {
-		return nil, "", fmt.Errorf("invalid %s digest %q: want %d lowercase hex characters", alg, digest, hex.EncodedLen(h.Size()))
+		return nil, "", fmt.Errorf("invalid %s digest %s: want %d lowercase hex characters, got %d characters",
+			alg, errorPreview(digest, maxDigestPreview), hex.EncodedLen(h.Size()), len(encoded))
 	}
 	return h, encoded, nil
+}
+
+// errorPreview quotes s for an error message, keeping at most max bytes of it and
+// stating the full length when it is cut.
+func errorPreview(s string, max int) string {
+	if len(s) <= max {
+		return strconv.Quote(s)
+	}
+	return fmt.Sprintf("%s... (%d bytes)", strconv.Quote(s[:max]), len(s))
 }
 
 // checkContentDigest reports whether digest is one the resolver can verify.
@@ -519,7 +540,10 @@ func parseImageRef(ref string) (registry, repo, id string, err error) {
 		name, id = ref[:i], ref[i+1:] // a tag: parsed here, but resolve requires a digest
 	}
 	if name == "" || id == "" {
-		return "", "", "", fmt.Errorf("image ref %q: expected <registry>/<repo>@<digest>", ref)
+		return "", "", "", fmt.Errorf("image ref %s: expected <registry>/<repo>@<digest>", errorPreview(ref, maxRefPreview))
+	}
+	if len(name) > maxImageNameLength {
+		return "", "", "", fmt.Errorf("image ref %s: name is %d characters, over the %d-character limit", errorPreview(ref, maxRefPreview), len(name), maxImageNameLength)
 	}
 	slash := strings.IndexByte(name, '/')
 	if slash < 0 || !isRegistryHost(name[:slash]) {
@@ -533,7 +557,7 @@ func parseImageRef(ref string) (registry, repo, id string, err error) {
 	}
 	if !validImageRegistry(registry) || !validImageRepository(repo) ||
 		(digestRef && !validImageDigest(id)) || (!digestRef && !imageTag.MatchString(id)) {
-		return "", "", "", fmt.Errorf("image ref %q: invalid registry, repository, tag or digest", ref)
+		return "", "", "", fmt.Errorf("image ref %s: invalid registry, repository, tag or digest", errorPreview(ref, maxRefPreview))
 	}
 	return registry, repo, id, nil
 }

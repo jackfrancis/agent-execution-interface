@@ -485,14 +485,16 @@ func TestRegistryResolverRejectsMalformedImageRefs(t *testing.T) {
 	defer registry.Close()
 	r := testRegistryResolver(t, insecureRewrite("reg.example", registry.URL))
 	for _, ref := range []string{
-		"reg.example/app/../admin@sha256:abc",
-		"reg.example/app?path=/admin@sha256:abc",
-		"reg.example/app#fragment@sha256:abc",
-		"reg.example?query=1/app@sha256:abc",
+		// Each ref but the last pins a valid digest, so the malformed part is the only
+		// reason it can be rejected.
+		"reg.example/app/../admin@" + placeholderDigest,
+		"reg.example/app?path=/admin@" + placeholderDigest,
+		"reg.example/app#fragment@" + placeholderDigest,
+		"reg.example?query=1/app@" + placeholderDigest,
 		"reg.example/app:../admin",
 		"reg.example/app:tag%2fadmin",
-		"reg.example/app@sha256:abc?admin",
-		"reg.example/app@sha256:abc/../../admin",
+		"reg.example/app@" + placeholderDigest + "?admin",
+		"reg.example/app@" + placeholderDigest + "/../../admin",
 		"reg.example/app@sha256:..",
 	} {
 		t.Run(ref, func(t *testing.T) {
@@ -818,5 +820,82 @@ func TestVerifyContentDigest(t *testing.T) {
 	}
 	if err := verifyContentDigest(data, "sha256"); err == nil {
 		t.Error("digest without an algorithm separator was accepted")
+	}
+}
+
+// TestRegistryResolverBoundsErrorMessages: an arbitrarily long digest (from the
+// registry or the ref) or image ref fails resolution with an error short enough to
+// record in the AgentRun status, which stores the message in a size-limited
+// condition.
+func TestRegistryResolverBoundsErrorMessages(t *testing.T) {
+	const maxErrorLen = 1024
+	huge := strings.Repeat("a", 1<<20)
+	for _, tc := range []struct{ name, descriptor string }{
+		{"long hex", "sha256:" + huge},
+		{"long invalid characters", "sha256:" + huge + "?"},
+		{"long algorithm", huge + ":" + strings.Repeat("a", 64)},
+	} {
+		for _, doc := range []struct {
+			name string
+			body []byte
+		}{
+			{"index manifest", []byte(fmt.Sprintf(`{"manifests":[{"digest":%q,"platform":{"os":"linux","architecture":%q}}]}`, tc.descriptor, runtime.GOARCH))},
+			{"config blob", []byte(fmt.Sprintf(`{"config":{"digest":%q}}`, tc.descriptor))},
+		} {
+			t.Run(tc.name+"/"+doc.name, func(t *testing.T) {
+				registry := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+					_, _ = w.Write(doc.body)
+				}))
+				defer registry.Close()
+				r := testRegistryResolver(t, insecureRewrite("reg.example", registry.URL))
+				_, err := r.resolve(context.Background(), "reg.example/app@"+sha256Digest(doc.body))
+				if err == nil {
+					t.Fatal("long descriptor digest was accepted")
+				}
+				if len(err.Error()) > maxErrorLen || !strings.Contains(err.Error(), "bytes)") {
+					t.Fatalf("error is %d bytes, want a bounded preview: %.300s", len(err.Error()), err.Error())
+				}
+			})
+		}
+	}
+
+	var requests atomic.Int32
+	registry := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		requests.Add(1)
+		w.WriteHeader(http.StatusOK)
+	}))
+	defer registry.Close()
+	r := testRegistryResolver(t, insecureRewrite("reg.example", registry.URL))
+	for _, tc := range []struct{ name, ref string }{
+		{"long digest in ref", "reg.example/app@sha256:" + huge},
+		{"long algorithm in ref", "reg.example/app@" + huge + ":" + strings.Repeat("a", 64)},
+		{"long repository", "reg.example/" + huge + "@" + placeholderDigest},
+		{"long tag", "reg.example/app:" + huge},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			_, err := r.resolve(context.Background(), tc.ref)
+			if err == nil {
+				t.Fatal("long image ref was accepted")
+			}
+			if len(err.Error()) > maxErrorLen || !strings.Contains(err.Error(), "bytes)") {
+				t.Fatalf("error is %d bytes, want a bounded preview: %.300s", len(err.Error()), err.Error())
+			}
+			if requests.Load() != 0 {
+				t.Fatal("long image ref reached the registry")
+			}
+		})
+	}
+}
+
+// TestParseImageRefNameLength: a <registry>/<repository> name of up to 255
+// characters is accepted; one character more is rejected.
+func TestParseImageRefNameLength(t *testing.T) {
+	prefix := "reg.example/"
+	atLimit := prefix + strings.Repeat("a", maxImageNameLength-len(prefix))
+	if _, _, _, err := parseImageRef(atLimit + "@" + placeholderDigest); err != nil {
+		t.Fatalf("%d-character name was rejected: %v", len(atLimit), err)
+	}
+	if _, _, _, err := parseImageRef(atLimit + "a@" + placeholderDigest); err == nil || !strings.Contains(err.Error(), "limit") {
+		t.Fatalf("%d-character name was not rejected: %v", len(atLimit)+1, err)
 	}
 }
