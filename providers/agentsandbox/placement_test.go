@@ -7,6 +7,8 @@ import (
 
 	corev1 "k8s.io/api/core/v1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/apimachinery/pkg/runtime"
+	"k8s.io/apimachinery/pkg/types"
 	"k8s.io/client-go/kubernetes/fake"
 
 	"github.com/jackfrancis/agent-execution-interface/aei"
@@ -20,7 +22,7 @@ func TestDispatchPerAppPlacementSeparatesTenants(t *testing.T) {
 	ctx := context.Background()
 	l := testLauncher()
 	l.opts.Namespace = "{app}-runtime"
-	kube := fake.NewSimpleClientset()
+	kube := tenantKube()
 	l.kube = kube
 	a := aei.RunSpec{ID: "run-a", AppNamespace: "team-a", App: "gofer"}
 	b := aei.RunSpec{ID: "run-b", AppNamespace: "team-b", App: "gofer"}
@@ -58,4 +60,13 @@ func TestDispatchPerAppPlacementSeparatesTenants(t *testing.T) {
 	if list, _ := l.client.Resource(sandboxGVR).Namespace(squat).List(ctx, metav1.ListOptions{}); len(list.Items) != 0 {
 		t.Errorf("sandbox created in a refused namespace")
 	}
+}
+
+// tenantKube is a fake cluster with tenant namespaces team-a, team-b and team-c,
+// each with a UID, and objs.
+func tenantKube(objs ...runtime.Object) *fake.Clientset {
+	for _, n := range []string{"team-a", "team-b", "team-c"} {
+		objs = append(objs, &corev1.Namespace{ObjectMeta: metav1.ObjectMeta{Name: n, UID: types.UID("uid-" + n)}})
+	}
+	return fake.NewSimpleClientset(objs...)
 }

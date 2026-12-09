@@ -21,7 +21,8 @@ rules:
   # keep it current, delete to undo one it created as an admin took egress back.
   # It never updates a namespace: one that already exists is used only if it carries
   # the run owner's marks (agents.x-k8s.io/runtime-owner, and for an app the
-  # runtime-origin-namespace and -app annotations).
+  # runtime-origin-namespace, -app and -namespace-uid annotations). It reads the
+  # app's own namespace for that UID, which "get" on namespaces covers.
   # Omit these rules if every class pins runs to a single, admin-pre-provisioned
   # namespace (a plain literal, not an {app} template).
   - apiGroups: [""]

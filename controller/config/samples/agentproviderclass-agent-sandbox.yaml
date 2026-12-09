@@ -14,9 +14,10 @@ spec:
     # A provider parameter (this class is cluster-scoped and has no namespace of its
     # own): the admin's runtime-placement policy. "{app}-runtime" gives each app (an
     # app name in one namespace) its OWN runtime namespace, named for both plus a
-    # hash of them (app gofer in namespace gofer: gofer-gofer-runtime-<hash>), so
-    # same-named apps in two namespaces never share one. It is created on demand,
-    # marked with its owner (agents.x-k8s.io/runtime-origin-namespace and -app), with
+    # hash of them and this template (app gofer in namespace gofer:
+    # gofer-gofer-runtime-<hash>), so same-named apps in two namespaces never share
+    # one. It is created on demand, marked with its owner (agents.x-k8s.io/runtime-
+    # origin-namespace, -app, and the app namespace's UID; see the README), with
     # a default-deny-ingress NetworkPolicy, keeping the untrusted runtime out of both
     # the control-plane namespace (aei-system) and the app's own namespace (where its
     # secrets live). App-less runs (the declarative AgentRun path) pool into

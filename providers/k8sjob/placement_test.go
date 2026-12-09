@@ -7,6 +7,8 @@ import (
 
 	corev1 "k8s.io/api/core/v1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/apimachinery/pkg/runtime"
+	"k8s.io/apimachinery/pkg/types"
 	"k8s.io/client-go/kubernetes/fake"
 
 	"github.com/jackfrancis/agent-execution-interface/aei"
@@ -18,7 +20,7 @@ import (
 // each owned by its tenant, and an app-less run lands in the pool.
 func TestDispatchPerAppPlacementSeparatesTenants(t *testing.T) {
 	ctx := context.Background()
-	kube := fake.NewSimpleClientset()
+	kube := tenantKube()
 	l := New(kube, Options{Namespace: "{app}-runtime", Image: "img:1", ControlURL: "http://cp/aei/v1alpha1"})
 	seen := map[string]bool{}
 	for _, spec := range []aei.RunSpec{
@@ -58,7 +60,7 @@ func TestDispatchRefusesUnownedRuntimeNamespace(t *testing.T) {
 	ctx := context.Background()
 	spec := aei.RunSpec{ID: "run-a", AppNamespace: "team-a", App: "gofer"}
 	name, _ := runtimespec.Namespace("{app}-runtime", spec)
-	kube := fake.NewSimpleClientset(&corev1.Namespace{ObjectMeta: metav1.ObjectMeta{Name: name}})
+	kube := tenantKube(&corev1.Namespace{ObjectMeta: metav1.ObjectMeta{Name: name}})
 	l := New(kube, Options{Namespace: "{app}-runtime", Image: "img:1", ControlURL: "http://cp/aei/v1alpha1"})
 	if _, err := l.Dispatch(ctx, spec, aei.Credential{Value: "tok"}); err == nil || !strings.Contains(err.Error(), "no AEI runtime owner") {
 		t.Fatalf("dispatch = %v, want a refusal", err)
@@ -66,4 +68,13 @@ func TestDispatchRefusesUnownedRuntimeNamespace(t *testing.T) {
 	if jobs, _ := kube.BatchV1().Jobs(name).List(ctx, metav1.ListOptions{}); len(jobs.Items) != 0 {
 		t.Errorf("job created in a refused namespace: %v", jobs.Items)
 	}
+}
+
+// tenantKube is a fake cluster with tenant namespaces team-a, team-b and team-c,
+// each with a UID, and objs.
+func tenantKube(objs ...runtime.Object) *fake.Clientset {
+	for _, n := range []string{"team-a", "team-b", "team-c"} {
+		objs = append(objs, &corev1.Namespace{ObjectMeta: metav1.ObjectMeta{Name: n, UID: types.UID("uid-" + n)}})
+	}
+	return fake.NewSimpleClientset(objs...)
 }

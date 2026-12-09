@@ -12,6 +12,7 @@ import (
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/runtime"
 	"k8s.io/apimachinery/pkg/runtime/schema"
+	"k8s.io/apimachinery/pkg/types"
 	"k8s.io/apimachinery/pkg/util/validation"
 	"k8s.io/client-go/kubernetes/fake"
 	k8stesting "k8s.io/client-go/testing"
@@ -32,7 +33,7 @@ func TestNamespaceResolution(t *testing.T) {
 		wantNS      string
 		wantManaged bool
 	}{
-		{"per-app template", "{app}-runtime", "gofer", "gofer", "gofer-gofer-runtime-evgnxj2bnbiui", true},
+		{"per-app template", "{app}-runtime", "gofer", "gofer", "gofer-gofer-runtime-24wlkaumebqsz", true},
 		{"per-app pools app-less runs", "{app}-runtime", "", "", PoolNamespace, true},
 		{"declarative app-less runs pool too", "{app}-runtime", "team-a", "", PoolNamespace, true},
 		{"literal is admin-owned", "team-a", "gofer", "gofer", "team-a", false},
@@ -134,7 +135,7 @@ func TestRunOwner(t *testing.T) {
 // Security "restricted", with a default-deny-ingress NetworkPolicy and an egress
 // policy that only blocks the metadata endpoints, and that it is idempotent.
 func TestEnsureRuntimeNamespace(t *testing.T) {
-	kube := fake.NewSimpleClientset()
+	kube := newKube()
 	ctx := context.Background()
 	if err := EnsureRuntimeNamespace(ctx, kube, "gofer-runtime", gofer, EgressAEI); err != nil {
 		t.Fatalf("first ensure: %v", err)
@@ -214,10 +215,26 @@ func adminEgress(ns string) *networkingv1.NetworkPolicy {
 // gofer is the owner of the "gofer-runtime" namespace the egress tests use.
 var gofer = Owner{Namespace: "gofer", App: "gofer"}
 
+// originUIDs are the tenant namespaces newKube's cluster has, by name, with UIDs.
+var originUIDs = map[string]string{"gofer": "uid-gofer", "team-a": "uid-team-a", "team-b": "uid-team-b", "team-c": "uid-team-c"}
+
+// originNS is a tenant (origin) namespace with a UID.
+func originNS(name, uid string) *corev1.Namespace {
+	return &corev1.Namespace{ObjectMeta: metav1.ObjectMeta{Name: name, UID: types.UID(uid)}}
+}
+
+// newKube is a fake cluster with the originUIDs tenant namespaces and objs.
+func newKube(objs ...runtime.Object) *fake.Clientset {
+	for name, uid := range originUIDs {
+		objs = append(objs, originNS(name, uid))
+	}
+	return fake.NewSimpleClientset(objs...)
+}
+
 // namespaceObj is an existing runtime namespace with labels, owned by gofer.
 func namespaceObj(name string, labels map[string]string) *corev1.Namespace {
 	ns := ownerlessNS(name, labels)
-	ownerLabels, annotations := ownershipMarks(gofer)
+	ownerLabels, annotations := ownershipMarks(gofer, originUIDs["gofer"])
 	for k, v := range ownerLabels {
 		ns.Labels[k] = v
 	}
@@ -243,7 +260,7 @@ var egressOwned = map[string]string{EgressOwnerLabel: EgressOwnerAEI}
 func TestEnsureRuntimeNamespaceUnlabelledLeavesEgress(t *testing.T) {
 	ctx := context.Background()
 	before := namespaceObj("gofer-runtime", map[string]string{"app.kubernetes.io/managed-by": "aei"})
-	kube := fake.NewSimpleClientset(before.DeepCopy())
+	kube := newKube(before.DeepCopy())
 	if err := EnsureRuntimeNamespace(ctx, kube, "gofer-runtime", gofer, EgressAEI); err != nil {
 		t.Fatalf("ensure: %v", err)
 	}
@@ -267,7 +284,7 @@ func TestEnsureRuntimeNamespaceOptIn(t *testing.T) {
 		ObjectMeta: metav1.ObjectMeta{Name: "ingress-only", Namespace: "gofer-runtime"},
 		Spec:       networkingv1.NetworkPolicySpec{PolicyTypes: []networkingv1.PolicyType{networkingv1.PolicyTypeIngress}},
 	}
-	kube := fake.NewSimpleClientset(namespaceObj("gofer-runtime", egressOwned), ingressOnly)
+	kube := newKube(namespaceObj("gofer-runtime", egressOwned), ingressOnly)
 	if err := EnsureRuntimeNamespace(ctx, kube, "gofer-runtime", gofer, EgressAEI); err != nil {
 		t.Fatalf("ensure: %v", err)
 	}
@@ -282,7 +299,7 @@ func TestEnsureRuntimeNamespaceOptIn(t *testing.T) {
 // policy is there yet.
 func TestEnsureRuntimeNamespaceEgressConflict(t *testing.T) {
 	ctx := context.Background()
-	kube := fake.NewSimpleClientset(namespaceObj("gofer-runtime", egressOwned), adminEgress("gofer-runtime"))
+	kube := newKube(namespaceObj("gofer-runtime", egressOwned), adminEgress("gofer-runtime"))
 	err := EnsureRuntimeNamespace(ctx, kube, "gofer-runtime", gofer, EgressAEI)
 	if err == nil || !strings.Contains(err.Error(), "monitoring-dns-only") {
 		t.Fatalf("ensure beside an admin egress policy = %v, want an error naming it", err)
@@ -292,7 +309,7 @@ func TestEnsureRuntimeNamespaceEgressConflict(t *testing.T) {
 	}
 
 	// Added after AEI's.
-	kube = fake.NewSimpleClientset()
+	kube = newKube()
 	if err := EnsureRuntimeNamespace(ctx, kube, "gofer-runtime", gofer, EgressAEI); err != nil {
 		t.Fatalf("first ensure: %v", err)
 	}
@@ -311,7 +328,7 @@ func TestEnsureRuntimeNamespaceUpdatesStalePolicy(t *testing.T) {
 	ctx := context.Background()
 	stale := RuntimeEgressPolicy("gofer-runtime")
 	stale.Spec.Egress[1].To[1].IPBlock.Except = []string{"fd00:ec2::254/128"}
-	kube := fake.NewSimpleClientset(namespaceObj("gofer-runtime", egressOwned), stale)
+	kube := newKube(namespaceObj("gofer-runtime", egressOwned), stale)
 	if err := EnsureRuntimeNamespace(ctx, kube, "gofer-runtime", gofer, EgressAEI); err != nil {
 		t.Fatalf("ensure: %v", err)
 	}
@@ -326,7 +343,7 @@ func TestEnsureRuntimeNamespaceUpdatesStalePolicy(t *testing.T) {
 	foreign := RuntimeEgressPolicy("gofer-runtime")
 	foreign.Labels = nil
 	foreign.Spec.Egress = foreign.Spec.Egress[:1]
-	kube = fake.NewSimpleClientset(namespaceObj("gofer-runtime", egressOwned), foreign)
+	kube = newKube(namespaceObj("gofer-runtime", egressOwned), foreign)
 	if err := EnsureRuntimeNamespace(ctx, kube, "gofer-runtime", gofer, EgressAEI); err == nil || !strings.Contains(err.Error(), "did not create") {
 		t.Fatalf("ensure with a foreign %s = %v, want an error", egressPolicy, err)
 	}
@@ -341,7 +358,7 @@ func TestEnsureRuntimeNamespaceUpdatesStalePolicy(t *testing.T) {
 // allowlist AEI cannot see is not widened from the first run.
 func TestEnsureRuntimeNamespaceAdminEgress(t *testing.T) {
 	ctx := context.Background()
-	kube := fake.NewSimpleClientset()
+	kube := newKube()
 	if err := EnsureRuntimeNamespace(ctx, kube, "gofer-runtime", gofer, EgressAdmin); err != nil {
 		t.Fatalf("ensure: %v", err)
 	}
@@ -373,7 +390,7 @@ func TestParseEgressMode(t *testing.T) {
 // until it is deleted. A same-named policy AEI did not create is the admin's.
 func TestEnsureRuntimeNamespaceEgressHandback(t *testing.T) {
 	ctx := context.Background()
-	kube := fake.NewSimpleClientset()
+	kube := newKube()
 	if err := EnsureRuntimeNamespace(ctx, kube, "gofer-runtime", gofer, EgressAEI); err != nil {
 		t.Fatalf("first ensure: %v", err)
 	}
@@ -400,7 +417,7 @@ func TestEnsureRuntimeNamespaceEgressHandback(t *testing.T) {
 
 	own := RuntimeEgressPolicy("gofer-runtime")
 	own.Labels = nil
-	kube = fake.NewSimpleClientset(namespaceObj("gofer-runtime", nil), own)
+	kube = newKube(namespaceObj("gofer-runtime", nil), own)
 	if err := EnsureRuntimeNamespace(ctx, kube, "gofer-runtime", gofer, EgressAEI); err != nil {
 		t.Errorf("an admin's same-named policy in an admin namespace: %v", err)
 	}
@@ -429,7 +446,7 @@ func TestEnsureRuntimeNamespaceConcurrentCreate(t *testing.T) {
 		}, "did not create"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			kube := fake.NewSimpleClientset(namespaceObj("gofer-runtime", egressOwned))
+			kube := newKube(namespaceObj("gofer-runtime", egressOwned))
 			raced := false
 			kube.PrependReactor("create", "networkpolicies", func(a k8stesting.Action) (bool, runtime.Object, error) {
 				np := a.(k8stesting.CreateAction).GetObject().(*networkingv1.NetworkPolicy)
@@ -468,7 +485,7 @@ func TestEnsureRuntimeNamespaceConcurrentUpdate(t *testing.T) {
 	stale := RuntimeEgressPolicy("gofer-runtime")
 	stale.Spec.Egress[1].To[1].IPBlock.Except = []string{"fd00:ec2::254/128"}
 
-	kube := fake.NewSimpleClientset(namespaceObj("gofer-runtime", egressOwned), stale.DeepCopy())
+	kube := newKube(namespaceObj("gofer-runtime", egressOwned), stale.DeepCopy())
 	conflicts := 0
 	kube.PrependReactor("update", "networkpolicies", func(a k8stesting.Action) (bool, runtime.Object, error) {
 		conflicts++
@@ -486,7 +503,7 @@ func TestEnsureRuntimeNamespaceConcurrentUpdate(t *testing.T) {
 		t.Errorf("updates tried = %d, want 1 (then a re-read finds it current)", conflicts)
 	}
 
-	kube = fake.NewSimpleClientset(namespaceObj("gofer-runtime", egressOwned), stale.DeepCopy())
+	kube = newKube(namespaceObj("gofer-runtime", egressOwned), stale.DeepCopy())
 	kube.PrependReactor("update", "networkpolicies", func(k8stesting.Action) (bool, runtime.Object, error) {
 		return true, nil, apierrors.NewConflict(npResource, egressPolicy, nil)
 	})
@@ -537,7 +554,7 @@ func TestEnsureRuntimeNamespaceHandbackMidDispatch(t *testing.T) {
 		}},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			kube := fake.NewSimpleClientset(namespaceObj("gofer-runtime", egressOwned))
+			kube := newKube(namespaceObj("gofer-runtime", egressOwned))
 			tc.hook(t, kube)
 			err := EnsureRuntimeNamespace(ctx, kube, "gofer-runtime", gofer, EgressAEI)
 			if err == nil || !strings.Contains(err.Error(), "stopped leaving egress to AEI") {
@@ -568,7 +585,7 @@ func TestEnsureRuntimeNamespaceRecheckReadFails(t *testing.T) {
 		{"one transient failure", 1, false},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			kube := fake.NewSimpleClientset(namespaceObj("gofer-runtime", egressOwned))
+			kube := newKube(namespaceObj("gofer-runtime", egressOwned))
 			created, failed := false, 0
 			kube.PrependReactor("create", "networkpolicies", func(a k8stesting.Action) (bool, runtime.Object, error) {
 				if a.(k8stesting.CreateAction).GetObject().(*networkingv1.NetworkPolicy).Name == egressPolicy {
@@ -602,7 +619,7 @@ func TestEnsureRuntimeNamespaceRecheckReadFails(t *testing.T) {
 // policy this dispatch created, as created: its UID and resourceVersion.
 func TestEnsureRuntimeNamespaceRollbackPreconditions(t *testing.T) {
 	ctx := context.Background()
-	kube := fake.NewSimpleClientset(namespaceObj("gofer-runtime", egressOwned))
+	kube := newKube(namespaceObj("gofer-runtime", egressOwned))
 	npGVR := schema.GroupVersionResource{Group: "networking.k8s.io", Version: "v1", Resource: "networkpolicies"}
 	kube.PrependReactor("create", "networkpolicies", func(a k8stesting.Action) (bool, runtime.Object, error) {
 		np := a.(k8stesting.CreateAction).GetObject().(*networkingv1.NetworkPolicy).DeepCopy()
@@ -644,14 +661,14 @@ func TestEnsureRuntimeNamespaceOwnerMarks(t *testing.T) {
 	}{
 		{"app", Owner{Namespace: "team-a", App: "gofer"},
 			map[string]string{RuntimeOwnerLabel: OwnerKindApp, RuntimeOriginNamespace: "team-a", RuntimeOriginApp: "gofer"},
-			nil, map[string]string{RuntimeOriginNamespace: "team-a", RuntimeOriginApp: "gofer"}},
+			nil, map[string]string{RuntimeOriginNamespace: "team-a", RuntimeOriginApp: "gofer", RuntimeOriginNamespaceUID: "uid-team-a"}},
 		{"long app", Owner{Namespace: "team-a", App: longApp},
 			map[string]string{RuntimeOwnerLabel: OwnerKindApp, RuntimeOriginNamespace: "team-a"},
-			[]string{RuntimeOriginApp}, map[string]string{RuntimeOriginNamespace: "team-a", RuntimeOriginApp: longApp}},
+			[]string{RuntimeOriginApp}, map[string]string{RuntimeOriginNamespace: "team-a", RuntimeOriginApp: longApp, RuntimeOriginNamespaceUID: "uid-team-a"}},
 		{"pool", Owner{Pool: true}, map[string]string{RuntimeOwnerLabel: OwnerKindPool}, []string{RuntimeOriginNamespace, RuntimeOriginApp}, nil},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			kube := fake.NewSimpleClientset()
+			kube := newKube()
 			name := PoolNamespace
 			if !tc.owner.Pool {
 				name, _ = Namespace("{app}-runtime", aei.RunSpec{AppNamespace: tc.owner.Namespace, App: tc.owner.App})
@@ -688,7 +705,7 @@ func TestEnsureRuntimeNamespaceOwnerMarks(t *testing.T) {
 // under its own namespace's ServiceAccount; neither tenant is placed in the other's.
 func TestEnsureRuntimeNamespaceSeparatesTenants(t *testing.T) {
 	ctx := context.Background()
-	kube := fake.NewSimpleClientset()
+	kube := newKube()
 	a := aei.RunSpec{AppNamespace: "team-a", App: "gofer"}
 	b := aei.RunSpec{AppNamespace: "team-b", App: "gofer"}
 	nsA, _ := Namespace("{app}-runtime", a)
@@ -722,12 +739,25 @@ func TestEnsureRuntimeNamespaceRefuses(t *testing.T) {
 	teamB := Owner{Namespace: "team-b", App: "gofer"}
 	marked := func(name string, o Owner) *corev1.Namespace {
 		ns := ownerlessNS(name, nil)
-		l, a := ownershipMarks(o)
+		l, a := ownershipMarks(o, originUIDs[o.Namespace])
 		ns.Labels, ns.Annotations = l, a
 		return ns
 	}
 	forged := marked("team-a-x", teamA)
-	forged.Annotations[RuntimeOriginApp] = "gofer2" // same labels, different exact app
+	forged.Annotations[RuntimeOriginApp] = "gofer2" // another exact app, labels dropped
+	delete(forged.Labels, RuntimeOriginApp)
+	contradicts := marked("team-a-x", teamA)
+	contradicts.Labels[RuntimeOriginApp] = "other" // what a NetworkPolicy would select on
+	reused := marked("team-a-x", teamA)
+	reused.Annotations[RuntimeOriginNamespaceUID] = "uid-team-a-before" // team-a was deleted and recreated
+	noUID := marked("team-a-x", teamA)
+	delete(noUID.Annotations, RuntimeOriginNamespaceUID)
+	noAnnotations := marked("team-a-x", teamA)
+	noAnnotations.Annotations = nil
+	poolWithApp := marked(PoolNamespace, Owner{Pool: true})
+	poolWithApp.Labels[RuntimeOriginNamespace] = "team-a" // leftover from an app owner
+	poolWithAnnotation := marked(PoolNamespace, Owner{Pool: true})
+	poolWithAnnotation.Annotations = map[string]string{RuntimeOriginNamespaceUID: "uid-team-a"}
 	for _, tc := range []struct {
 		name     string
 		ns       string
@@ -738,7 +768,14 @@ func TestEnsureRuntimeNamespaceRefuses(t *testing.T) {
 		{"legacy namespace an older AEI created", "gofer-runtime", ownerlessNS("gofer-runtime", map[string]string{"app.kubernetes.io/managed-by": "aei", EgressOwnerLabel: EgressOwnerAEI}), teamA, "no AEI runtime owner"},
 		{"admin's namespace", "team-a-x", ownerlessNS("team-a-x", nil), teamA, "no AEI runtime owner"},
 		{"another tenant's", "team-b-x", marked("team-b-x", teamB), teamA, `owner app "gofer" in namespace "team-b"`},
-		{"same labels, another exact app", "team-a-x", forged, teamA, `owner app "gofer2"`},
+		{"another exact app", "team-a-x", forged, teamA, `owner app "gofer2"`},
+		{"origin label contradicts annotation", "team-a-x", contradicts, teamA, "contradicts its annotation"},
+		{"origin namespace deleted and recreated", "team-a-x", reused, teamA, "deleted and created again"},
+		{"no origin UID", "team-a-x", noUID, teamA, "no " + RuntimeOriginNamespaceUID},
+		{"app kind without annotations", "team-a-x", noAnnotations, teamA, "but no"},
+		{"pool with an app's label", PoolNamespace, poolWithApp, Owner{Pool: true}, "names an app"},
+		{"pool with an app's annotation", PoolNamespace, poolWithAnnotation, Owner{Pool: true}, "names an app"},
+		{"origin namespace missing", "team-z-x", nil, Owner{Namespace: "team-z", App: "gofer"}, `read origin namespace "team-z"`},
 		{"the pool, for an app", PoolNamespace, marked(PoolNamespace, Owner{Pool: true}), teamA, "owner the app-less run pool"},
 		{"an app's, for the pool", "team-a-x", marked("team-a-x", teamA), Owner{Pool: true}, `owner app "gofer" in namespace "team-a"`},
 		{"legacy pool", PoolNamespace, ownerlessNS(PoolNamespace, map[string]string{"app.kubernetes.io/managed-by": "aei"}), Owner{Pool: true}, "no AEI runtime owner"},
@@ -757,7 +794,7 @@ func TestEnsureRuntimeNamespaceRefuses(t *testing.T) {
 			if tc.existing != nil {
 				objs = append(objs, tc.existing)
 			}
-			kube := fake.NewSimpleClientset(objs...)
+			kube := newKube(objs...)
 			err := EnsureRuntimeNamespace(ctx, kube, tc.ns, tc.owner, EgressAEI)
 			if err == nil || !strings.Contains(err.Error(), tc.want) {
 				t.Fatalf("ensure = %v, want an error containing %q", err, tc.want)
@@ -785,10 +822,10 @@ func TestEnsureRuntimeNamespaceCreateRace(t *testing.T) {
 		{"another owner won", Owner{Namespace: "team-b", App: "gofer"}, true},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			kube := fake.NewSimpleClientset()
+			kube := newKube()
 			kube.PrependReactor("create", "namespaces", func(a k8stesting.Action) (bool, runtime.Object, error) {
 				ns := a.(k8stesting.CreateAction).GetObject().(*corev1.Namespace).DeepCopy()
-				l, ann := ownershipMarks(tc.winner)
+				l, ann := ownershipMarks(tc.winner, originUIDs[tc.winner.Namespace])
 				ns.Labels, ns.Annotations = l, ann
 				if err := kube.Tracker().Create(nsGVR, ns, ""); err != nil {
 					return true, nil, err
@@ -804,5 +841,117 @@ func TestEnsureRuntimeNamespaceCreateRace(t *testing.T) {
 				t.Errorf("deny-ingress policy present = %v, want %v", perr == nil, !tc.wantErr)
 			}
 		})
+	}
+}
+
+// TestNamespaceTemplateInHash: two per-app classes never resolve one app to the same
+// namespace, even once a long origin namespace and app fill the readable part.
+func TestNamespaceTemplateInHash(t *testing.T) {
+	for _, spec := range []aei.RunSpec{
+		{AppNamespace: "team-a", App: "gofer"},
+		{AppNamespace: strings.Repeat("n", 63), App: strings.Repeat("a", 100)},
+	} {
+		in, _ := Namespace("{app}-internal", spec)
+		ex, _ := Namespace("{app}-external", spec)
+		if in == ex {
+			t.Errorf("%s/%s: both templates resolve to %q", spec.AppNamespace, spec.App, in)
+		}
+		checkManagedName(t, in)
+		checkManagedName(t, ex)
+	}
+}
+
+// TestEnsureRuntimeNamespaceOriginRecreated: a runtime namespace outlives its origin
+// namespace. When that name is created again (for another tenant, perhaps), its
+// same-named app is refused the old runtime namespace until an admin adopts it.
+func TestEnsureRuntimeNamespaceOriginRecreated(t *testing.T) {
+	ctx := context.Background()
+	kube := newKube()
+	owner := Owner{Namespace: "team-a", App: "gofer"}
+	name, _ := Namespace("{app}-runtime", aei.RunSpec{AppNamespace: owner.Namespace, App: owner.App})
+	if err := EnsureRuntimeNamespace(ctx, kube, name, owner, EgressAEI); err != nil {
+		t.Fatalf("first run: %v", err)
+	}
+	nsGVR := schema.GroupVersionResource{Version: "v1", Resource: "namespaces"}
+	if err := kube.Tracker().Delete(nsGVR, "", "team-a"); err != nil {
+		t.Fatal(err)
+	}
+	if err := kube.Tracker().Add(originNS("team-a", "uid-team-a-new")); err != nil {
+		t.Fatal(err)
+	}
+	err := EnsureRuntimeNamespace(ctx, kube, name, owner, EgressAEI)
+	if err == nil || !strings.Contains(err.Error(), "deleted and created again") || !strings.Contains(err.Error(), RuntimeOriginNamespaceUID+"=uid-team-a-new") {
+		t.Fatalf("run from the recreated namespace = %v, want a refusal naming the adoption", err)
+	}
+	// An admin adopts it for the new namespace.
+	ns, _ := kube.CoreV1().Namespaces().Get(ctx, name, metav1.GetOptions{})
+	ns.Annotations[RuntimeOriginNamespaceUID] = "uid-team-a-new"
+	if _, err := kube.CoreV1().Namespaces().Update(ctx, ns, metav1.UpdateOptions{}); err != nil {
+		t.Fatal(err)
+	}
+	if err := EnsureRuntimeNamespace(ctx, kube, name, owner, EgressAEI); err != nil {
+		t.Errorf("run after adoption: %v", err)
+	}
+}
+
+// TestEnsureRuntimeNamespaceNoOrigin: a run with an app but no origin namespace (a
+// direct Plane caller) is owned without a UID, and placed again on its next run.
+func TestEnsureRuntimeNamespaceNoOrigin(t *testing.T) {
+	ctx := context.Background()
+	kube := newKube()
+	owner := Owner{App: "gofer"}
+	name, _ := Namespace("{app}-runtime", aei.RunSpec{App: "gofer"})
+	for i := 0; i < 2; i++ {
+		if err := EnsureRuntimeNamespace(ctx, kube, name, owner, EgressAEI); err != nil {
+			t.Fatalf("run %d: %v", i, err)
+		}
+	}
+	ns, _ := kube.CoreV1().Namespaces().Get(ctx, name, metav1.GetOptions{})
+	if _, ok := ns.Annotations[RuntimeOriginNamespaceUID]; ok {
+		t.Errorf("origin UID recorded for a run with no origin namespace: %v", ns.Annotations)
+	}
+}
+
+// TestRuntimeNamespaceMatchesEnsure: the manifest an admin can apply ahead of the
+// first run is the namespace AEI would create, so AEI accepts it.
+func TestRuntimeNamespaceMatchesEnsure(t *testing.T) {
+	ctx := context.Background()
+	for _, egress := range []EgressMode{EgressAEI, EgressAdmin} {
+		for _, owner := range []Owner{{Namespace: "team-a", App: "gofer"}, {Pool: true}} {
+			name := PoolNamespace
+			if !owner.Pool {
+				name, _ = Namespace("{app}-runtime", aei.RunSpec{AppNamespace: owner.Namespace, App: owner.App})
+			}
+			kube := newKube()
+			if err := EnsureRuntimeNamespace(ctx, kube, name, owner, egress); err != nil {
+				t.Fatalf("%s/%s: %v", egress, owner, err)
+			}
+			got, _ := kube.CoreV1().Namespaces().Get(ctx, name, metav1.GetOptions{})
+			want := RuntimeNamespace(name, owner, originUIDs[owner.Namespace], egress)
+			if !reflect.DeepEqual(got.Labels, want.Labels) || !reflect.DeepEqual(got.Annotations, want.Annotations) {
+				t.Errorf("%s/%s: created %v %v, manifest %v %v", egress, owner, got.Labels, got.Annotations, want.Labels, want.Annotations)
+			}
+			staged := newKube(want)
+			if err := EnsureRuntimeNamespace(ctx, staged, name, owner, egress); err != nil {
+				t.Errorf("%s/%s: staged manifest refused: %v", egress, owner, err)
+			}
+		}
+	}
+}
+
+// TestAdoptCommand: the adoption the error suggests sets the owner's marks and
+// drops another owner's.
+func TestAdoptCommand(t *testing.T) {
+	app := adoptCommand("x", Owner{Namespace: "team-a", App: "gofer"}, "uid-team-a")
+	for _, want := range []string{RuntimeOwnerLabel + "=app", RuntimeOriginNamespace + "=team-a", RuntimeOriginApp + "=gofer", RuntimeOriginNamespaceUID + "=uid-team-a"} {
+		if !strings.Contains(app, want) {
+			t.Errorf("app adoption %q lacks %q", app, want)
+		}
+	}
+	pool := adoptCommand("x", Owner{Pool: true}, "")
+	for _, want := range []string{RuntimeOwnerLabel + "=pool", RuntimeOriginNamespace + "-", RuntimeOriginApp + "-", RuntimeOriginNamespaceUID + "-"} {
+		if !strings.Contains(pool, want) {
+			t.Errorf("pool adoption %q lacks %q", pool, want)
+		}
 	}
 }
