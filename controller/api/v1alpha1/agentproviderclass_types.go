@@ -139,6 +139,14 @@ type ClassPlacement struct {
 	// +listType=set
 	// +kubebuilder:validation:items:MinLength=1
 	ServiceAccounts []string `json:"serviceAccounts,omitempty"`
+
+	// AllowUnverified admits tenant runs whose execution placement AEI cannot
+	// verify: a provider that hands runs to workloads it does not create (the
+	// agent-substrate provider's standing actors), or a templated namespace
+	// parameter the provider cannot resolve per run. AEI then checks only the
+	// class's placement parameters as written. Without it such runs are refused.
+	// +optional
+	AllowUnverified bool `json:"allowUnverified,omitempty"`
 }
 
 // +kubebuilder:object:root=true

@@ -137,6 +137,14 @@ spec:
                   tenant runs that AEI otherwise refuses: in a protected namespace, or under a
                   named ServiceAccount.
                 properties:
+                  allowUnverified:
+                    description: |-
+                      AllowUnverified admits tenant runs whose execution placement AEI cannot
+                      verify: a provider that hands runs to workloads it does not create (the
+                      agent-substrate provider's standing actors), or a templated namespace
+                      parameter the provider cannot resolve per run. AEI then checks only the
+                      class's placement parameters as written. Without it such runs are refused.
+                    type: boolean
                   protectedNamespaces:
                     description: |-
                       ProtectedNamespaces are protected namespaces this class may place tenant runs

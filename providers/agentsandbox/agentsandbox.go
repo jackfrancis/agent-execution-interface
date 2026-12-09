@@ -155,7 +155,7 @@ func build(cfg aei.Config) (aei.Launcher, error) {
 // namespace parameter resolved for this run, and the ServiceAccount its pod runs as.
 func (l *Launcher) Placement(spec aei.RunSpec) aei.Placement {
 	ns, _ := runtimespec.Namespace(l.opts.Namespace, spec)
-	return aei.Placement{Namespace: ns, ServiceAccount: l.opts.ServiceAccount}
+	return aei.Placement{Namespace: ns, ServiceAccount: l.opts.ServiceAccount, Known: true}
 }
 
 // Dispatch creates a Sandbox running the runtime image with the AEI_* injection

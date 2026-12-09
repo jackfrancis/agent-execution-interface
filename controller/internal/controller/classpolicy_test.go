@@ -34,7 +34,7 @@ func (l *countingLauncher) Launch(_ context.Context, spec aei.RunSpec, _ aei.Cre
 
 func (l *countingLauncher) Placement(spec aei.RunSpec) aei.Placement {
 	if l.place == nil {
-		return aei.Placement{}
+		return aei.Placement{Namespace: "aei-jobs", Known: true}
 	}
 	return l.place(spec)
 }
@@ -110,12 +110,15 @@ func TestLifecycleOnlyAgentRunRefusesProtectedPlacement(t *testing.T) {
 		params map[string]string
 		place  func(aei.RunSpec) aei.Placement
 	}{
-		"aei-system param":      {params: map[string]string{"namespace": "aei-system"}},
-		"kube-system param":     {params: map[string]string{"namespace": "kube-system"}},
-		"controller SA param":   {params: map[string]string{"serviceAccount": "aei-controller"}},
-		"resolved kube-public":  {place: func(aei.RunSpec) aei.Placement { return aei.Placement{Namespace: "kube-public"} }},
-		"resolved named SA":     {place: func(aei.RunSpec) aei.Placement { return aei.Placement{Namespace: "aei-jobs", ServiceAccount: "admin"} }},
+		"aei-system param":     {params: map[string]string{"namespace": "aei-system"}},
+		"kube-system param":    {params: map[string]string{"namespace": "kube-system"}},
+		"controller SA param":  {params: map[string]string{"serviceAccount": "aei-controller"}},
+		"resolved kube-public": {place: func(aei.RunSpec) aei.Placement { return aei.Placement{Namespace: "kube-public", Known: true} }},
+		"resolved named SA": {place: func(aei.RunSpec) aei.Placement {
+			return aei.Placement{Namespace: "aei-jobs", ServiceAccount: "admin", Known: true}
+		}},
 		"literal opt-in misses": {params: map[string]string{"namespace": "kube-system"}},
+		"unverified":            {place: func(aei.RunSpec) aei.Placement { return aei.Placement{} }},
 	} {
 		t.Run(name, func(t *testing.T) {
 			l := &countingLauncher{place: tc.place}
@@ -157,26 +160,29 @@ func TestGrantedLifecycleOnlyAgentRunDispatches(t *testing.T) {
 	}
 }
 
-// warmingPlacer is a Warmer that also reports where it places the app's actor.
-type warmingPlacer struct {
-	fakeWarmer
-	ns string
-}
+// warmingPlacer is a Warmer that, like the agent-substrate provider, cannot report
+// where the app's actor executes.
+type warmingPlacer struct{ fakeWarmer }
 
-func (w *warmingPlacer) Placement(aei.RunSpec) aei.Placement { return aei.Placement{Namespace: w.ns} }
+func (w *warmingPlacer) Placement(aei.RunSpec) aei.Placement { return aei.Placement{} }
 
 // TestAgentAppWarmFollowsClassPolicy: warming materializes the app's image, so an
-// app the class does not list, or a class that would place it in a protected
-// namespace, is not warmed; a listed app on an ordinary placement is.
+// app the class does not list, a class that has not accepted an unverified
+// placement, or one whose templateNamespace is protected, is not warmed; a listed
+// app on a class that opts in is.
 func TestAgentAppWarmFollowsClassPolicy(t *testing.T) {
+	gofer := []aeiv1.ClassTenant{{Namespace: "default", App: "gofer"}}
+	optIn := aeiv1.ClassPlacement{AllowUnverified: true}
 	for name, tc := range map[string]struct {
-		tenants []aeiv1.ClassTenant
-		ns      string
-		warm    bool
+		tenants   []aeiv1.ClassTenant
+		placement aeiv1.ClassPlacement
+		templNS   string
+		warm      bool
 	}{
-		"unlisted app":        {tenants: []aeiv1.ClassTenant{{Namespace: "default", App: "other"}}, ns: "aei-actors"},
-		"protected namespace": {tenants: []aeiv1.ClassTenant{{Namespace: "default", App: "gofer"}}, ns: "kube-system"},
-		"listed app":          {tenants: []aeiv1.ClassTenant{{Namespace: "default", App: "gofer"}}, ns: "aei-actors", warm: true},
+		"unlisted app":         {tenants: []aeiv1.ClassTenant{{Namespace: "default", App: "other"}}, placement: optIn, templNS: "aei-actors"},
+		"no unverified opt-in": {tenants: gofer, templNS: "aei-actors"},
+		"protected namespace":  {tenants: gofer, placement: optIn, templNS: "kube-system"},
+		"listed app":           {tenants: gofer, placement: optIn, templNS: "aei-actors", warm: true},
 	} {
 		t.Run(name, func(t *testing.T) {
 			scheme := warmScheme(t)
@@ -186,10 +192,13 @@ func TestAgentAppWarmFollowsClassPolicy(t *testing.T) {
 			}
 			class := &aeiv1.AgentProviderClass{
 				ObjectMeta: metav1.ObjectMeta{Name: "durable"},
-				Spec:       aeiv1.AgentProviderClassSpec{Provider: "agent-substrate", Tenants: tc.tenants},
+				Spec: aeiv1.AgentProviderClassSpec{
+					Provider: "agent-substrate", Tenants: tc.tenants, Placement: tc.placement,
+					Parameters: map[string]string{"templateNamespace": tc.templNS},
+				},
 			}
 			c := fake.NewClientBuilder().WithScheme(scheme).WithObjects(app, class).Build()
-			w := &warmingPlacer{ns: tc.ns}
+			w := &warmingPlacer{}
 			r := &AgentAppReconciler{Client: c, Scheme: scheme,
 				build: func(*aeiv1.AgentProviderClass) (aei.Launcher, error) { return w, nil }}
 			res, err := r.Reconcile(context.Background(), ctrl.Request{NamespacedName: types.NamespacedName{Name: "gofer", Namespace: "default"}})
@@ -200,7 +209,7 @@ func TestAgentAppWarmFollowsClassPolicy(t *testing.T) {
 				t.Fatalf("warmed = %v, want %v", w.warmed, tc.warm)
 			}
 			if !tc.warm && res.RequeueAfter == 0 {
-				t.Error("a refused warm should retry, as the class may later list the app")
+				t.Error("a refused warm should retry, as the class may later admit the app")
 			}
 		})
 	}

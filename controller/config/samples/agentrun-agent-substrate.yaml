@@ -7,11 +7,12 @@
 # Reaching Succeeded needs the full ate platform: a standing actor plus a runtime
 # that redeems its pull-ticket and calls /complete. This run stays Running until
 # the deadline otherwise.
+# Applied in SAMPLE_NS by the smoke target, which also lets that namespace use
+# the class; no namespace is set here so that one value decides both.
 apiVersion: agents.x-k8s.io/v1alpha1
 kind: AgentRun
 metadata:
   name: hello-substrate
-  namespace: default
 spec:
   providerClassName: durable
   taskRef: prompt://hello

@@ -40,7 +40,7 @@ func (plain) Launch(context.Context, aei.RunSpec, aei.Credential) (aei.Handle, e
 func setManagerNamespace(t *testing.T, ns string) {
 	t.Helper()
 	prev := managerNamespace
-	managerNamespace = func() string { return ns }
+	managerNamespace = func() (string, error) { return ns, nil }
 	t.Cleanup(func() { managerNamespace = prev })
 }
 
@@ -129,16 +129,86 @@ func TestCheckPlacementUsesResolvedPlacement(t *testing.T) {
 	// a protected namespace: a tenant-chosen app name must not pick the namespace.
 	c := class()
 	c.Spec.Parameters = map[string]string{"namespace": "{app}"}
-	byApp := placer{func(s aei.RunSpec) aei.Placement { return aei.Placement{Namespace: s.App} }}
+	byApp := placer{func(s aei.RunSpec) aei.Placement { return aei.Placement{Namespace: s.App, Known: true} }}
 	if err := CheckPlacement(c, byApp, aei.RunSpec{App: "kube-system"}); !errors.Is(err, ErrPlacementNotPermitted) {
 		t.Fatalf("app resolving to kube-system: err = %v", err)
 	}
 	if err := CheckPlacement(c, byApp, aei.RunSpec{App: "pyfer"}); err != nil {
 		t.Fatalf("app resolving to its own namespace: %v", err)
 	}
-	// A provider that is not a Placer still has its literal parameters checked.
-	if err := CheckPlacement(c, plain{}, aei.RunSpec{App: "kube-system"}); err != nil {
-		t.Fatalf("a template is not checked as a literal: %v", err)
+	// A provider that cannot resolve the template is refused, unless the class
+	// explicitly accepts an unverified placement.
+	if err := CheckPlacement(c, plain{}, aei.RunSpec{App: "kube-system"}); !errors.Is(err, ErrPlacementNotPermitted) {
+		t.Fatalf("templated namespace without a Placer: err = %v", err)
+	}
+	c.Spec.Placement.AllowUnverified = true
+	if err := CheckPlacement(c, plain{}, aei.RunSpec{App: "pyfer"}); err != nil {
+		t.Fatalf("templated namespace with allowUnverified: %v", err)
+	}
+}
+
+func TestCheckPlacementUnknownNeedsOptIn(t *testing.T) {
+	setManagerNamespace(t, "")
+	unknown := placer{func(aei.RunSpec) aei.Placement { return aei.Placement{} }}
+	knownEmpty := placer{func(aei.RunSpec) aei.Placement { return aei.Placement{Known: true} }}
+	// Not Known: a reported namespace is not trusted either.
+	guess := placer{func(aei.RunSpec) aei.Placement { return aei.Placement{Namespace: "aei-actors"} }}
+	for name, l := range map[string]aei.Launcher{"unknown": unknown, "known but empty": knownEmpty, "unknown with namespace": guess} {
+		c := class()
+		c.Spec.Parameters = map[string]string{"templateNamespace": "aei-actors"}
+		if err := CheckPlacement(c, l, aei.RunSpec{}); !errors.Is(err, ErrPlacementNotPermitted) {
+			t.Fatalf("%s: err = %v, want refusal", name, err)
+		}
+		c.Spec.Placement.AllowUnverified = true
+		if err := CheckPlacement(c, l, aei.RunSpec{}); err != nil {
+			t.Fatalf("%s with allowUnverified: %v", name, err)
+		}
+		// The opt-in does not waive the literal parameter checks.
+		c.Spec.Parameters["templateNamespace"] = "kube-system"
+		if err := CheckPlacement(c, l, aei.RunSpec{}); !errors.Is(err, ErrPlacementNotPermitted) {
+			t.Fatalf("%s: allowUnverified waived a protected literal: %v", name, err)
+		}
+		c.Spec.Parameters = map[string]string{"serviceAccount": "admin"}
+		if err := CheckPlacement(c, l, aei.RunSpec{}); !errors.Is(err, ErrPlacementNotPermitted) {
+			t.Fatalf("%s: allowUnverified waived a named ServiceAccount: %v", name, err)
+		}
+	}
+}
+
+func TestManagerNamespaceDiscovery(t *testing.T) {
+	env := func(m map[string]string) func(string) string { return func(k string) string { return m[k] } }
+	file := func(b string, err error) func(string) ([]byte, error) {
+		return func(string) ([]byte, error) { return []byte(b), err }
+	}
+	missing := file("", errors.New("no such file"))
+	inCluster := map[string]string{"KUBERNETES_SERVICE_HOST": "10.0.0.1"}
+	for name, tc := range map[string]struct {
+		env     map[string]string
+		read    func(string) ([]byte, error)
+		want    string
+		wantErr bool
+	}{
+		"POD_NAMESPACE":            {map[string]string{"POD_NAMESPACE": "aei-control", "KUBERNETES_SERVICE_HOST": "x"}, missing, "aei-control", false},
+		"token namespace file":     {inCluster, file("aei-control\n", nil), "aei-control", false},
+		"in cluster, undiscovered": {inCluster, missing, "", true},
+		"in cluster, empty file":   {inCluster, file("  ", nil), "", true},
+		"outside a cluster":        {map[string]string{}, missing, "", false},
+	} {
+		got, err := discoverManagerNamespace(env(tc.env), tc.read)
+		if got != tc.want || (err != nil) != tc.wantErr {
+			t.Errorf("%s: = %q, %v; want %q, error %v", name, got, err, tc.want, tc.wantErr)
+		}
+	}
+}
+
+func TestPlacementFailsClosedWhenManagerNamespaceUnknown(t *testing.T) {
+	prev := managerNamespace
+	managerNamespace = func() (string, error) { return "", errors.New("undiscovered") }
+	t.Cleanup(func() { managerNamespace = prev })
+	c := class()
+	c.Spec.Parameters = map[string]string{"namespace": "aei-jobs"}
+	if err := CheckPlacement(c, plain{}, aei.RunSpec{}); !errors.Is(err, ErrPlacementNotPermitted) {
+		t.Fatalf("err = %v, want refusal while the controller namespace is unknown", err)
 	}
 }
 
@@ -167,7 +237,7 @@ func TestCheckPlacementServiceAccounts(t *testing.T) {
 	// A Placer's reported ServiceAccount counts even when the parameter is unset.
 	delete(c.Spec.Parameters, "serviceAccount")
 	sa := placer{func(aei.RunSpec) aei.Placement {
-		return aei.Placement{Namespace: "aei-jobs", ServiceAccount: "aei-controller"}
+		return aei.Placement{Namespace: "aei-jobs", ServiceAccount: "aei-controller", Known: true}
 	}}
 	if err := CheckPlacement(c, sa, aei.RunSpec{}); !errors.Is(err, ErrPlacementNotPermitted) {
 		t.Fatalf("Placer ServiceAccount: err = %v", err)

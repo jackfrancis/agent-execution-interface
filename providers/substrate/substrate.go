@@ -329,11 +329,14 @@ var (
 	_ aei.Placer                           = (*Launcher)(nil)
 )
 
-// Placement reports the Kubernetes namespace that holds the app's actor: the
-// ActorTemplate and, when AEI provisions it, the WorkerPool whose pods run the
-// app's image. The pool's pods are not given a ServiceAccount by the class.
+// Placement reports that this provider cannot verify where a run executes. A run
+// goes to a standing actor on an ate worker: one provisioned out of band or named
+// by an actorHost override, or one whose WorkerPool may be the administrator's
+// (selected by label, or reused when it already exists). ate, not AEI, decides the
+// worker pods' namespace and ServiceAccount. templateNamespace only holds the
+// ActorTemplate, so it is not reported as the execution placement.
 func (l *Launcher) Placement(aei.RunSpec) aei.Placement {
-	return aei.Placement{Namespace: l.opts.TemplateNamespace}
+	return aei.Placement{}
 }
 
 // warmupBackoffStart/Max bound the dispatch retry when the router reports the actor

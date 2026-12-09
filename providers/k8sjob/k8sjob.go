@@ -159,7 +159,7 @@ func (l *Launcher) Dispatch(ctx context.Context, spec aei.RunSpec, cred aei.Cred
 // parameter resolved for this run, and the ServiceAccount its pod runs as.
 func (l *Launcher) Placement(spec aei.RunSpec) aei.Placement {
 	ns, _ := runtimespec.Namespace(l.opts.Namespace, spec)
-	return aei.Placement{Namespace: ns, ServiceAccount: l.opts.ServiceAccount}
+	return aei.Placement{Namespace: ns, ServiceAccount: l.opts.ServiceAccount, Known: true}
 }
 
 // Await watches the Job named by the Handle to a terminal condition. It keys off

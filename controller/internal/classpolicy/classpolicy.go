@@ -88,39 +88,61 @@ func AuthorizeUse(class *aeiv1.AgentProviderClass, namespace, app string) error 
 
 // CheckPlacement refuses a class that would put spec's workload in a protected
 // namespace, or under a named ServiceAccount, that the class does not explicitly
-// allow in spec.placement. It checks the class's placement parameters as written,
+// allow in spec.placement. It checks the class's placement parameters as written
 // and, when launcher is an aei.Placer, where the launcher reports it would place
 // this run (an "{app}" namespace template expanded for the run's app).
+//
+// A placement AEI cannot verify is refused unless spec.placement.allowUnverified
+// is set: a Placer that reports an unknown placement, or a templated namespace
+// parameter on a provider that does not report its placement at all.
 func CheckPlacement(class *aeiv1.AgentProviderClass, launcher aei.Launcher, spec aei.RunSpec) error {
 	if class == nil {
 		return fmt.Errorf("placement check requires a class")
 	}
+	allow := class.Spec.Placement
 	var namespaces, serviceAccounts []string
+	templated := ""
 	for _, p := range placementParams {
-		if v := strings.TrimSpace(class.Spec.Parameters[p]); v != "" && !strings.Contains(v, "{") {
+		v := strings.TrimSpace(class.Spec.Parameters[p])
+		switch {
+		case v == "":
+		case strings.Contains(v, "{"):
+			templated = p
+		default:
 			namespaces = append(namespaces, v)
 		}
 	}
 	if v := strings.TrimSpace(class.Spec.Parameters[serviceAccountParam]); v != "" {
 		serviceAccounts = append(serviceAccounts, v)
 	}
-	if placer, ok := launcher.(aei.Placer); ok {
+	placer, isPlacer := launcher.(aei.Placer)
+	switch {
+	case isPlacer:
 		p := placer.Placement(spec)
-		if p.Namespace != "" {
-			namespaces = append(namespaces, p.Namespace)
+		if !p.Known || p.Namespace == "" {
+			if !allow.AllowUnverified {
+				return &Refusal{ErrPlacementNotPermitted, fmt.Sprintf("class %q uses a provider that cannot verify where it runs this run, and spec.placement.allowUnverified is not set", class.Name)}
+			}
+			break
 		}
+		namespaces = append(namespaces, p.Namespace)
 		if p.ServiceAccount != "" {
 			serviceAccounts = append(serviceAccounts, p.ServiceAccount)
 		}
+	case templated != "" && !allow.AllowUnverified:
+		return &Refusal{ErrPlacementNotPermitted, fmt.Sprintf("class %q has a templated %s parameter its provider cannot resolve per run, and spec.placement.allowUnverified is not set", class.Name, templated)}
 	}
-	allowNS := class.Spec.Placement.ProtectedNamespaces
 	for _, ns := range namespaces {
-		if IsProtectedNamespace(ns) && !slices.Contains(allowNS, ns) {
+		protected, err := IsProtectedNamespace(ns)
+		if err != nil {
+			return &Refusal{ErrPlacementNotPermitted, err.Error()}
+		}
+		if protected && !slices.Contains(allow.ProtectedNamespaces, ns) {
 			return &Refusal{ErrPlacementNotPermitted, fmt.Sprintf("class %q places runs in protected namespace %q, which spec.placement.protectedNamespaces does not list", class.Name, ns)}
 		}
 	}
 	for _, sa := range serviceAccounts {
-		if sa != "default" && !slices.Contains(class.Spec.Placement.ServiceAccounts, sa) {
+		if sa != "default" && !slices.Contains(allow.ServiceAccounts, sa) {
 			return &Refusal{ErrPlacementNotPermitted, fmt.Sprintf("class %q runs tenant pods as ServiceAccount %q, which spec.placement.serviceAccounts does not list", class.Name, sa)}
 		}
 	}
@@ -137,29 +159,48 @@ func Admit(class *aeiv1.AgentProviderClass, launcher aei.Launcher, namespace, ap
 
 // IsProtectedNamespace reports whether ns is one AEI does not place tenant runs in
 // by default: the control-plane and Kubernetes system namespaces, and the
-// controller's own namespace.
-func IsProtectedNamespace(ns string) bool {
+// controller's own namespace. It fails when the controller runs in a cluster but
+// cannot tell its own namespace, so that protection is never silently dropped.
+func IsProtectedNamespace(ns string) (bool, error) {
 	if slices.Contains(baseProtected, ns) {
-		return true
+		return true, nil
 	}
-	m := ManagerNamespace()
-	return m != "" && ns == m
+	m, err := ManagerNamespace()
+	if err != nil {
+		return false, err
+	}
+	return m != "" && ns == m, nil
 }
 
-// managerNamespace finds the namespace the controller runs in: POD_NAMESPACE, else
-// the namespace of the ServiceAccount token Kubernetes mounts in its pod. Outside a
-// pod it is "", and only the fixed protected namespaces apply. A variable so tests
-// can replace it.
-var managerNamespace = sync.OnceValue(func() string {
-	if ns := strings.TrimSpace(os.Getenv("POD_NAMESPACE")); ns != "" {
-		return ns
+// serviceAccountNamespaceFile is where Kubernetes mounts the pod's namespace with
+// its ServiceAccount token.
+const serviceAccountNamespaceFile = "/var/run/secrets/kubernetes.io/serviceaccount/namespace"
+
+// discoverManagerNamespace finds the namespace the controller runs in: POD_NAMESPACE
+// (the install sets it from the pod's metadata.namespace), else the namespace file
+// mounted with the pod's ServiceAccount token. Outside a cluster (no
+// KUBERNETES_SERVICE_HOST) it is "", and only the fixed protected namespaces apply.
+// Inside one, failing to find it is an error.
+func discoverManagerNamespace(getenv func(string) string, readFile func(string) ([]byte, error)) (string, error) {
+	if ns := strings.TrimSpace(getenv("POD_NAMESPACE")); ns != "" {
+		return ns, nil
 	}
-	b, err := os.ReadFile("/var/run/secrets/kubernetes.io/serviceaccount/namespace")
-	if err != nil {
-		return ""
+	b, err := readFile(serviceAccountNamespaceFile)
+	if ns := strings.TrimSpace(string(b)); err == nil && ns != "" {
+		return ns, nil
 	}
-	return strings.TrimSpace(string(b))
+	if getenv("KUBERNETES_SERVICE_HOST") == "" {
+		return "", nil
+	}
+	return "", errors.New("cannot determine the controller's own namespace to protect it: set POD_NAMESPACE from the pod's metadata.namespace (the stock install does)")
+}
+
+// managerNamespace caches discoverManagerNamespace for the process. A variable so
+// tests can replace it.
+var managerNamespace = sync.OnceValues(func() (string, error) {
+	return discoverManagerNamespace(os.Getenv, os.ReadFile)
 })
 
-// ManagerNamespace is the controller's own namespace, or "" when it cannot tell.
-func ManagerNamespace() string { return managerNamespace() }
+// ManagerNamespace is the controller's own namespace: "" outside a cluster, and an
+// error inside one when it cannot be found. The manager checks it at startup.
+func ManagerNamespace() (string, error) { return managerNamespace() }

@@ -74,6 +74,7 @@ spec:
   placement:                       # optional, explicit opt-ins; see below
     protectedNamespaces: []
     serviceAccounts: []
+    allowUnverified: false
 ```
 
 `namespace: "*"` matches every namespace; it is an explicit choice to open the
@@ -87,13 +88,30 @@ class that really must do either lists the namespace or ServiceAccount by name i
 `placement`. Refusals tell the tenant only that the class or its placement is not
 permitted; the controller log has the class and placement.
 
+A placement AEI cannot verify is refused too, unless the class sets
+`placement.allowUnverified: true`. That covers a provider that hands runs to
+workloads it does not create, such as agent-substrate's standing actors (ate
+chooses their workers' namespace and ServiceAccount), and a templated namespace
+parameter on a provider that cannot report how it resolves per run. The opt-in does
+not waive the checks on the class's parameters as written. The checks run against
+the same class revision the run's launcher was built from: a class edited between
+the checks and the launch is resolved again rather than dispatched with its old
+settings.
+
 **Upgrading.** This policy fails closed: an existing class has no `tenants`, so
 after the upgrade it refuses every run until an administrator lists who may use
 it. Install the new CRDs, add the entries (`make allow-tenant CLASS=<class>
 TENANT_NS=<namespace> [TENANT_APP=<app>]`, or edit the class), then upgrade the
 controller. A class that places runs in `aei-system` (the old `k8s-job` sample did)
 must move them, or opt in with `placement.protectedNamespaces: [aei-system]`; one
-that names a `serviceAccount` must list it in `placement.serviceAccounts`.
+that names a `serviceAccount` must list it in `placement.serviceAccounts`; an
+agent-substrate class needs `placement.allowUnverified: true`. The controller must
+know its own namespace: the stock Deployment sets `POD_NAMESPACE` from the pod's
+`metadata.namespace`, and a controller in a cluster that can find neither it nor its
+ServiceAccount's namespace file refuses to start. `make samples`, `make providers`
+and the `*-enable` targets install a class by creating it, or merge-patching only
+the fields the sample sets, so tenants and grants are kept on re-install however
+they were written.
 
 **Administrator grant.** The tenant-owned `AgentApp.identity` is only an app-local
 ceiling. The cluster-scoped `AgentProviderClass` must also contain an

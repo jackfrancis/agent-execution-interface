@@ -246,6 +246,8 @@ spec:
   tenants:
     - namespace: hello
       app: hello
+  placement:
+    allowUnverified: true          # ate, not AEI, places the actor's worker
   identityGrants:
     - namespace: hello
       app: hello

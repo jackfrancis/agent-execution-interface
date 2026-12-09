@@ -6,11 +6,12 @@
 # it, and if no runtime ever reports (a placeholder image, or a pod that fails to
 # start) the provider's watch of the Sandbox's Finished condition does, carrying the
 # pod's outcome. The deadline below remains the last backstop.
+# Applied in SAMPLE_NS by the smoke target, which also lets that namespace use
+# the class; no namespace is set here so that one value decides both.
 apiVersion: agents.x-k8s.io/v1alpha1
 kind: AgentRun
 metadata:
   name: hello-sandbox
-  namespace: default
 spec:
   providerClassName: isolated
   # The app brings its own runtime image (generic class).

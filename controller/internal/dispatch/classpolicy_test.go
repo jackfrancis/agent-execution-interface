@@ -35,7 +35,7 @@ func (l *placingLauncher) Launch(context.Context, aei.RunSpec, aei.Credential) (
 
 func (l *placingLauncher) Placement(spec aei.RunSpec) aei.Placement {
 	if l.place == nil {
-		return aei.Placement{}
+		return aei.Placement{Namespace: "aei-jobs", Known: true}
 	}
 	return l.place(spec)
 }
@@ -133,7 +133,7 @@ func TestLifecycleOnlyDispatchRefusesProtectedPlacement(t *testing.T) {
 // TestTenantAppNameCannotPickProtectedNamespace: with an "{app}" namespace template,
 // the tenant names the app, so a provider resolving it to kube-system is refused.
 func TestTenantAppNameCannotPickProtectedNamespace(t *testing.T) {
-	l := &placingLauncher{place: func(s aei.RunSpec) aei.Placement { return aei.Placement{Namespace: s.App} }}
+	l := &placingLauncher{place: func(s aei.RunSpec) aei.Placement { return aei.Placement{Namespace: s.App, Known: true} }}
 	class := &aeiv1.AgentProviderClass{Spec: aeiv1.AgentProviderClassSpec{
 		Tenants:    []aeiv1.ClassTenant{{Namespace: "team", App: "*"}},
 		Parameters: map[string]string{"namespace": "{app}"},
@@ -175,6 +175,27 @@ func TestGrantedLifecycleOnlyDispatchRuns(t *testing.T) {
 				t.Fatalf("launched %d runs, want 1", l.launched.Load())
 			}
 		})
+	}
+}
+
+// TestDispatchUnverifiedPlacementNeedsOptIn: a provider that cannot say where it
+// runs the app (a standing actor) is refused unless the class explicitly accepts
+// that, and then dispatches.
+func TestDispatchUnverifiedPlacementNeedsOptIn(t *testing.T) {
+	for _, allow := range []bool{false, true} {
+		l := &placingLauncher{place: func(aei.RunSpec) aei.Placement { return aei.Placement{} }}
+		class := &aeiv1.AgentProviderClass{Spec: aeiv1.AgentProviderClassSpec{
+			Tenants:   []aeiv1.ClassTenant{{Namespace: "team", App: "pyfer"}},
+			Placement: aeiv1.ClassPlacement{AllowUnverified: allow},
+		}}
+		srv := lifecycleServer(t, "pyfer", class, l)
+		code, body := dispatchAs(t, srv, "pyfer")
+		if allow && code != http.StatusAccepted || !allow && code != http.StatusForbidden {
+			t.Fatalf("allowUnverified=%v: status = %d %q", allow, code, body)
+		}
+		if !allow {
+			assertNotLaunched(t, l)
+		}
 	}
 }
 
