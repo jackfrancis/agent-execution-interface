@@ -231,7 +231,7 @@ func (h *Handler) dispatch(w http.ResponseWriter, r *http.Request) {
 	// accepted before a change but not yet started never starts with the old
 	// settings either.
 	recheck := func(ctx context.Context) error {
-		return launchercache.Recheck(ctx, h.classReader(), app.Spec.ProviderClassName, built)
+		return h.launchers.Recheck(ctx, h.classReader(), app.Spec.ProviderClassName, built)
 	}
 	if err := recheck(r.Context()); err != nil {
 		if timedOut(w, r) {

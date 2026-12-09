@@ -783,3 +783,110 @@ func TestAgentRunEnvtestEvictsDeletedClass(t *testing.T) {
 		t.Fatal("the deleted class's launcher was not closed")
 	}
 }
+
+// staleRejections are class copies the informer cache can still hold after the
+// administrator has corrected the class, each of which would reject a run.
+func staleRejections() []struct {
+	name, reason string
+	edit         func(*aeiv1.AgentProviderClass)
+} {
+	return []struct {
+		name, reason string
+		edit         func(*aeiv1.AgentProviderClass)
+	}{
+		{"provider not registered", "ProviderBuildFailed", func(c *aeiv1.AgentProviderClass) { c.Spec.Provider = "cache-unregistered" }},
+		{"isolation not offered", "IsolationNotSatisfied", func(c *aeiv1.AgentProviderClass) {
+			c.Spec.DefaultIsolationClass, c.Spec.Capabilities = "gvisor", []string{"ISOLATION:kata"}
+		}},
+		{"identity not granted", "IdentityNotAuthorized", func(c *aeiv1.AgentProviderClass) { c.Spec.IdentityGrants = nil }},
+	}
+}
+
+// A run is failed for good only over a class the API server confirms. When the
+// informer cache still holds a copy that rejects the run (a provider name, an
+// isolation setting or a grant the administrator has already corrected), the run
+// is requeued, not failed; once the API server has the same rejecting class, the
+// run fails with that reason.
+func TestAgentRunConfirmsCachedRejection(t *testing.T) {
+	const name = "cache-run-class"
+	granted := func() *aeiv1.AgentProviderClass {
+		c := cacheClass(name, "uid-1")
+		c.Spec.IdentityGrants = []aeiv1.IdentityGrant{{Namespace: "default", Audiences: []string{"agent"}, Subjects: []string{"agent-1"}}}
+		return c
+	}
+	for _, tc := range staleRejections() {
+		for _, confirmed := range []bool{false, true} {
+			t.Run(fmt.Sprintf("%s/api confirms %v", tc.name, confirmed), func(t *testing.T) {
+				drainRecorded()
+				stale := granted()
+				tc.edit(stale)
+				live := granted()
+				if confirmed {
+					live = stale.DeepCopy()
+				}
+				api := fake.NewClientBuilder().WithScheme(cacheScheme(t)).WithObjects(live).Build()
+				run := &aeiv1.AgentRun{
+					ObjectMeta: metav1.ObjectMeta{Name: "stale-reject", Namespace: "default", UID: "stale-reject-uid"},
+					Spec: aeiv1.AgentRunSpec{ProviderClassName: name, TimeoutSeconds: 30,
+						Identity: aeiv1.IdentitySpec{Audience: "agent", Subject: "agent-1"}},
+				}
+				c := fake.NewClientBuilder().WithScheme(cacheScheme(t)).WithStatusSubresource(&aeiv1.AgentRun{}).
+					WithObjects(stale, run).Build()
+				r := &AgentRunReconciler{Client: c, APIReader: api, Scheme: c.Scheme(),
+					Plane: control.New(control.Config{Secret: []byte("k")}), inflight: map[types.UID]bool{}}
+				key := types.NamespacedName{Name: run.Name, Namespace: run.Namespace}
+
+				_, err := r.Reconcile(context.Background(), ctrl.Request{NamespacedName: key})
+				var got aeiv1.AgentRun
+				if gerr := c.Get(context.Background(), key, &got); gerr != nil {
+					t.Fatal(gerr)
+				}
+				cond := apimeta.FindStatusCondition(got.Status.Conditions, "Finished")
+				if !confirmed {
+					if !errors.Is(err, launchercache.ErrClassChanged) || got.Status.Phase == aeiv1.PhaseFailed {
+						t.Fatalf("stale cached class: reconcile %v, phase %q, condition %+v; want a requeue, not a failure", err, got.Status.Phase, cond)
+					}
+					noneRecorded(t)
+					return
+				}
+				if err != nil || got.Status.Phase != aeiv1.PhaseFailed || cond == nil || cond.Reason != tc.reason {
+					t.Fatalf("confirmed class: reconcile %v, phase %q, condition %+v; want Failed %s", err, got.Status.Phase, cond, tc.reason)
+				}
+			})
+		}
+	}
+}
+
+// A reconcile that read the class just before its final delete event was handled
+// must not leave a launcher cached for the deleted incarnation: the delete event
+// has already been and gone, so nothing else would remove it. The final check
+// rejects the run and retires that launcher.
+func TestAgentRunDeleteDuringLookupLeavesNothingCached(t *testing.T) {
+	const name = "cache-run-class"
+	api := fake.NewClientBuilder().WithScheme(cacheScheme(t)).WithObjects(cacheClass(name, "uid-1")).Build()
+	launchers := launchercache.New(nil)
+	h := newRunHarnessAPI(t, interceptor.Funcs{
+		Get: func(ctx context.Context, c client.WithWatch, key client.ObjectKey, obj client.Object, opts ...client.GetOption) error {
+			if err := c.Get(ctx, key, obj, opts...); err != nil {
+				return err
+			}
+			if cl, ok := obj.(*aeiv1.AgentProviderClass); ok {
+				// The class is deleted, and its delete event handled, right
+				// after this reconcile copied it from the cache.
+				if err := api.Delete(ctx, cl.DeepCopy()); err != nil {
+					return err
+				}
+				launchers.Evict(cl.UID)
+			}
+			return nil
+		},
+	}, api)
+	h.r.Launchers = launchers
+	if _, err := h.r.Reconcile(context.Background(), h.newRun()); !errors.Is(err, launchercache.ErrClassChanged) {
+		t.Fatalf("reconcile = %v, want ErrClassChanged", err)
+	}
+	noneRecorded(t)
+	if fp, ok := launchers.Cached(name); ok {
+		t.Fatalf("a launcher for deleted class incarnation %s is still cached", fp.UID)
+	}
+}

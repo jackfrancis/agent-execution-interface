@@ -83,18 +83,18 @@ func (r *AgentRunReconciler) Reconcile(ctx context.Context, req ctrl.Request) (c
 	// Admit isolation before anything is dispatched: a run that cannot get the
 	// isolation it names must fail, not run under the default runtime.
 	if err := class.CheckIsolation(spec.Isolation, run.Spec.Requirements.Isolation); err != nil {
-		return ctrl.Result{}, r.fail(ctx, &run, "IsolationNotSatisfied", err)
+		return ctrl.Result{}, r.reject(ctx, &run, class, "IsolationNotSatisfied", err)
 	}
 	if err := identity.Authorize(class, run.Namespace, "", spec.Identity); err != nil {
 		if errors.Is(err, identity.ErrMalformedGrant) {
 			ctrl.LoggerFrom(ctx).Error(err, "invalid provider class identity grant", "class", class.Name, "namespace", run.Namespace, "app", "")
 			err = errors.New("identity not authorized")
 		}
-		return ctrl.Result{}, r.fail(ctx, &run, "IdentityNotAuthorized", err)
+		return ctrl.Result{}, r.reject(ctx, &run, class, "IdentityNotAuthorized", err)
 	}
 	launcher, built, err := r.launcherFor(class)
 	if err != nil {
-		return ctrl.Result{}, r.fail(ctx, &run, "ProviderBuildFailed", err)
+		return ctrl.Result{}, r.reject(ctx, &run, class, "ProviderBuildFailed", err)
 	}
 	// Resolve the class again, from the API server, before dispatching: one
 	// deleted, recreated, edited or terminating since the checks above must not run
@@ -102,7 +102,7 @@ func (r *AgentRunReconciler) Reconcile(ctx context.Context, req ctrl.Request) (c
 	// against the class as it is now. The same check runs again when the run
 	// leaves the plane's queue to start; a change in between fails the run.
 	recheck := func(ctx context.Context) error {
-		return launchercache.Recheck(ctx, r.classReader(), run.Spec.ProviderClassName, built)
+		return r.launcherCache().Recheck(ctx, r.classReader(), run.Spec.ProviderClassName, built)
 	}
 	if err := recheck(ctx); err != nil {
 		return ctrl.Result{}, err
@@ -180,13 +180,33 @@ func (r *AgentRunReconciler) classReader() client.Reader {
 // so an edited or recreated class gets a new one) and the fingerprint it was
 // built from.
 func (r *AgentRunReconciler) launcherFor(class *aeiv1.AgentProviderClass) (aei.Launcher, launchercache.Fingerprint, error) {
+	return r.launcherCache().Get(class)
+}
+
+func (r *AgentRunReconciler) launcherCache() *launchercache.Cache {
 	r.mu.Lock()
+	defer r.mu.Unlock()
 	if r.Launchers == nil {
 		r.Launchers = launchercache.New(nil)
 	}
-	c := r.Launchers
-	r.mu.Unlock()
-	return c.Get(class)
+	return r.Launchers
+}
+
+// reject fails the run for a decision made against class, once the API server
+// confirms class is still current. class came from the informer cache, which can
+// briefly hold an obsolete copy (a provider name or grant already corrected), and
+// a run must not be failed for good over what only that copy says. If the class
+// has changed, or the API server cannot be read, the error is returned instead,
+// and the run is admitted again on its requeue against the class as it is then.
+func (r *AgentRunReconciler) reject(ctx context.Context, run *aeiv1.AgentRun, class *aeiv1.AgentProviderClass, reason string, cause error) error {
+	fp, err := launchercache.Of(class)
+	if err == nil {
+		err = launchercache.Recheck(ctx, r.classReader(), run.Spec.ProviderClassName, fp)
+	}
+	if err != nil {
+		return err
+	}
+	return r.fail(ctx, run, reason, cause)
 }
 
 func (r *AgentRunReconciler) fail(ctx context.Context, run *aeiv1.AgentRun, reason string, cause error) error {

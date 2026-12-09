@@ -94,7 +94,10 @@ make public-key KUBECONFIG=/path/to/kubeconfig
   the provider's configuration. Runs that start after the API server has the edit
   use a provider built from the edited class. A run accepted before the edit but
   still waiting for its create slot fails without starting (retry it). A class
-  whose deletion has begun accepts no new runs. Runs that have already started
+  whose deletion has begun accepts no new runs. An AgentRun is only failed at
+  admission (unknown provider, isolation, identity grant) for what the API
+  server's copy of the class says; if the controller's cache has not caught up
+  with a fix yet, the run is retried instead. Runs that have already started
   keep the settings they started with: drain them if a change must reach them.
   This does not migrate state a provider already created. A durable actor's
   ActorTemplate is immutable, so a class edit that changes it (for example

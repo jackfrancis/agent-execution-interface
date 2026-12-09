@@ -8,6 +8,7 @@ import (
 	"sync"
 	"sync/atomic"
 	"testing"
+	"time"
 
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/runtime"
@@ -464,6 +465,165 @@ func TestEvictOnDeletion(t *testing.T) {
 	inf.Update(held, gone)
 	if _, ok := c.Cached("held"); ok || built[1].closed.Load() != 1 {
 		t.Fatalf("after deletion began: cached %v, closed %d; want evicted and closed", ok, built[1].closed.Load())
+	}
+}
+
+// A same-name delete and recreate that reaches the informer as a single update
+// (old UID to new UID) retires the old incarnation's launcher: no delete event
+// for it will follow.
+func TestEvictOnDeletionRecreateAsUpdate(t *testing.T) {
+	ctx := context.Background()
+	informers := &informertest.FakeInformers{Scheme: classScheme(t)}
+	var built []*closingLauncher
+	c := New(func(*aeiv1.AgentProviderClass) (aei.Launcher, error) {
+		l := &closingLauncher{}
+		built = append(built, l)
+		return l, nil
+	})
+	if err := EvictOnDeletion(ctx, informers, c); err != nil {
+		t.Fatal(err)
+	}
+	inf, err := informers.FakeInformerFor(ctx, &aeiv1.AgentProviderClass{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	old := baseClass()
+	if _, _, err := c.Get(old); err != nil {
+		t.Fatal(err)
+	}
+	recreated := baseClass()
+	recreated.UID = "uid-2"
+	inf.Update(old, recreated)
+	if _, ok := c.Cached("standard"); ok || built[0].closed.Load() != 1 {
+		t.Fatalf("after a recreate seen as an update: cached %v, closed %d; want the old launcher evicted and closed", ok, built[0].closed.Load())
+	}
+
+	// And it never evicts the new incarnation's launcher.
+	if _, _, err := c.Get(recreated); err != nil {
+		t.Fatal(err)
+	}
+	inf.Update(old, recreated) // a repeat of the same transition
+	if fp, ok := c.Cached("standard"); !ok || fp.UID != "uid-2" || built[1].closed.Load() != 0 {
+		t.Fatalf("the update evicted the new incarnation (cached %v %v, closed %d)", fp, ok, built[1].closed.Load())
+	}
+}
+
+// Cache.Recheck retires the entry built from the fingerprint it rejects. That
+// covers a lookup that inserted a launcher for a class whose delete event had
+// already been handled: no later event would remove it. A passing check keeps the
+// entry, and a failing check of an older fingerprint leaves a newer entry alone.
+func TestCacheRecheckRetiresRejectedEntry(t *testing.T) {
+	ctx := context.Background()
+	var built []*closingLauncher
+	c := New(func(*aeiv1.AgentProviderClass) (aei.Launcher, error) {
+		l := &closingLauncher{}
+		built = append(built, l)
+		return l, nil
+	})
+	live := fake.NewClientBuilder().WithScheme(classScheme(t)).WithObjects(baseClass()).Build()
+	gone := fake.NewClientBuilder().WithScheme(classScheme(t)).Build()
+
+	// The delete event is handled first; the lookup still holding the class
+	// inserts its launcher after.
+	c.Evict(baseClass().UID)
+	_, fp, err := c.Get(baseClass())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := c.Recheck(ctx, live, "standard", fp); err != nil {
+		t.Fatalf("recheck of a live class: %v", err)
+	}
+	if _, ok := c.Cached("standard"); !ok || built[0].closed.Load() != 0 {
+		t.Fatal("a passing recheck retired the launcher")
+	}
+	if err := c.Recheck(ctx, gone, "standard", fp); !errors.Is(err, ErrClassChanged) {
+		t.Fatalf("recheck of a deleted class = %v, want ErrClassChanged", err)
+	}
+	if _, ok := c.Cached("standard"); ok || built[0].closed.Load() != 1 {
+		t.Fatalf("after a failed recheck: cached %v, closed %d; want evicted and closed", ok, built[0].closed.Load())
+	}
+
+	// A late failing check for an old spec leaves the current entry alone.
+	_, oldFP, _ := c.Get(baseClass())
+	edited := baseClass()
+	edited.Spec.Parameters["endpoint"] = "https://new.router"
+	if _, _, err := c.Get(edited); err != nil {
+		t.Fatal(err)
+	}
+	_ = c.Recheck(ctx, gone, "standard", oldFP)
+	if got, ok := c.Cached("standard"); !ok || got.Spec == oldFP.Spec || built[2].closed.Load() != 0 {
+		t.Fatalf("a stale recheck retired the current launcher (cached %v, closed %d)", ok, built[2].closed.Load())
+	}
+}
+
+// slowCloser is a launcher whose Close blocks until release is closed.
+type slowCloser struct {
+	builtLauncher
+	closing, release chan struct{}
+	closed           atomic.Int32
+}
+
+func (l *slowCloser) Close() error {
+	close(l.closing)
+	<-l.release
+	l.closed.Add(1)
+	return nil
+}
+
+// While a shared launcher is being closed, a factory handing it to another class
+// does not get it cached: the lookup waits for Close to return and builds again.
+// Holds for both ways a launcher is retired: eviction and supersession.
+func TestRetiringLauncherIsNotHandedOut(t *testing.T) {
+	for _, how := range []string{"evicted", "superseded"} {
+		t.Run(how, func(t *testing.T) {
+			shared := &slowCloser{closing: make(chan struct{}), release: make(chan struct{})}
+			fresh := &closingLauncher{}
+			c := New(func(cl *aeiv1.AgentProviderClass) (aei.Launcher, error) {
+				if cl.Spec.Provider == "agent-sandbox" || shared.closed.Load() > 0 {
+					return fresh, nil
+				}
+				return shared, nil
+			})
+			a, b := baseClass(), baseClass()
+			b.Name, b.UID = "other", "uid-other"
+			if _, _, err := c.Get(a); err != nil {
+				t.Fatal(err)
+			}
+			retired := make(chan struct{})
+			go func() {
+				defer close(retired)
+				if how == "evicted" {
+					c.Evict(a.UID)
+					return
+				}
+				edited := baseClass()
+				edited.Spec.Provider = "agent-sandbox"
+				_, _, _ = c.Get(edited)
+			}()
+			<-shared.closing
+
+			got := make(chan aei.Launcher, 1)
+			go func() {
+				l, _, err := c.Get(b)
+				if err != nil {
+					t.Error(err)
+				}
+				got <- l
+			}()
+			select {
+			case l := <-got:
+				t.Fatalf("lookup returned %T while the launcher it built was being closed", l)
+			case <-time.After(100 * time.Millisecond):
+			}
+			close(shared.release)
+			<-retired
+			if l := <-got; l != aei.Launcher(fresh) {
+				t.Fatalf("class B got %T, want the launcher built after the close finished", l)
+			}
+			if n := shared.closed.Load(); n != 1 {
+				t.Fatalf("shared launcher closed %d times, want 1", n)
+			}
+		})
 	}
 }
 

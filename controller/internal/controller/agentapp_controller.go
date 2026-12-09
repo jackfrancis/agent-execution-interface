@@ -68,19 +68,20 @@ func (r *AgentAppReconciler) Reconcile(ctx context.Context, req ctrl.Request) (c
 	if err != nil {
 		return ctrl.Result{RequeueAfter: warmRequeue}, nil
 	}
-	warmer, ok := launcher.(aei.Warmer)
-	if !ok {
-		return ctrl.Result{}, nil // a per-run provider: nothing to pre-provision
-	}
 	// Resolve the class again, from the API server, before warming: one deleted,
 	// recreated, edited or terminating since it was resolved must not provision
-	// with the settings it had then.
+	// with the settings it had then. This runs for per-run providers too, so a
+	// launcher just cached for a class that has gone is retired again.
 	reader := client.Reader(r.Client)
 	if r.APIReader != nil {
 		reader = r.APIReader
 	}
-	if err := launchercache.Recheck(ctx, reader, app.Spec.ProviderClassName, built); err != nil {
+	if err := r.launcherCache().Recheck(ctx, reader, app.Spec.ProviderClassName, built); err != nil {
 		return ctrl.Result{}, err
+	}
+	warmer, ok := launcher.(aei.Warmer)
+	if !ok {
+		return ctrl.Result{}, nil // a per-run provider: nothing to pre-provision
 	}
 	spec := aei.RunSpec{App: app.Name, AppNamespace: app.Namespace, Image: app.Spec.Image}
 	if err := warmer.Warm(ctx, spec); err != nil {
@@ -103,13 +104,16 @@ func (r *AgentAppReconciler) resolveClass(ctx context.Context, name string) (*ae
 // so an edited or recreated class gets a new one) and the fingerprint it was
 // built from.
 func (r *AgentAppReconciler) launcherFor(class *aeiv1.AgentProviderClass) (aei.Launcher, launchercache.Fingerprint, error) {
+	return r.launcherCache().Get(class)
+}
+
+func (r *AgentAppReconciler) launcherCache() *launchercache.Cache {
 	r.mu.Lock()
+	defer r.mu.Unlock()
 	if r.Launchers == nil {
 		r.Launchers = launchercache.New(r.build) // nil build: the registry
 	}
-	c := r.Launchers
-	r.mu.Unlock()
-	return c.Get(class)
+	return r.Launchers
 }
 
 // SetupWithManager registers the warming reconciler on AgentApp events.
