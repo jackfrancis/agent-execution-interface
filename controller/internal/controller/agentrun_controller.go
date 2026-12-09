@@ -22,6 +22,7 @@ import (
 	"github.com/jackfrancis/agent-execution-interface/aei"
 	"github.com/jackfrancis/agent-execution-interface/control"
 	aeiv1 "github.com/jackfrancis/agent-execution-interface/controller/api/v1alpha1"
+	"github.com/jackfrancis/agent-execution-interface/controller/internal/admission"
 	"github.com/jackfrancis/agent-execution-interface/controller/internal/identity"
 )
 
@@ -86,6 +87,17 @@ func (r *AgentRunReconciler) Reconcile(ctx context.Context, req ctrl.Request) (c
 	launcher, err := r.launcherFor(class)
 	if err != nil {
 		return ctrl.Result{}, r.fail(ctx, &run, "ProviderBuildFailed", err)
+	}
+	// Admit the runtime lifecycle before dispatch, against what the built provider
+	// declares: a run that requires a runtime of its own must not land in a
+	// standing, shared actor.
+	if err := admission.CheckLifecycle(class, launcher, run.Spec.Requirements); err != nil {
+		reason := admission.ReasonInvalidRequirements
+		var ae *admission.Error
+		if errors.As(err, &ae) {
+			reason = ae.Reason
+		}
+		return ctrl.Result{}, r.fail(ctx, &run, reason, err)
 	}
 
 	run.Status.Phase = aeiv1.PhaseRunning

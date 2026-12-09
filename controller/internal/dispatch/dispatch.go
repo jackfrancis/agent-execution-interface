@@ -32,6 +32,7 @@ import (
 	"github.com/jackfrancis/agent-execution-interface/aei"
 	"github.com/jackfrancis/agent-execution-interface/control"
 	aeiv1 "github.com/jackfrancis/agent-execution-interface/controller/api/v1alpha1"
+	"github.com/jackfrancis/agent-execution-interface/controller/internal/admission"
 	"github.com/jackfrancis/agent-execution-interface/controller/internal/identity"
 )
 
@@ -107,6 +108,10 @@ type dispatchRequest struct {
 		Subject string   `json:"subject"`
 		Scopes  []string `json:"scopes"`
 	} `json:"identity"`
+	// Requirements are admitted against the app's class exactly as on an AgentRun,
+	// so a caller that requires a per-run runtime is refused rather than
+	// dispatched to a shared one. Isolation stays the class's policy here.
+	Requirements aeiv1.Requirements `json:"requirements"`
 }
 
 func (h *Handler) dispatch(w http.ResponseWriter, r *http.Request) {
@@ -183,6 +188,15 @@ func (h *Handler) dispatch(w http.ResponseWriter, r *http.Request) {
 	launcher, driver, err := h.launcherForClass(class)
 	if err != nil {
 		http.Error(w, "provider unavailable", http.StatusBadGateway)
+		return
+	}
+	if err := admission.CheckLifecycle(class, launcher, req.Requirements); err != nil {
+		code := http.StatusUnprocessableEntity
+		var ae *admission.Error
+		if errors.As(err, &ae) && ae.Reason == admission.ReasonInvalidRequirements {
+			code = http.StatusBadRequest
+		}
+		http.Error(w, err.Error(), code)
 		return
 	}
 

@@ -324,6 +324,20 @@ requirement against the resolved provider class, rejecting an incompatible bind:
 
 This is the piece that keeps "swap by class" *safe* rather than merely possible.
 
+`runtimeLifecycle` and `statePersistence` are matched against behavior the
+provider itself declares, not against a class label alone: a provider reports the
+lifecycle its runs get through the optional `aei.LifecycleDeclarer` capability
+(durable, multiplexed, persists state), evaluated on the launcher as built from the
+class parameters. `k8s-job` and `agent-sandbox` declare a fresh, unpersisted
+runtime per run; `agent-substrate` declares a durable, multiplexed, snapshotted one
+under every actor configuration. A class's `DURABLE`, `MULTIPLEXED` and `SNAPSHOT`
+capabilities can only add to that declaration, never remove from it. A provider
+that declares nothing cannot satisfy `perRun` or `statePersistence: none`. An
+omitted requirement states none. Both ingresses (the `AgentRun` reconciler and the
+data-plane dispatch) check this before anything is dispatched; a rejected
+`AgentRun` fails with reason `RuntimeLifecycleNotSatisfied`,
+`StatePersistenceNotSatisfied` or `InvalidRequirements`.
+
 ---
 
 ## The declarative surface

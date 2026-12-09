@@ -66,17 +66,34 @@ type IdentitySpec struct {
 }
 
 // Requirements are the semantics an app requires of the resolved provider.
+// Admission checks them before dispatch and fails a run that its class cannot
+// satisfy; an omitted field states no requirement.
 type Requirements struct {
+	// RuntimeLifecycle "perRun" requires a fresh runtime of the run's own: the run
+	// fails (reason RuntimeLifecycleNotSatisfied) when the class's provider
+	// dispatches to a standing or shared runtime, or does not declare its
+	// lifecycle. "any", or omitted, accepts either.
 	// +kubebuilder:validation:Enum=perRun;any
 	// +optional
 	RuntimeLifecycle string `json:"runtimeLifecycle,omitempty"`
 	// +kubebuilder:validation:Enum=required;preferred;none
 	// +optional
 	Isolation string `json:"isolation,omitempty"`
+	// StatePersistence "none" forbids a provider that snapshots or otherwise keeps
+	// runtime state after the run: the run fails (reason
+	// StatePersistenceNotSatisfied) when the class's provider does, or does not
+	// declare its lifecycle. Omitted accepts either.
 	// +kubebuilder:validation:Enum=none
 	// +optional
 	StatePersistence string `json:"statePersistence,omitempty"`
 }
+
+// Requirements values.
+const (
+	RuntimeLifecyclePerRun = "perRun"
+	RuntimeLifecycleAny    = "any"
+	StatePersistenceNone   = "none"
+)
 
 // HandleStatus records where a run was placed.
 type HandleStatus struct {
