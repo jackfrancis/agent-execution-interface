@@ -1349,7 +1349,17 @@ type Claims struct {
 	ActorHost string   `json:"actor_host,omitempty"`
 	Namespace string   `json:"namespace,omitempty"`
 	App       string   `json:"app,omitempty"`
-	Exp       int64    `json:"exp"` // unix seconds
+	// Session is the run's durable session key, bound into the credential so the
+	// broker can attest it (with its owner) at /redeem; see SessionScope.
+	Session string `json:"ses,omitempty"`
+	Exp     int64  `json:"exp"` // unix seconds
+}
+
+// SessionScope is the owner-bound scope of the claims' session: the verified
+// origin namespace, app and subject plus the session key (aei.SessionScope).
+// It is "" when the run has no session.
+func (c Claims) SessionScope() string {
+	return aei.SessionScope(c.Namespace, c.App, c.Subject, c.Session)
 }
 
 // mint produces the credential handed to the provider: a pushed token, or (for a
@@ -1382,6 +1392,7 @@ func (p *Plane) claims(spec aei.RunSpec) Claims {
 		Audience:  spec.Identity.Audience,
 		Namespace: spec.AppNamespace,
 		App:       spec.App,
+		Session:   spec.Session,
 		Exp:       p.now().Add(p.tokenTTL).Unix(),
 	}
 }
@@ -1686,7 +1697,15 @@ func (p *Plane) handleRedeem(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, "credential unavailable", http.StatusInternalServerError)
 		return
 	}
-	writeJSON(w, map[string]any{"credential": tok, "expires_in": ttl, "run_id": claims.RunID, "actor_host": claims.ActorHost})
+	out := map[string]any{"credential": tok, "expires_in": ttl, "run_id": claims.RunID, "actor_host": claims.ActorHost}
+	// Attest the run's session and its owner-bound scope, so a runtime keys any
+	// session state by who owns the session rather than by the caller-chosen key
+	// alone. Both are omitted for a session-less run.
+	if claims.Session != "" {
+		out["session"] = claims.Session
+		out["session_scope"] = claims.SessionScope()
+	}
+	writeJSON(w, out)
 }
 
 func (p *Plane) handleVend(w http.ResponseWriter, r *http.Request) {

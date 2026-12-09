@@ -59,8 +59,10 @@ const (
 	// sessionToken is the placeholder the "actor"/"actorHost" param uses to opt into a
 	// per-SESSION actor: a class whose actor is "{app}-{session}" gives each conversation
 	// (RunSpec.Session) its OWN standing actor, so the runtime's per-session working set
-	// is isolated and warm across turns. A session-less run collapses {session} to the
-	// shared pool (defaultActor).
+	// is isolated and warm across turns. For a namespaced run the actor is keyed by the
+	// session's owner (RunSpec.SessionScope), so a different namespace, app or subject
+	// reusing the session key gets a different actor. A session-less run collapses
+	// {session} to the shared pool (defaultActor).
 	sessionToken = "{session}"
 
 	// Defaults for AEI-managed actor provisioning (materializing the ActorTemplate
@@ -217,15 +219,20 @@ func (o Options) resolveActor(spec aei.RunSpec) (actor, atespace string) {
 }
 
 // scopedActorLabel gives namespaced runs distinct actors even when their app or
-// session values normalize to the same DNS label. Literal actor names still pool
-// apps within one namespace, but never across namespaces.
+// session values normalize to the same DNS label, and gives each session owner
+// its own {session} actor. Literal actor names still pool apps within one
+// namespace, but never across namespaces.
 func scopedActorLabel(template, expanded string, spec aei.RunSpec) string {
 	key := spec.AppNamespace + "\x00" + template
 	if strings.Contains(template, appToken) {
 		key += "\x00" + spec.App
 	}
 	if strings.Contains(template, sessionToken) {
-		key += "\x00" + spec.Session
+		// A session key is caller-chosen, so a per-session actor is keyed by the
+		// session's owner-bound scope (origin namespace, app and delegated subject),
+		// never the raw key: two principals that pick the same session get distinct
+		// actors. A session-less run keeps the shared-pool name.
+		key += "\x00" + spec.SessionScope()
 	}
 	sum := sha256.Sum256([]byte(key))
 	const suffixLen = 24 // 96-bit suffix; leave room for the readable DNS label

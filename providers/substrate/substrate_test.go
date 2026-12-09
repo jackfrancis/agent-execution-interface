@@ -1,6 +1,8 @@
 package substrate
 
 import (
+	"crypto/sha256"
+	"encoding/hex"
 	"strings"
 	"testing"
 
@@ -263,5 +265,59 @@ func TestNamespacedActorIdentity(t *testing.T) {
 	}
 	if got := singleLabel.resolveActorHost(aei.RunSpec{App: "gofer"}); got != "fixed" {
 		t.Fatalf("namespace-free single-label override changed: %q", got)
+	}
+}
+
+// TestSessionActorBoundToOwner: a per-session actor is keyed by the session's
+// owner, so a different subject, app or namespace that reuses a session key is
+// routed (and its ticket bound) to a different actor, while the same owner's
+// turns keep landing on one stable actor. Session-less and literal pooling are
+// unchanged.
+func TestSessionActorBoundToOwner(t *testing.T) {
+	run := func(ns, app, sub, session string) aei.RunSpec {
+		return aei.RunSpec{AppNamespace: ns, App: app, Session: session, Identity: aei.IdentityRequest{Subject: sub}}
+	}
+	alice := run("team-a", "gofer", "alice", "thread-1")
+	others := map[string]aei.RunSpec{
+		"subject":    run("team-a", "gofer", "bob", "thread-1"),
+		"no subject": run("team-a", "gofer", "", "thread-1"),
+		"app":        run("team-a", "scout", "alice", "thread-1"),
+		"namespace":  run("team-b", "gofer", "alice", "thread-1"),
+	}
+	for _, params := range []map[string]string{
+		{"actor": "{session}"},
+		{"actor": "{app}-{session}"},
+		{"actorHost": "{session}.pool.example.com"},
+	} {
+		l := New(nil, optionsFromConfig(aei.Config{Params: params}))
+		host := l.TicketActorHost(alice)
+		if host != l.TicketActorHost(alice) || host != l.opts.resolveActorHost(alice) {
+			t.Fatalf("%v: the same owner's session must keep one actor", params)
+		}
+		for name, other := range others {
+			if l.TicketActorHost(other) == host {
+				t.Errorf("%v: a different %s reusing the session key routed to the same actor %q", params, name, host)
+			}
+		}
+		label, _, _ := strings.Cut(host, ".")
+		if errs := validation.IsDNS1123Label(label); len(errs) != 0 {
+			t.Errorf("%v: actor label %q is not a DNS label: %v", params, label, errs)
+		}
+	}
+
+	// Session-less runs keep the shared-pool name, and the expected digest input
+	// is the session scope (docs/hello-world.md, the migration recipe).
+	perSession := optionsFromConfig(aei.Config{Params: map[string]string{"actor": "{app}-{session}"}})
+	noSession := run("team-a", "gofer", "alice", "")
+	if perSession.resolveActorHost(noSession) != perSession.resolveActorHost(run("team-a", "gofer", "bob", "")) {
+		t.Fatal("session-less runs of one app must still pool")
+	}
+	sum := sha256.Sum256([]byte("team-a\x00{app}-{session}\x00gofer\x00" + alice.SessionScope()))
+	if actor, _ := perSession.resolveActor(alice); !strings.HasSuffix(actor, "-"+hex.EncodeToString(sum[:12])) {
+		t.Fatalf("actor %q does not use the documented owner-bound digest", actor)
+	}
+	literal := optionsFromConfig(aei.Config{Params: map[string]string{"actor": "aei-runtime"}})
+	if literal.resolveActorHost(alice) != literal.resolveActorHost(others["subject"]) {
+		t.Fatal("a literal actor still pools within its namespace (the runtime cache separates owners)")
 	}
 }

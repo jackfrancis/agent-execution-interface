@@ -557,3 +557,64 @@ func TestMemStoreSemantics(t *testing.T) {
 		t.Fatalf("run r1 = %+v, want Succeeded ok", st)
 	}
 }
+
+// TestRedeemAttestsSessionOwner: /redeem attests the run's session and an
+// owner-bound scope derived from the verified origin, so two principals reusing
+// one session key are told apart, while a session-less run attests neither.
+func TestRedeemAttestsSessionOwner(t *testing.T) {
+	p := New(Config{Secret: []byte("k")})
+	srv := httptest.NewServer(p.Handler())
+	defer srv.Close()
+
+	redeem := func(spec aei.RunSpec) map[string]any {
+		t.Helper()
+		cred := mustMint(t, p, &fakePull{}, spec)
+		resp := post(t, srv.URL+"/aei/v1alpha1/redeem", "", map[string]string{"ticket": cred.Value})
+		defer resp.Body.Close()
+		if resp.StatusCode != http.StatusOK {
+			t.Fatalf("redeem status = %d", resp.StatusCode)
+		}
+		out := map[string]any{}
+		if err := json.NewDecoder(resp.Body).Decode(&out); err != nil {
+			t.Fatal(err)
+		}
+		return out
+	}
+	spec := func(id, ns, app, sub, session string) aei.RunSpec {
+		return aei.RunSpec{ID: id, AppNamespace: ns, App: app, Session: session,
+			Identity: aei.IdentityRequest{Subject: sub, Audience: "aud"}}
+	}
+
+	alice1 := redeem(spec("r1", "team-a", "gofer", "alice", "thread"))
+	alice2 := redeem(spec("r2", "team-a", "gofer", "alice", "thread"))
+	want := aei.SessionScope("team-a", "gofer", "alice", "thread")
+	if alice1["session"] != "thread" || alice1["session_scope"] != want || alice2["session_scope"] != want {
+		t.Fatalf("attestation = %v / %v, want session thread scope %q", alice1, alice2, want)
+	}
+	for _, other := range []aei.RunSpec{
+		spec("r3", "team-a", "gofer", "bob", "thread"),
+		spec("r4", "team-a", "scout", "alice", "thread"),
+		spec("r5", "team-b", "gofer", "alice", "thread"),
+	} {
+		if got := redeem(other)["session_scope"]; got == want || got == "" {
+			t.Errorf("%s/%s/%s reusing the session got scope %v", other.AppNamespace, other.App, other.Identity.Subject, got)
+		}
+	}
+	none := redeem(spec("r6", "team-a", "gofer", "alice", ""))
+	if _, ok := none["session"]; ok {
+		t.Errorf("session-less run attested a session: %v", none)
+	}
+	if _, ok := none["session_scope"]; ok {
+		t.Errorf("session-less run attested a scope: %v", none)
+	}
+
+	// The session is bound into the run credential too.
+	cred := mustMint(t, p, &fakePull{}, spec("r7", "team-a", "gofer", "alice", "thread"))
+	tok, _, ok, err := p.redeem(context.Background(), cred.Value)
+	if !ok || err != nil {
+		t.Fatalf("redeem: ok=%v err=%v", ok, err)
+	}
+	if c, ok := p.verifyToken(tok); !ok || c.Session != "thread" || c.SessionScope() != want {
+		t.Fatalf("credential claims = %+v (verified %v), want session bound", c, ok)
+	}
+}
