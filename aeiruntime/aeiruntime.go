@@ -194,13 +194,15 @@ type modelTiming struct {
 // metadata is nil for a workload substrate (env transport) and the A2A message
 // metadata for a durable one.
 //
-// When the process environment (getenv) names a broker — AEI_BROKER_URL, else
-// AEI_CONTROL_URL — task metadata that resolves to a different broker is refused
-// before any request is sent. A session's working set is shared with other runs
-// in the process only when the ticket was redeemed at that trusted broker; with
-// no broker in the environment, the run's working set stays run-private.
+// The process environment (getenv) is trusted; task metadata only describes the
+// run. When the environment names a broker (AEI_BROKER_URL, else AEI_CONTROL_URL)
+// or a control URL (AEI_CONTROL_URL), task metadata that resolves to a different
+// broker or completion endpoint is refused before any request is sent, so neither
+// the ticket nor the run credential can be redirected. A session's working set is
+// shared with other runs in the process only when the ticket was redeemed at that
+// trusted broker; with no broker in the environment, it stays run-private.
 func Load(ctx context.Context, getenv func(string) string, metadata map[string]string) (*Runtime, error) {
-	return load(ctx, getenv, metadata, envBroker(getenv))
+	return load(ctx, getenv, metadata, envBroker(getenv), strings.TrimRight(getenv(EnvControlURL), "/"))
 }
 
 // envBroker is the broker URL the trusted process environment names: its
@@ -212,9 +214,11 @@ func envBroker(getenv func(string) string) string {
 	return strings.TrimRight(getenv(EnvControlURL), "/")
 }
 
-// load is Load with the trusted broker given explicitly: the broker whose
-// attestation may key the process-global session cache ("" trusts none).
-func load(ctx context.Context, getenv func(string) string, metadata map[string]string, trustedBroker string) (*Runtime, error) {
+// load is Load with the trusted endpoints given explicitly. trustedBroker is the
+// broker whose attestation may key the process-global session cache ("" trusts
+// none); a resolved broker or control URL that differs from a non-empty trusted
+// one is refused before redeeming.
+func load(ctx context.Context, getenv func(string) string, metadata map[string]string, trustedBroker, trustedControl string) (*Runtime, error) {
 	get := func(key string) string {
 		if metadata != nil {
 			if v, ok := metadata[key]; ok && v != "" {
@@ -236,11 +240,15 @@ func load(ctx context.Context, getenv func(string) string, metadata map[string]s
 	if brokerURL == "" {
 		brokerURL = controlURL // B-with-default: broker collapses onto control
 	}
-	// Task metadata may describe a run but not redirect it away from the broker
-	// the trusted environment names: refuse before the single-use ticket (or later
-	// the run credential) is sent anywhere, as the serve loop does.
+	// Task metadata may describe a run but not redirect it away from the endpoints
+	// the trusted environment names: refuse before the single-use ticket is sent
+	// to a broker, or the run credential later to a completion endpoint, as the
+	// serve loop does.
 	if trustedBroker != "" && brokerURL != trustedBroker {
 		return nil, fmt.Errorf("aeiruntime: task broker %q differs from the trusted environment's broker", brokerURL)
+	}
+	if trustedControl != "" && controlURL != trustedControl {
+		return nil, fmt.Errorf("aeiruntime: task control URL %q differs from the trusted environment's", controlURL)
 	}
 	// Reject an endpoint no request can be sent to now, rather than letting
 	// Complete retry a failure that can never clear.

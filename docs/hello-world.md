@@ -292,14 +292,24 @@ names use a distinct hash input, so none can equal a pre-upgrade name and
 reuse its snapshot. Retire the old per-session actors once their runs finish.
 
 Namespace-free `{session}` actors need one more step. Their pre-upgrade names
-were plain expanded labels with no hash, so a legacy actor whose label happens
-to equal a new owner-scoped name would be reused, snapshot included. **Before
-upgrading, retire every namespace-free per-session actor** in each atespace
-whose class uses `{session}`, or verify none exists. These are actors whose
-name has no 24-hex-character hash suffix. Do not route new namespace-free
-sessions into an atespace that still holds them. A namespace-free run with a
-session but no owner (no app or subject) is refused under a `{session}`
-class.
+were the caller's expanded labels, which could take any form, including one
+that already ends in a hash-like suffix. A legacy actor whose label equals a
+new owner-scoped name would therefore be reused, snapshot included, and the
+spelling of a name cannot tell a legacy actor from a new one. **Before
+upgrading, choose one of these** for each class that uses `{session}` and
+serves namespace-free runs:
+
+- **From a trusted inventory.** Record the actors and their snapshots that
+  exist in the class's atespace before the upgrade. Take this record from the
+  ate-api or your provisioning records, not from actor names. Retire every
+  per-session actor in it, delete its snapshots, and do not recreate those
+  names afterward.
+- **Without an inventory.** Point the class at fresh locations that held no
+  pre-upgrade actor: a new `atespace`, a new `templateNamespace`, and a new
+  `snapshotLocation`. Retire the old locations once their runs finish.
+
+A namespace-free run with a session but no owner (no app or subject) is
+refused under a `{session}` class.
 
 Runs with no namespace (direct `control.Plane` callers) retain their old actor
 names, except that a run with a session under a `{session}` template gets the

@@ -278,6 +278,43 @@ func TestWorkingOnlyTrustedBrokerShares(t *testing.T) {
 	}
 }
 
+// TestLoadPinsSplitControlURL: with a separate broker, the trusted environment
+// also pins the completion endpoint. Task metadata that varies only the callback
+// is refused before the ticket is redeemed, so the run credential never reaches
+// it; metadata that repeats the trusted callback loads and completes there.
+func TestLoadPinsSplitControlURL(t *testing.T) {
+	broker := newSessionBroker(t)
+	var trustedHits, rogueHits atomic.Int64
+	callback := func(n *atomic.Int64) *httptest.Server {
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			n.Add(1)
+			w.WriteHeader(http.StatusNoContent)
+		}))
+		t.Cleanup(srv.Close)
+		return srv
+	}
+	trustedCB, rogueCB := callback(&trustedHits), callback(&rogueHits)
+	env := map[string]string{EnvBrokerURL: broker.srv.URL, EnvControlURL: trustedCB.URL}
+	att := func(runID string) map[string]any {
+		return map[string]any{"credential": "tok-" + runID, "expires_in": 600, "run_id": runID}
+	}
+
+	if _, err := broker.tryLoadVia(env, map[string]string{EnvControlURL: rogueCB.URL}, "cb-r1", "", att("cb-r1")); err == nil {
+		t.Fatal("task metadata redirected the completion endpoint away from the trusted environment")
+	}
+	if n := broker.requests.Load(); n != 0 {
+		t.Fatalf("the broker received %d request(s) for a refused load; the ticket must not be redeemed", n)
+	}
+
+	rt := broker.loadVia(t, env, map[string]string{EnvControlURL: trustedCB.URL + "/"}, "cb-r2", "", att("cb-r2"))
+	if err := rt.Complete(context.Background(), nil, Timing{}, ""); err != nil {
+		t.Fatalf("Complete: %v", err)
+	}
+	if trustedHits.Load() != 1 || rogueHits.Load() != 0 {
+		t.Fatalf("completion reached trusted=%d rogue=%d; want 1 and 0", trustedHits.Load(), rogueHits.Load())
+	}
+}
+
 // TestWorkingRejectsUnmatchedAttestation: a cached set is served only when the
 // broker attests exactly this run's session. A metadata session that differs from
 // the attested one (tampered metadata), or a broker that attests no session scope

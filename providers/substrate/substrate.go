@@ -443,7 +443,12 @@ func (l *Launcher) WarmsSession() bool { return true }
 // of the first run, so the first dispatch does not pay the cold start. It is the same
 // idempotent provisioning the dispatch path runs, without the A2A send, and satisfies
 // aei.Warmer — which the platform calls when an app binds this provider's class.
+// A run Dispatch would refuse (checkSessionOwner) is refused here too, so no actor
+// or snapshot is provisioned that no dispatch could use.
 func (l *Launcher) Warm(ctx context.Context, spec aei.RunSpec) error {
+	if err := l.opts.checkSessionOwner(spec); err != nil {
+		return fmt.Errorf("agent-substrate: %w", err)
+	}
 	return l.ensure(ctx, spec)
 }
 
