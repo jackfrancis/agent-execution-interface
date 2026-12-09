@@ -23,6 +23,7 @@ import (
 	"sync"
 
 	authnv1 "k8s.io/api/authentication/v1"
+	corev1 "k8s.io/api/core/v1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/types"
 	"k8s.io/client-go/kubernetes"
@@ -40,6 +41,7 @@ type Caller struct{ Namespace, ServiceAccount string }
 
 // +kubebuilder:rbac:groups=agents.x-k8s.io,resources=agentapps,verbs=get;list;watch
 // +kubebuilder:rbac:groups=authentication.k8s.io,resources=tokenreviews,verbs=create
+// +kubebuilder:rbac:groups="",resources=namespaces,verbs=get
 
 // Authenticator validates a bearer token and returns the caller's workload
 // identity. The reference implementation (NewTokenReviewer) calls the Kubernetes
@@ -55,6 +57,9 @@ type Handler struct {
 	plane  *control.Plane
 	auth   Authenticator
 	client client.Client
+	// namespaces reads a caller's namespace for its UID (see SetNamespaceReader);
+	// nil leaves RunSpec.AppNamespaceUID empty.
+	namespaces client.Reader
 
 	mu        sync.Mutex
 	launchers map[string]cachedLauncher // provider class name -> resolved launcher
@@ -86,6 +91,27 @@ func NewHandler(plane *control.Plane, auth Authenticator, c client.Client) *Hand
 		launchers: map[string]cachedLauncher{},
 		owners:    map[string]owner{},
 	}
+}
+
+// SetNamespaceReader gives the handler a reader for Namespaces, ideally an uncached
+// one (the manager's API reader), so it need not watch every namespace. With it each
+// run carries the UID its namespace had when the run was authorized
+// (RunSpec.AppNamespaceUID), which a provider that places runs per app checks before
+// it provisions; without it, such providers refuse the run.
+func (h *Handler) SetNamespaceReader(r client.Reader) { h.namespaces = r }
+
+// namespaceUID is the UID of namespace ns, or "" if there is no reader or the read
+// fails (logged: a provider that needs the UID then refuses the run, saying why).
+func (h *Handler) namespaceUID(ctx context.Context, ns string) string {
+	if h.namespaces == nil {
+		return ""
+	}
+	var obj corev1.Namespace
+	if err := h.namespaces.Get(ctx, types.NamespacedName{Name: ns}, &obj); err != nil {
+		ctrl.LoggerFrom(ctx).WithName("dispatch").Info("could not read the caller's namespace UID; per-app runtime placement will refuse this run", "namespace", ns, "err", err.Error())
+		return ""
+	}
+	return string(obj.UID)
 }
 
 // RegisterRoutes mounts the data-plane routes on mux (alongside the runtime ABI).
@@ -130,6 +156,10 @@ func (h *Handler) dispatch(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, "bad request", http.StatusBadRequest)
 		return
 	}
+
+	// The namespace's UID is read before the app, so a namespace deleted and created
+	// again from here on (the run may wait in the queue) cannot pass as this one.
+	namespaceUID := h.namespaceUID(r.Context(), caller.Namespace)
 
 	// The app registration lives in the caller's own namespace.
 	var app aeiv1.AgentApp
@@ -196,6 +226,8 @@ func (h *Handler) dispatch(w http.ResponseWriter, r *http.Request) {
 		Isolation:    isolation,
 		Identity:     requestedIdentity, // the app fixes the audience; the admin grant bounds it
 		Deadline:     control.DeadlineFromSeconds(req.TimeoutSeconds),
+
+		AppNamespaceUID: namespaceUID,
 	}
 	// The 202 and its run id must reach the caller, or the caller's retry launches
 	// a second run. If the lookups above used up the request's deadline (the

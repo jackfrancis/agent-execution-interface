@@ -24,8 +24,8 @@ func TestDispatchPerAppPlacementSeparatesTenants(t *testing.T) {
 	l := New(kube, Options{Namespace: "{app}-runtime", Image: "img:1", ControlURL: "http://cp/aei/v1alpha1"})
 	seen := map[string]bool{}
 	for _, spec := range []aei.RunSpec{
-		{ID: "run-a", AppNamespace: "team-a", App: "gofer"},
-		{ID: "run-b", AppNamespace: "team-b", App: "gofer"},
+		{ID: "run-a", AppNamespace: "team-a", AppNamespaceUID: "uid-team-a", App: "gofer"},
+		{ID: "run-b", AppNamespace: "team-b", AppNamespaceUID: "uid-team-b", App: "gofer"},
 		{ID: "run-pool"},
 	} {
 		h, err := l.Dispatch(ctx, spec, aei.Credential{Value: "tok"})
@@ -58,7 +58,7 @@ func TestDispatchPerAppPlacementSeparatesTenants(t *testing.T) {
 // exists without its owner's marks fails, and no Job is created there.
 func TestDispatchRefusesUnownedRuntimeNamespace(t *testing.T) {
 	ctx := context.Background()
-	spec := aei.RunSpec{ID: "run-a", AppNamespace: "team-a", App: "gofer"}
+	spec := aei.RunSpec{ID: "run-a", AppNamespace: "team-a", AppNamespaceUID: "uid-team-a", App: "gofer"}
 	name, _ := runtimespec.Namespace("{app}-runtime", spec)
 	kube := tenantKube(&corev1.Namespace{ObjectMeta: metav1.ObjectMeta{Name: name}})
 	l := New(kube, Options{Namespace: "{app}-runtime", Image: "img:1", ControlURL: "http://cp/aei/v1alpha1"})

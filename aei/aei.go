@@ -95,6 +95,13 @@ type RunSpec struct {
 	// nonempty audience and a ClaimsCredentialSource, even for direct Plane callers.
 	AppNamespace string
 
+	// AppNamespaceUID is the UID of AppNamespace as the control plane read it when it
+	// authorized the run (empty if it could not, or the run has no AppNamespace). A
+	// provider that places runs per app compares it with the namespace's UID when it
+	// provisions, so a run queued before its namespace was deleted and created again
+	// (perhaps for another tenant) is never placed as the new namespace's.
+	AppNamespaceUID string
+
 	// Session, when non-empty, binds this run to a durable conversation/session. It
 	// is an advisory affinity hint, never a correctness requirement: a warm provider
 	// (agent-substrate, SessionWarmable) routes every run that shares a Session to the

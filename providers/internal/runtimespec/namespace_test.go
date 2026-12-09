@@ -3,6 +3,7 @@ package runtimespec
 import (
 	"context"
 	"reflect"
+	"slices"
 	"strings"
 	"testing"
 
@@ -123,7 +124,7 @@ func TestNamespaceNeverThePool(t *testing.T) {
 // TestRunOwner: an app's runs belong to that app in its namespace; app-less runs to
 // the pool.
 func TestRunOwner(t *testing.T) {
-	if got := RunOwner(aei.RunSpec{AppNamespace: "team-a", App: "gofer"}); got != (Owner{Namespace: "team-a", App: "gofer"}) {
+	if got := RunOwner(aei.RunSpec{AppNamespace: "team-a", AppNamespaceUID: "u", App: "gofer"}); got != (Owner{Namespace: "team-a", App: "gofer", NamespaceUID: "u"}) {
 		t.Errorf("app run owner = %+v", got)
 	}
 	if got := RunOwner(aei.RunSpec{AppNamespace: "team-a"}); got != (Owner{Pool: true}) {
@@ -213,7 +214,13 @@ func adminEgress(ns string) *networkingv1.NetworkPolicy {
 }
 
 // gofer is the owner of the "gofer-runtime" namespace the egress tests use.
-var gofer = Owner{Namespace: "gofer", App: "gofer"}
+var gofer = appOwner("gofer", "gofer")
+
+// appOwner is the owner of app in origin namespace ns, with the UID ns has in
+// newKube's cluster.
+func appOwner(ns, app string) Owner {
+	return Owner{Namespace: ns, App: app, NamespaceUID: originUIDs[ns]}
+}
 
 // originUIDs are the tenant namespaces newKube's cluster has, by name, with UIDs.
 var originUIDs = map[string]string{"gofer": "uid-gofer", "team-a": "uid-team-a", "team-b": "uid-team-b", "team-c": "uid-team-c"}
@@ -234,7 +241,7 @@ func newKube(objs ...runtime.Object) *fake.Clientset {
 // namespaceObj is an existing runtime namespace with labels, owned by gofer.
 func namespaceObj(name string, labels map[string]string) *corev1.Namespace {
 	ns := ownerlessNS(name, labels)
-	ownerLabels, annotations := ownershipMarks(gofer, originUIDs["gofer"])
+	ownerLabels, annotations := ownershipMarks(gofer)
 	for k, v := range ownerLabels {
 		ns.Labels[k] = v
 	}
@@ -659,10 +666,10 @@ func TestEnsureRuntimeNamespaceOwnerMarks(t *testing.T) {
 		wantNoLabels  []string
 		wantAnnotated map[string]string
 	}{
-		{"app", Owner{Namespace: "team-a", App: "gofer"},
+		{"app", appOwner("team-a", "gofer"),
 			map[string]string{RuntimeOwnerLabel: OwnerKindApp, RuntimeOriginNamespace: "team-a", RuntimeOriginApp: "gofer"},
 			nil, map[string]string{RuntimeOriginNamespace: "team-a", RuntimeOriginApp: "gofer", RuntimeOriginNamespaceUID: "uid-team-a"}},
-		{"long app", Owner{Namespace: "team-a", App: longApp},
+		{"long app", appOwner("team-a", longApp),
 			map[string]string{RuntimeOwnerLabel: OwnerKindApp, RuntimeOriginNamespace: "team-a"},
 			[]string{RuntimeOriginApp}, map[string]string{RuntimeOriginNamespace: "team-a", RuntimeOriginApp: longApp, RuntimeOriginNamespaceUID: "uid-team-a"}},
 		{"pool", Owner{Pool: true}, map[string]string{RuntimeOwnerLabel: OwnerKindPool}, []string{RuntimeOriginNamespace, RuntimeOriginApp}, nil},
@@ -706,8 +713,8 @@ func TestEnsureRuntimeNamespaceOwnerMarks(t *testing.T) {
 func TestEnsureRuntimeNamespaceSeparatesTenants(t *testing.T) {
 	ctx := context.Background()
 	kube := newKube()
-	a := aei.RunSpec{AppNamespace: "team-a", App: "gofer"}
-	b := aei.RunSpec{AppNamespace: "team-b", App: "gofer"}
+	a := aei.RunSpec{AppNamespace: "team-a", AppNamespaceUID: originUIDs["team-a"], App: "gofer"}
+	b := aei.RunSpec{AppNamespace: "team-b", AppNamespaceUID: originUIDs["team-b"], App: "gofer"}
 	nsA, _ := Namespace("{app}-runtime", a)
 	nsB, _ := Namespace("{app}-runtime", b)
 	if nsA == nsB {
@@ -735,11 +742,11 @@ func TestEnsureRuntimeNamespaceRefuses(t *testing.T) {
 	ctx := context.Background()
 	defer func(f func() string) { managerNamespace = f }(managerNamespace)
 	managerNamespace = func() string { return "aei-manager" }
-	teamA := Owner{Namespace: "team-a", App: "gofer"}
-	teamB := Owner{Namespace: "team-b", App: "gofer"}
+	teamA := appOwner("team-a", "gofer")
+	teamB := appOwner("team-b", "gofer")
 	marked := func(name string, o Owner) *corev1.Namespace {
 		ns := ownerlessNS(name, nil)
-		l, a := ownershipMarks(o, originUIDs[o.Namespace])
+		l, a := ownershipMarks(o)
 		ns.Labels, ns.Annotations = l, a
 		return ns
 	}
@@ -775,7 +782,9 @@ func TestEnsureRuntimeNamespaceRefuses(t *testing.T) {
 		{"app kind without annotations", "team-a-x", noAnnotations, teamA, "but no"},
 		{"pool with an app's label", PoolNamespace, poolWithApp, Owner{Pool: true}, "names an app"},
 		{"pool with an app's annotation", PoolNamespace, poolWithAnnotation, Owner{Pool: true}, "names an app"},
-		{"origin namespace missing", "team-z-x", nil, Owner{Namespace: "team-z", App: "gofer"}, `read origin namespace "team-z"`},
+		{"origin namespace missing", "team-z-x", nil, Owner{Namespace: "team-z", App: "gofer", NamespaceUID: "uid-team-z"}, `read origin namespace "team-z"`},
+		{"no origin UID on the run", "team-a-x", nil, Owner{Namespace: "team-a", App: "gofer"}, "carries no UID"},
+		{"origin recreated after the run was authorized", "team-a-x", nil, Owner{Namespace: "team-a", App: "gofer", NamespaceUID: "uid-team-a-before"}, "after this run was authorized"},
 		{"the pool, for an app", PoolNamespace, marked(PoolNamespace, Owner{Pool: true}), teamA, "owner the app-less run pool"},
 		{"an app's, for the pool", "team-a-x", marked("team-a-x", teamA), Owner{Pool: true}, `owner app "gofer" in namespace "team-a"`},
 		{"legacy pool", PoolNamespace, ownerlessNS(PoolNamespace, map[string]string{"app.kubernetes.io/managed-by": "aei"}), Owner{Pool: true}, "no AEI runtime owner"},
@@ -818,21 +827,21 @@ func TestEnsureRuntimeNamespaceCreateRace(t *testing.T) {
 		winner  Owner
 		wantErr bool
 	}{
-		{"same owner won", Owner{Namespace: "team-a", App: "gofer"}, false},
-		{"another owner won", Owner{Namespace: "team-b", App: "gofer"}, true},
+		{"same owner won", appOwner("team-a", "gofer"), false},
+		{"another owner won", appOwner("team-b", "gofer"), true},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			kube := newKube()
 			kube.PrependReactor("create", "namespaces", func(a k8stesting.Action) (bool, runtime.Object, error) {
 				ns := a.(k8stesting.CreateAction).GetObject().(*corev1.Namespace).DeepCopy()
-				l, ann := ownershipMarks(tc.winner, originUIDs[tc.winner.Namespace])
+				l, ann := ownershipMarks(tc.winner)
 				ns.Labels, ns.Annotations = l, ann
 				if err := kube.Tracker().Create(nsGVR, ns, ""); err != nil {
 					return true, nil, err
 				}
 				return true, nil, apierrors.NewAlreadyExists(nsGVR.GroupResource(), ns.Name)
 			})
-			err := EnsureRuntimeNamespace(ctx, kube, "team-a-x", Owner{Namespace: "team-a", App: "gofer"}, EgressAEI)
+			err := EnsureRuntimeNamespace(ctx, kube, "team-a-x", appOwner("team-a", "gofer"), EgressAEI)
 			if (err != nil) != tc.wantErr {
 				t.Fatalf("ensure = %v, want error %v", err, tc.wantErr)
 			}
@@ -862,36 +871,62 @@ func TestNamespaceTemplateInHash(t *testing.T) {
 }
 
 // TestEnsureRuntimeNamespaceOriginRecreated: a runtime namespace outlives its origin
-// namespace. When that name is created again (for another tenant, perhaps), its
-// same-named app is refused the old runtime namespace until an admin adopts it.
+// namespace, and a run can wait in the queue while that namespace is deleted and
+// created again (for another tenant, perhaps). A run authorized in the old one is
+// refused, whether or not the runtime namespace exists yet, and creates nothing; a
+// run from the new one is refused the old runtime namespace until an admin adopts it.
 func TestEnsureRuntimeNamespaceOriginRecreated(t *testing.T) {
 	ctx := context.Background()
-	kube := newKube()
-	owner := Owner{Namespace: "team-a", App: "gofer"}
-	name, _ := Namespace("{app}-runtime", aei.RunSpec{AppNamespace: owner.Namespace, App: owner.App})
-	if err := EnsureRuntimeNamespace(ctx, kube, name, owner, EgressAEI); err != nil {
-		t.Fatalf("first run: %v", err)
+	recreate := func(t *testing.T, kube *fake.Clientset) {
+		t.Helper()
+		if err := kube.Tracker().Delete(schema.GroupVersionResource{Version: "v1", Resource: "namespaces"}, "", "team-a"); err != nil {
+			t.Fatal(err)
+		}
+		if err := kube.Tracker().Add(originNS("team-a", "uid-team-a-new")); err != nil {
+			t.Fatal(err)
+		}
 	}
-	nsGVR := schema.GroupVersionResource{Version: "v1", Resource: "namespaces"}
-	if err := kube.Tracker().Delete(nsGVR, "", "team-a"); err != nil {
-		t.Fatal(err)
-	}
-	if err := kube.Tracker().Add(originNS("team-a", "uid-team-a-new")); err != nil {
-		t.Fatal(err)
-	}
-	err := EnsureRuntimeNamespace(ctx, kube, name, owner, EgressAEI)
-	if err == nil || !strings.Contains(err.Error(), "deleted and created again") || !strings.Contains(err.Error(), RuntimeOriginNamespaceUID+"=uid-team-a-new") {
-		t.Fatalf("run from the recreated namespace = %v, want a refusal naming the adoption", err)
-	}
-	// An admin adopts it for the new namespace.
-	ns, _ := kube.CoreV1().Namespaces().Get(ctx, name, metav1.GetOptions{})
-	ns.Annotations[RuntimeOriginNamespaceUID] = "uid-team-a-new"
-	if _, err := kube.CoreV1().Namespaces().Update(ctx, ns, metav1.UpdateOptions{}); err != nil {
-		t.Fatal(err)
-	}
-	if err := EnsureRuntimeNamespace(ctx, kube, name, owner, EgressAEI); err != nil {
-		t.Errorf("run after adoption: %v", err)
-	}
+	queued := appOwner("team-a", "gofer") // authorized before the recreation
+	fresh := Owner{Namespace: "team-a", App: "gofer", NamespaceUID: "uid-team-a-new"}
+	name, _ := Namespace("{app}-runtime", aei.RunSpec{AppNamespace: "team-a", App: "gofer"})
+
+	t.Run("queued run, no runtime namespace yet", func(t *testing.T) {
+		kube := newKube()
+		recreate(t, kube)
+		err := EnsureRuntimeNamespace(ctx, kube, name, queued, EgressAEI)
+		if err == nil || !strings.Contains(err.Error(), "after this run was authorized") {
+			t.Fatalf("queued run = %v, want a refusal", err)
+		}
+		if _, err := kube.CoreV1().Namespaces().Get(ctx, name, metav1.GetOptions{}); !apierrors.IsNotFound(err) {
+			t.Errorf("runtime namespace created for the new tenant by a run of the old one (err %v)", err)
+		}
+	})
+	t.Run("queued run, namespace staged for the new tenant", func(t *testing.T) {
+		kube := newKube(RuntimeNamespace(name, fresh, EgressAEI))
+		recreate(t, kube)
+		if err := EnsureRuntimeNamespace(ctx, kube, name, queued, EgressAEI); err == nil || !strings.Contains(err.Error(), "after this run was authorized") {
+			t.Fatalf("queued run entered the new tenant's namespace: %v", err)
+		}
+	})
+	t.Run("new tenant, old runtime namespace", func(t *testing.T) {
+		kube := newKube()
+		if err := EnsureRuntimeNamespace(ctx, kube, name, queued, EgressAEI); err != nil {
+			t.Fatalf("first run: %v", err)
+		}
+		recreate(t, kube)
+		err := EnsureRuntimeNamespace(ctx, kube, name, fresh, EgressAEI)
+		if err == nil || !strings.Contains(err.Error(), "deleted and created again") || !strings.Contains(err.Error(), RuntimeOriginNamespaceUID+"=uid-team-a-new") {
+			t.Fatalf("run from the recreated namespace = %v, want a refusal naming the adoption", err)
+		}
+		ns, _ := kube.CoreV1().Namespaces().Get(ctx, name, metav1.GetOptions{})
+		ns.Annotations[RuntimeOriginNamespaceUID] = "uid-team-a-new" // an admin adopts it
+		if _, err := kube.CoreV1().Namespaces().Update(ctx, ns, metav1.UpdateOptions{}); err != nil {
+			t.Fatal(err)
+		}
+		if err := EnsureRuntimeNamespace(ctx, kube, name, fresh, EgressAEI); err != nil {
+			t.Errorf("run after adoption: %v", err)
+		}
+	})
 }
 
 // TestEnsureRuntimeNamespaceNoOrigin: a run with an app but no origin namespace (a
@@ -917,7 +952,7 @@ func TestEnsureRuntimeNamespaceNoOrigin(t *testing.T) {
 func TestRuntimeNamespaceMatchesEnsure(t *testing.T) {
 	ctx := context.Background()
 	for _, egress := range []EgressMode{EgressAEI, EgressAdmin} {
-		for _, owner := range []Owner{{Namespace: "team-a", App: "gofer"}, {Pool: true}} {
+		for _, owner := range []Owner{appOwner("team-a", "gofer"), {Pool: true}} {
 			name := PoolNamespace
 			if !owner.Pool {
 				name, _ = Namespace("{app}-runtime", aei.RunSpec{AppNamespace: owner.Namespace, App: owner.App})
@@ -927,7 +962,7 @@ func TestRuntimeNamespaceMatchesEnsure(t *testing.T) {
 				t.Fatalf("%s/%s: %v", egress, owner, err)
 			}
 			got, _ := kube.CoreV1().Namespaces().Get(ctx, name, metav1.GetOptions{})
-			want := RuntimeNamespace(name, owner, originUIDs[owner.Namespace], egress)
+			want := RuntimeNamespace(name, owner, egress)
 			if !reflect.DeepEqual(got.Labels, want.Labels) || !reflect.DeepEqual(got.Annotations, want.Annotations) {
 				t.Errorf("%s/%s: created %v %v, manifest %v %v", egress, owner, got.Labels, got.Annotations, want.Labels, want.Annotations)
 			}
@@ -940,18 +975,58 @@ func TestRuntimeNamespaceMatchesEnsure(t *testing.T) {
 }
 
 // TestAdoptCommand: the adoption the error suggests sets the owner's marks and
-// drops another owner's.
+// drops another owner's, in both its label and its annotation halves.
 func TestAdoptCommand(t *testing.T) {
-	app := adoptCommand("x", Owner{Namespace: "team-a", App: "gofer"}, "uid-team-a")
-	for _, want := range []string{RuntimeOwnerLabel + "=app", RuntimeOriginNamespace + "=team-a", RuntimeOriginApp + "=gofer", RuntimeOriginNamespaceUID + "=uid-team-a"} {
-		if !strings.Contains(app, want) {
-			t.Errorf("app adoption %q lacks %q", app, want)
+	for _, tc := range []struct {
+		name                 string
+		owner                Owner
+		wantLabel, wantAnnot []string
+	}{
+		{"app", appOwner("team-a", "gofer"),
+			[]string{RuntimeOwnerLabel + "=app", RuntimeOriginNamespace + "=team-a", RuntimeOriginApp + "=gofer", RuntimeOriginNamespaceUID + "-"},
+			[]string{RuntimeOriginNamespace + "=team-a", RuntimeOriginApp + "=gofer", RuntimeOriginNamespaceUID + "=uid-team-a"}},
+		{"pool", Owner{Pool: true},
+			[]string{RuntimeOwnerLabel + "=pool", RuntimeOriginNamespace + "-", RuntimeOriginApp + "-", RuntimeOriginNamespaceUID + "-"},
+			[]string{RuntimeOriginNamespace + "-", RuntimeOriginApp + "-", RuntimeOriginNamespaceUID + "-"}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			halves := strings.SplitN(adoptCommand("x", tc.owner), " && ", 2)
+			if len(halves) != 2 || !strings.HasPrefix(halves[0], "kubectl label ") || !strings.HasPrefix(halves[1], "kubectl annotate ") {
+				t.Fatalf("adoption = %q, want a label and an annotate command", halves)
+			}
+			for i, want := range [][]string{tc.wantLabel, tc.wantAnnot} {
+				fields := strings.Fields(halves[i])
+				for _, w := range want {
+					if !slices.Contains(fields, w) {
+						t.Errorf("%q lacks %q", halves[i], w)
+					}
+				}
+			}
+		})
+	}
+}
+
+// TestAdoptCommandClearsPool: a pool namespace with any app's origin key, as a label
+// or an annotation, is accepted once the suggested adoption is applied.
+func TestAdoptCommandClearsPool(t *testing.T) {
+	ns := ownerlessNS(PoolNamespace, map[string]string{RuntimeOwnerLabel: OwnerKindPool, RuntimeOriginNamespace: "team-a", RuntimeOriginApp: "gofer", RuntimeOriginNamespaceUID: "uid-team-a"})
+	ns.Annotations = map[string]string{RuntimeOriginNamespace: "team-a", RuntimeOriginApp: "gofer", RuntimeOriginNamespaceUID: "uid-team-a"}
+	if OwnershipProblem(ns, Owner{Pool: true}) == "" {
+		t.Fatal("pool with app keys accepted")
+	}
+	halves := strings.SplitN(adoptCommand(PoolNamespace, Owner{Pool: true}), " && ", 2)
+	apply := func(cmd string, m map[string]string) {
+		for _, f := range strings.Fields(cmd)[4:] { // kubectl <verb> --overwrite ns <name> ...
+			if k, ok := strings.CutSuffix(f, "-"); ok && !strings.Contains(f, "=") {
+				delete(m, k)
+			} else if k, v, ok := strings.Cut(f, "="); ok {
+				m[k] = v
+			}
 		}
 	}
-	pool := adoptCommand("x", Owner{Pool: true}, "")
-	for _, want := range []string{RuntimeOwnerLabel + "=pool", RuntimeOriginNamespace + "-", RuntimeOriginApp + "-", RuntimeOriginNamespaceUID + "-"} {
-		if !strings.Contains(pool, want) {
-			t.Errorf("pool adoption %q lacks %q", pool, want)
-		}
+	apply(halves[0], ns.Labels)
+	apply(halves[1], ns.Annotations)
+	if p := OwnershipProblem(ns, Owner{Pool: true}); p != "" {
+		t.Errorf("after adoption: %s", p)
 	}
 }

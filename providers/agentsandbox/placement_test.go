@@ -24,8 +24,8 @@ func TestDispatchPerAppPlacementSeparatesTenants(t *testing.T) {
 	l.opts.Namespace = "{app}-runtime"
 	kube := tenantKube()
 	l.kube = kube
-	a := aei.RunSpec{ID: "run-a", AppNamespace: "team-a", App: "gofer"}
-	b := aei.RunSpec{ID: "run-b", AppNamespace: "team-b", App: "gofer"}
+	a := aei.RunSpec{ID: "run-a", AppNamespace: "team-a", AppNamespaceUID: "uid-team-a", App: "gofer"}
+	b := aei.RunSpec{ID: "run-b", AppNamespace: "team-b", AppNamespaceUID: "uid-team-b", App: "gofer"}
 	ha, err := l.Dispatch(ctx, a, aei.Credential{Value: "tok"})
 	if err != nil {
 		t.Fatalf("dispatch a: %v", err)
@@ -44,7 +44,7 @@ func TestDispatchPerAppPlacementSeparatesTenants(t *testing.T) {
 	}
 
 	// A namespace squatted by another tenant, under the name team-c's app maps to.
-	c := aei.RunSpec{ID: "run-c", AppNamespace: "team-c", App: "gofer"}
+	c := aei.RunSpec{ID: "run-c", AppNamespace: "team-c", AppNamespaceUID: "uid-team-c", App: "gofer"}
 	squat, _ := runtimespec.Namespace("{app}-runtime", c)
 	_, err = kube.CoreV1().Namespaces().Create(ctx, &corev1.Namespace{ObjectMeta: metav1.ObjectMeta{
 		Name:        squat,

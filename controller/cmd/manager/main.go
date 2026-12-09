@@ -107,6 +107,8 @@ func main() {
 	}
 	auth := buildAuthenticator(clientset, dispatchAudience, log)
 	disp := dispatch.NewHandler(plane, auth, mgr.GetClient())
+	// Uncached, so reading a caller's namespace UID needs only get on namespaces.
+	disp.SetNamespaceReader(mgr.GetAPIReader())
 
 	// Two listeners, so a NetworkPolicy (which matches ports, not paths) can admit
 	// runtime pods and Prometheus to the ABI while only apps reach dispatch. The
