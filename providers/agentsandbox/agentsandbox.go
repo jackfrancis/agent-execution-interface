@@ -117,6 +117,7 @@ type Launcher struct {
 var (
 	_ aei.Launcher      = (*Launcher)(nil)
 	_ aei.AsyncLauncher = (*Launcher)(nil)
+	_ aei.Placer        = (*Launcher)(nil)
 )
 
 // New builds a Launcher over the given dynamic client. build uses it in-cluster;
@@ -148,6 +149,13 @@ func build(cfg aei.Config) (aei.Launcher, error) {
 	l.kube = kube
 	l.log = cfg.Logger
 	return l, nil
+}
+
+// Placement reports where Dispatch would create spec's Sandbox: the class's
+// namespace parameter resolved for this run, and the ServiceAccount its pod runs as.
+func (l *Launcher) Placement(spec aei.RunSpec) aei.Placement {
+	ns, _ := runtimespec.Namespace(l.opts.Namespace, spec)
+	return aei.Placement{Namespace: ns, ServiceAccount: l.opts.ServiceAccount}
 }
 
 // Dispatch creates a Sandbox running the runtime image with the AEI_* injection

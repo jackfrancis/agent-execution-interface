@@ -78,6 +78,12 @@ make public-key KUBECONFIG=/path/to/kubeconfig
   `smoke`, `provider`, `install-agent-sandbox`, `agent-sandbox-enable`,
   `register-app`, `undeploy`). The kind-only ones (`dev-up`, `load`, `kind-up`,
   `install-gvisor`, `install-agent-substrate`, `agent-substrate-enable`) refuse it.
+- A provider class is usable only by the namespaces and apps its `spec.tenants`
+  lists, whatever identity a run asks for, and a class with none refuses every run.
+  The wired classes list none: `make smoke` and `make register-app` add the sample's
+  own entries, and `make allow-tenant CLASS=<class> TENANT_NS=<namespace>
+  [TENANT_APP=<app>]` adds any other (it only ever adds, so it is safe to re-run).
+  See [docs/dispatch-plane.md](docs/dispatch-plane.md#class-use-and-placement).
 - `k8s-job` needs no extra substrate. The `isolated` class (`PROVIDERS=agent-sandbox`,
   after `make install-agent-sandbox`) puts an isolation RuntimeClass on every run's
   pod. It defaults to `gvisor`, which `install-gvisor` provides on kind only. On a
@@ -137,8 +143,13 @@ make public-key KUBECONFIG=/path/to/kubeconfig
     `make create-aks` gives a new cluster Cilium (`AKS_CILIUM=true`, the default),
     which enforces them for Kata pods too. A reused cluster keeps the engine it has;
     create-aks reports it (`az aks show --query networkProfile.networkPolicy`).
-  - The `k8s-job` class runs in `aei-system`, which an admin owns, so its runs get the
-    pod restrictions above but not this egress policy.
+  - The `k8s-job` sample class runs in `aei-jobs`, a namespace of its own that its
+    manifest creates, with the `restricted` labels, a deny-ingress policy and the
+    same egress rules. AEI does not manage that namespace (it is a literal, not an
+    `{app}` template), so it does not keep those policies current; the manifest
+    does. AEI refuses to place a tenant run in `aei-system`, `kube-system`,
+    `kube-public`, `kube-node-lease` or its own namespace unless the class lists
+    the namespace in `spec.placement.protectedNamespaces`.
 
 ### Example: an AKS cluster
 

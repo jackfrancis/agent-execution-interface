@@ -54,7 +54,10 @@ func TestAgentAppWarmsDurable(t *testing.T) {
 	}
 	class := &aeiv1.AgentProviderClass{
 		ObjectMeta: metav1.ObjectMeta{Name: "durable"},
-		Spec:       aeiv1.AgentProviderClassSpec{Provider: "agent-substrate"},
+		Spec: aeiv1.AgentProviderClassSpec{
+			Provider: "agent-substrate",
+			Tenants:  []aeiv1.ClassTenant{{Namespace: "default", App: "gofer"}},
+		},
 	}
 	c := fake.NewClientBuilder().WithScheme(scheme).WithObjects(app, class).Build()
 

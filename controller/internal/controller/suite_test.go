@@ -95,7 +95,7 @@ func TestAgentRunReconcilesToSucceeded(t *testing.T) {
 
 	class := &aeiv1.AgentProviderClass{
 		ObjectMeta: metav1.ObjectMeta{Name: "stub-class"},
-		Spec:       aeiv1.AgentProviderClassSpec{Provider: "envtest-stub"},
+		Spec:       aeiv1.AgentProviderClassSpec{Provider: "envtest-stub", Tenants: []aeiv1.ClassTenant{{Namespace: "default"}}},
 	}
 	if err := k8sClient.Create(ctx, class); err != nil {
 		t.Fatalf("create class: %v", err)
@@ -129,6 +129,7 @@ func TestAgentRunIdentityGrant(t *testing.T) {
 		ObjectMeta: metav1.ObjectMeta{Name: "identity-class"},
 		Spec: aeiv1.AgentProviderClassSpec{
 			Provider: "envtest-stub",
+			Tenants:  []aeiv1.ClassTenant{{Namespace: "default"}},
 			IdentityGrants: []aeiv1.IdentityGrant{{
 				Namespace: "default", Audiences: []string{"hello-agent"},
 				MaxScopes: []string{"model:invoke"}, Subjects: []string{"user:1"},
@@ -230,6 +231,7 @@ func TestAgentRunFailsOnUnsatisfiableIsolation(t *testing.T) {
 			Provider:              "envtest-stub",
 			DefaultIsolationClass: "gvisor",
 			Capabilities:          []string{"ASYNC", "ISOLATION:kata"},
+			Tenants:               []aeiv1.ClassTenant{{Namespace: "default"}},
 		},
 	}
 	if err := k8sClient.Create(ctx, class); err != nil {

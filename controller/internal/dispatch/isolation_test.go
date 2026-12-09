@@ -63,6 +63,7 @@ func newIsolationServer(t *testing.T, className, defaultIso string, caps ...stri
 			Provider:              "test-isolation",
 			DefaultIsolationClass: defaultIso,
 			Capabilities:          caps,
+			Tenants:               []aeiv1.ClassTenant{{Namespace: "team", App: "pyfer"}},
 			IdentityGrants:        []aeiv1.IdentityGrant{{Namespace: "team", App: "pyfer", Audiences: []string{"pyfer-agent"}, Subjects: []string{""}}},
 		},
 	}

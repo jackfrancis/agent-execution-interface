@@ -224,9 +224,13 @@ The platform mints a **per-run credential** whose authority is
 `platform authority ∩ delegated consent ∩ provider-class policy`, short-TTL and
 audience-bound. Delivery is the provider's choice, feature-detected:
 
-In the reference Kubernetes controller, an administrator-owned, exact
-namespace/app grant on the `AgentProviderClass` bounds audience, scopes, and
-subject at both ingresses. The tenant's `AgentApp` can only narrow that grant;
+In the reference Kubernetes controller, the `AgentProviderClass`'s
+administrator-owned `tenants` list decides which namespaces and apps may use the
+class at all, for every run including one that requests no identity, and the
+class may not place a tenant run in a protected namespace or under a named
+ServiceAccount without an explicit `placement` opt-in. Within that, an
+administrator-owned, exact namespace/app grant on the class bounds audience,
+scopes, and subject at both ingresses. The tenant's `AgentApp` can only narrow that grant;
 an `AgentRun` uses a separate namespace grant. A subject prefix delegates trust
 to the app to verify the user's consent; AEI does not see a user proof itself.
 Signed credentials include the run's namespace and app so downstream verifiers

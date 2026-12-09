@@ -104,6 +104,7 @@ type Launcher struct {
 var (
 	_ aei.Launcher      = (*Launcher)(nil)
 	_ aei.AsyncLauncher = (*Launcher)(nil)
+	_ aei.Placer        = (*Launcher)(nil)
 )
 
 // New builds a Launcher over the given client. build uses it with an in-cluster
@@ -152,6 +153,13 @@ func (l *Launcher) Dispatch(ctx context.Context, spec aei.RunSpec, cred aei.Cred
 		return aei.Handle{Provider: providerName, Namespace: ns}, fmt.Errorf("k8s-job: create job: %w", err)
 	}
 	return aei.Handle{Provider: providerName, Ref: created.Name, Namespace: ns}, nil
+}
+
+// Placement reports where Dispatch would create spec's Job: the class's namespace
+// parameter resolved for this run, and the ServiceAccount its pod runs as.
+func (l *Launcher) Placement(spec aei.RunSpec) aei.Placement {
+	ns, _ := runtimespec.Namespace(l.opts.Namespace, spec)
+	return aei.Placement{Namespace: ns, ServiceAccount: l.opts.ServiceAccount}
 }
 
 // Await watches the Job named by the Handle to a terminal condition. It keys off

@@ -22,6 +22,7 @@ import (
 	"github.com/jackfrancis/agent-execution-interface/aei"
 	"github.com/jackfrancis/agent-execution-interface/control"
 	aeiv1 "github.com/jackfrancis/agent-execution-interface/controller/api/v1alpha1"
+	"github.com/jackfrancis/agent-execution-interface/controller/internal/classpolicy"
 	"github.com/jackfrancis/agent-execution-interface/controller/internal/identity"
 )
 
@@ -70,6 +71,12 @@ func (r *AgentRunReconciler) Reconcile(ctx context.Context, req ctrl.Request) (c
 	if err != nil {
 		return ctrl.Result{}, r.fail(ctx, &run, "ClassResolutionFailed", err)
 	}
+	// The class's tenants must include this namespace before anything else about
+	// the class applies, whatever identity the run requests (none included).
+	if err := classpolicy.AuthorizeUse(class, run.Namespace, ""); err != nil {
+		ctrl.LoggerFrom(ctx).Info("provider class use refused", "reason", err.Error())
+		return ctrl.Result{}, r.fail(ctx, &run, "ClassNotPermitted", classpolicy.Tenant(err))
+	}
 	spec := toRunSpec(&run, class)
 	// Admit isolation before anything is dispatched: a run that cannot get the
 	// isolation it names must fail, not run under the default runtime.
@@ -86,6 +93,10 @@ func (r *AgentRunReconciler) Reconcile(ctx context.Context, req ctrl.Request) (c
 	launcher, err := r.launcherFor(class)
 	if err != nil {
 		return ctrl.Result{}, r.fail(ctx, &run, "ProviderBuildFailed", err)
+	}
+	if err := classpolicy.CheckPlacement(class, launcher, spec); err != nil {
+		ctrl.LoggerFrom(ctx).Error(err, "provider class placement refused", "namespace", run.Namespace)
+		return ctrl.Result{}, r.fail(ctx, &run, "PlacementNotPermitted", classpolicy.Tenant(err))
 	}
 
 	run.Status.Phase = aeiv1.PhaseRunning

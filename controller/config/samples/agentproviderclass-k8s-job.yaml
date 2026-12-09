@@ -3,6 +3,56 @@
 # smoke` exercises on a fresh cluster. It is annotated as the cluster default so
 # an AgentRun may omit providerClassName. The controller already carries the
 # batch/jobs RBAC it needs (controller/config/rbac/role.yaml).
+#
+# This file also creates the class's runtime namespace, aei-jobs: a namespace of
+# its own for the untrusted runtime pods, outside the control plane (aei-system,
+# where the signing key lives) and outside every app's namespace. Nothing is bound
+# to its default ServiceAccount, and run pods do not mount its token.
+apiVersion: v1
+kind: Namespace
+metadata:
+  name: aei-jobs
+  labels:
+    # Every run pod meets the Pod Security "restricted" profile
+    # (providers/internal/runtimespec PodShape); anything else is refused here.
+    pod-security.kubernetes.io/enforce: restricted
+    pod-security.kubernetes.io/warn: restricted
+    pod-security.kubernetes.io/audit: restricted
+---
+# No other workload may connect to a runtime pod. Like the policy below, this takes
+# effect only on a cluster whose network plugin enforces NetworkPolicy.
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: aei-jobs-deny-ingress
+  namespace: aei-jobs
+spec:
+  podSelector: {}
+  policyTypes: [Ingress]
+---
+# A runtime reaches the controller's callback API, in-cluster services and external
+# model/tool APIs, but not the cloud instance metadata endpoints, from which a pod
+# could obtain the node's cloud credentials. The same rules AEI keeps in a runtime
+# namespace it creates (providers/internal/runtimespec RuntimeEgressPolicy).
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: aei-jobs-egress
+  namespace: aei-jobs
+spec:
+  podSelector: {}
+  policyTypes: [Egress]
+  egress:
+    - to:
+        - namespaceSelector: {}
+    - to:
+        - ipBlock:
+            cidr: 0.0.0.0/0
+            except: [169.254.169.254/32]
+        - ipBlock:
+            cidr: ::/0
+            except: [fd00:ec2::254/128, fd20:ce::254/128]
+---
 apiVersion: agents.x-k8s.io/v1alpha1
 kind: AgentProviderClass
 metadata:
@@ -12,12 +62,26 @@ metadata:
 spec:
   provider: k8s-job
   parameters:
-    # The Job (and thus the runtime pod) lands here; aei-system already exists.
-    namespace: aei-system
+    # The Job (and thus the runtime pod) lands in the namespace created above. AEI
+    # refuses to place a tenant run in aei-system, kube-system, kube-public,
+    # kube-node-lease or its own namespace unless spec.placement opts in by name.
+    namespace: aei-jobs
     # Where a real runtime calls back (/complete, /redeem, /vend). No image here:
     # the class is a generic substrate binding, the app supplies its own image.
     controlURL: http://aei-controller.aei-system.svc:8080/aei/v1alpha1
   capabilities: [ASYNC]
+  # No tenants here: a class with none refuses every run, so nothing can use it
+  # until an administrator says who may. `make samples` adds the smoke run's
+  # namespace (declarative AgentRuns in "default") and `make register-app` adds the
+  # sample app, each only if missing, so re-applying this file keeps every tenant
+  # added since. To let another namespace or app use the class:
+  #   make allow-tenant CLASS=k8s-job TENANT_NS=<namespace> [TENANT_APP=<app>]
+  # which adds an entry like:
+  #   tenants:
+  #     - namespace: default   # declarative AgentRuns in "default" (no app)
+  #     - namespace: team
+  #       app: pyfer           # AgentApp team/pyfer; "*" would allow every app
+  #
   # No identityGrants by default: the smoke run needs only its lifecycle token.
   # Before a tenant AgentApp or AgentRun requests an audience, scopes or subject,
   # an admin adds an exact namespace/app grant here (see docs/dispatch-plane.md).

@@ -67,3 +67,8 @@ spec:
   # the list is rejected at admission — so the advertised and applied policy cannot
   # drift apart.
   capabilities: [ASYNC, "ISOLATION:gvisor"]
+  # No tenants here: a class with none refuses every run until an administrator
+  # lists the namespaces and apps that may use it, kept out of this file so that
+  # re-applying it never drops one. The smoke target adds its own run's namespace;
+  # add others, e.g. an app, with:
+  #   make allow-tenant CLASS=isolated TENANT_NS=<namespace> TENANT_APP=<app>

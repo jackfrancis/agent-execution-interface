@@ -326,7 +326,15 @@ var (
 	_ aei.ActorBoundPullCredentialLauncher = (*Launcher)(nil)
 	_ aei.Warmer                           = (*Launcher)(nil)
 	_ aei.SessionWarmable                  = (*Launcher)(nil)
+	_ aei.Placer                           = (*Launcher)(nil)
 )
+
+// Placement reports the Kubernetes namespace that holds the app's actor: the
+// ActorTemplate and, when AEI provisions it, the WorkerPool whose pods run the
+// app's image. The pool's pods are not given a ServiceAccount by the class.
+func (l *Launcher) Placement(aei.RunSpec) aei.Placement {
+	return aei.Placement{Namespace: l.opts.TemplateNamespace}
+}
 
 // warmupBackoffStart/Max bound the dispatch retry when the router reports the actor
 // is not ready (503): a durable actor's first dispatch races its golden-snapshot

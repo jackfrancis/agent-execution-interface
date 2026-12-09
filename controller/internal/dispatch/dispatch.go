@@ -32,6 +32,7 @@ import (
 	"github.com/jackfrancis/agent-execution-interface/aei"
 	"github.com/jackfrancis/agent-execution-interface/control"
 	aeiv1 "github.com/jackfrancis/agent-execution-interface/controller/api/v1alpha1"
+	"github.com/jackfrancis/agent-execution-interface/controller/internal/classpolicy"
 	"github.com/jackfrancis/agent-execution-interface/controller/internal/identity"
 )
 
@@ -160,6 +161,13 @@ func (h *Handler) dispatch(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, "provider class unavailable", http.StatusBadGateway)
 		return
 	}
+	// The class's tenants must include this app before anything else about the
+	// class applies, whatever identity the run requests (none included).
+	if err := classpolicy.AuthorizeUse(class, caller.Namespace, req.App); err != nil {
+		ctrl.LoggerFrom(r.Context()).WithName("dispatch").Info("provider class use refused", "reason", err.Error())
+		http.Error(w, classpolicy.Tenant(err).Error(), http.StatusForbidden)
+		return
+	}
 	requestedIdentity := aei.IdentityRequest{
 		Subject: req.Identity.Subject, Scopes: scopes, Audience: app.Spec.Identity.Audience,
 	}
@@ -196,6 +204,13 @@ func (h *Handler) dispatch(w http.ResponseWriter, r *http.Request) {
 		Isolation:    isolation,
 		Identity:     requestedIdentity, // the app fixes the audience; the admin grant bounds it
 		Deadline:     control.DeadlineFromSeconds(req.TimeoutSeconds),
+	}
+	// Refuse a protected namespace or a named ServiceAccount the class has not
+	// explicitly opted into, as resolved for this app (an "{app}" template).
+	if err := classpolicy.CheckPlacement(class, launcher, spec); err != nil {
+		ctrl.LoggerFrom(r.Context()).WithName("dispatch").Error(err, "provider class placement refused", "namespace", caller.Namespace, "app", req.App)
+		http.Error(w, classpolicy.Tenant(err).Error(), http.StatusForbidden)
+		return
 	}
 	// The 202 and its run id must reach the caller, or the caller's retry launches
 	// a second run. If the lookups above used up the request's deadline (the

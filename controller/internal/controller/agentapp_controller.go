@@ -14,6 +14,7 @@ import (
 
 	"github.com/jackfrancis/agent-execution-interface/aei"
 	aeiv1 "github.com/jackfrancis/agent-execution-interface/controller/api/v1alpha1"
+	"github.com/jackfrancis/agent-execution-interface/controller/internal/classpolicy"
 )
 
 // warmRequeue is how long the warming reconciler waits before retrying when the class
@@ -67,6 +68,14 @@ func (r *AgentAppReconciler) Reconcile(ctx context.Context, req ctrl.Request) (c
 		return ctrl.Result{}, nil // a per-run provider: nothing to pre-provision
 	}
 	spec := aei.RunSpec{App: app.Name, AppNamespace: app.Namespace, Image: app.Spec.Image}
+	// Warming places the app's image just as a dispatch would, so it is held to the
+	// same class use and placement policy. A refusal retries, as the class may
+	// not yet list the app.
+	if err := classpolicy.Admit(class, launcher, app.Namespace, app.Name, spec); err != nil {
+		log.FromContext(ctx).Info("agent app warm refused by class policy",
+			"app", app.Namespace+"/"+app.Name, "reason", err.Error())
+		return ctrl.Result{RequeueAfter: warmRequeue}, nil
+	}
 	if err := warmer.Warm(ctx, spec); err != nil {
 		// Transient (e.g. the substrate platform or its RBAC is not ready yet); retry.
 		log.FromContext(ctx).Info("agent app warm deferred",

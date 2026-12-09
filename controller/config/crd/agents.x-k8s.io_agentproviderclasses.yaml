@@ -131,6 +131,35 @@ spec:
                   Parameters are driver-specific knobs (endpoint, image, namespace, control
                   URL, …) passed to the provider at build time.
                 type: object
+              placement:
+                description: |-
+                  Placement is where an administrator explicitly allows this class to put
+                  tenant runs that AEI otherwise refuses: in a protected namespace, or under a
+                  named ServiceAccount.
+                properties:
+                  protectedNamespaces:
+                    description: |-
+                      ProtectedNamespaces are protected namespaces this class may place tenant runs
+                      in. AEI refuses to place a tenant run in aei-system, kube-system,
+                      kube-public, kube-node-lease or the controller's own namespace unless that
+                      namespace is listed here by name.
+                    items:
+                      minLength: 1
+                      type: string
+                    type: array
+                    x-kubernetes-list-type: set
+                  serviceAccounts:
+                    description: |-
+                      ServiceAccounts are ServiceAccount names this class may run tenant pods as.
+                      AEI cannot see what a ServiceAccount is bound to (RBAC, a cloud workload
+                      identity), so a class whose placement names one, rather than leaving the
+                      namespace's default, refuses tenant runs unless the name is listed here.
+                    items:
+                      minLength: 1
+                      type: string
+                    type: array
+                    x-kubernetes-list-type: set
+                type: object
               provider:
                 description: |-
                   Provider is the registered driver that backs this class (e.g. "k8s-job",
@@ -141,6 +170,42 @@ spec:
                 description: QueueName defers admission/quota to Kueue (docs/design.md,
                   composition).
                 type: string
+              tenants:
+                description: |-
+                  Tenants are the namespaces and AgentApps allowed to use this class at all,
+                  whatever identity their runs request; identityGrants then bound that
+                  identity. A class with no tenants refuses every tenant run, both AgentRuns
+                  and AgentApp dispatches, so a new or upgraded class is usable only once an
+                  administrator lists who may use it.
+                items:
+                  description: ClassTenant is one namespace/app allowed to use a provider
+                    class.
+                  properties:
+                    app:
+                      default: ""
+                      description: |-
+                        App is the AgentApp name. Empty (the default) allows only declarative
+                        AgentRuns in the namespace, which have no app; "*" allows every AgentApp in
+                        the namespace and its declarative AgentRuns.
+                      maxLength: 253
+                      pattern: ^(\*|[a-z0-9]([-a-z0-9.]*[a-z0-9])?)?$
+                      type: string
+                    namespace:
+                      description: |-
+                        Namespace is the tenant run's Kubernetes namespace, or "*" for every
+                        namespace.
+                      maxLength: 63
+                      minLength: 1
+                      pattern: ^(\*|[a-z0-9]([-a-z0-9]*[a-z0-9])?)$
+                      type: string
+                  required:
+                  - namespace
+                  type: object
+                type: array
+                x-kubernetes-list-map-keys:
+                - namespace
+                - app
+                x-kubernetes-list-type: map
             required:
             - provider
             type: object
