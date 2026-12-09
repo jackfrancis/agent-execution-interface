@@ -45,9 +45,12 @@ const (
 	// is size-limited, and both values can be arbitrarily long.
 	maxRefPreview    = 256
 	maxDigestPreview = 80
-	// maxImageNameLength is the registry's usual limit on <registry>/<repository>,
-	// which also keeps request URLs (quoted by HTTP errors) bounded.
-	maxImageNameLength = 255
+	// maxImageRepositoryLength is the usual limit on a repository path (after
+	// Docker Hub normalization), independent of the registry host;
+	// maxImageRegistryLength fits a 253-character DNS name plus ":" and a port.
+	// Together they keep request URLs (quoted by HTTP errors) bounded.
+	maxImageRepositoryLength = 255
+	maxImageRegistryLength   = 253 + len(":65535")
 
 	registryDialAttemptTimeout = 5 * time.Second
 	maxRegistryDocumentBytes   = 16 << 20
@@ -542,9 +545,6 @@ func parseImageRef(ref string) (registry, repo, id string, err error) {
 	if name == "" || id == "" {
 		return "", "", "", fmt.Errorf("image ref %s: expected <registry>/<repo>@<digest>", errorPreview(ref, maxRefPreview))
 	}
-	if len(name) > maxImageNameLength {
-		return "", "", "", fmt.Errorf("image ref %s: name is %d characters, over the %d-character limit", errorPreview(ref, maxRefPreview), len(name), maxImageNameLength)
-	}
 	slash := strings.IndexByte(name, '/')
 	if slash < 0 || !isRegistryHost(name[:slash]) {
 		repo = name // Docker Hub short/official ref
@@ -554,6 +554,12 @@ func parseImageRef(ref string) (registry, repo, id string, err error) {
 		registry = "registry-1.docker.io"
 	} else {
 		registry, repo = name[:slash], name[slash+1:]
+	}
+	if len(repo) > maxImageRepositoryLength {
+		return "", "", "", fmt.Errorf("image ref %s: repository path is %d characters, over the %d-character limit", errorPreview(ref, maxRefPreview), len(repo), maxImageRepositoryLength)
+	}
+	if len(registry) > maxImageRegistryLength {
+		return "", "", "", fmt.Errorf("image ref %s: registry host is %d characters, over the %d-character limit", errorPreview(ref, maxRefPreview), len(registry), maxImageRegistryLength)
 	}
 	if !validImageRegistry(registry) || !validImageRepository(repo) ||
 		(digestRef && !validImageDigest(id)) || (!digestRef && !imageTag.MatchString(id)) {

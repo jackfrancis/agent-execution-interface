@@ -887,15 +887,32 @@ func TestRegistryResolverBoundsErrorMessages(t *testing.T) {
 	}
 }
 
-// TestParseImageRefNameLength: a <registry>/<repository> name of up to 255
-// characters is accepted; one character more is rejected.
-func TestParseImageRefNameLength(t *testing.T) {
-	prefix := "reg.example/"
-	atLimit := prefix + strings.Repeat("a", maxImageNameLength-len(prefix))
-	if _, _, _, err := parseImageRef(atLimit + "@" + placeholderDigest); err != nil {
-		t.Fatalf("%d-character name was rejected: %v", len(atLimit), err)
+// TestParseImageRefLengthLimits: a repository path of up to 255 characters is
+// accepted whatever the registry host (and after Docker Hub normalization); one
+// character more is rejected, as is an overlong registry host.
+func TestParseImageRefLengthLimits(t *testing.T) {
+	atLimit := strings.Repeat("a", maxImageRepositoryLength)
+	for _, ref := range []string{
+		"ghcr.io/" + atLimit + "@" + placeholderDigest,
+		"localhost:5001/" + atLimit + ":v1",
+		"library/" + strings.Repeat("a", maxImageRepositoryLength-len("library/")) + "@" + placeholderDigest,
+	} {
+		if _, repo, _, err := parseImageRef(ref); err != nil || len(repo) != maxImageRepositoryLength {
+			t.Errorf("parseImageRef(%.40q...) = repo of %d characters, %v; want a %d-character path accepted", ref, len(repo), err, maxImageRepositoryLength)
+		}
 	}
-	if _, _, _, err := parseImageRef(atLimit + "a@" + placeholderDigest); err == nil || !strings.Contains(err.Error(), "limit") {
-		t.Fatalf("%d-character name was not rejected: %v", len(atLimit)+1, err)
+	host := strings.Repeat("a", 250) + ".io"
+	if _, _, _, err := parseImageRef(host + "/app@" + placeholderDigest); err != nil {
+		t.Errorf("%d-character registry host was rejected: %v", len(host), err)
+	}
+	for _, ref := range []string{
+		"ghcr.io/" + atLimit + "a@" + placeholderDigest,
+		// A short name is normalized to library/<name>, which counts toward the path.
+		strings.Repeat("a", maxImageRepositoryLength-len("library/")+1) + "@" + placeholderDigest,
+		strings.Repeat("a", maxImageRegistryLength) + ".io/app@" + placeholderDigest,
+	} {
+		if _, _, _, err := parseImageRef(ref); err == nil || !strings.Contains(err.Error(), "limit") {
+			t.Errorf("parseImageRef(%.40q...) was not rejected for length: %v", ref, err)
+		}
 	}
 }
