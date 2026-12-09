@@ -287,9 +287,19 @@ derive the new router name before upgrading:
 **Per-session actor migration.** A `{session}` actor name is now keyed by the
 session's owner (namespace, app and delegated subject), so each existing
 per-session actor of a run with a session gets a new name and starts cold on
-its next turn; session-less runs keep their names. The new names use a
-distinct hash input, so none can equal a pre-upgrade name and reuse its
-snapshot. Retire the old per-session actors once their runs finish.
+its next turn; session-less runs keep their names. For namespaced runs the new
+names use a distinct hash input, so none can equal a pre-upgrade name and
+reuse its snapshot. Retire the old per-session actors once their runs finish.
+
+Namespace-free `{session}` actors need one more step. Their pre-upgrade names
+were plain expanded labels with no hash, so a legacy actor whose label happens
+to equal a new owner-scoped name would be reused, snapshot included. **Before
+upgrading, retire every namespace-free per-session actor** in each atespace
+whose class uses `{session}`, or verify none exists. These are actors whose
+name has no 24-hex-character hash suffix. Do not route new namespace-free
+sessions into an atespace that still holds them. A namespace-free run with a
+session but no owner (no app or subject) is refused under a `{session}`
+class.
 
 Runs with no namespace (direct `control.Plane` callers) retain their old actor
 names, except that a run with a session under a `{session}` template gets the

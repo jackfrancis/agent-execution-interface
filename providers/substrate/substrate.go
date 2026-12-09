@@ -279,6 +279,21 @@ func (o Options) checkIsolation(isolation string) error {
 	return fmt.Errorf("isolation class %q: this class's actors run under sandboxClass %q; a durable actor's isolation is fixed at provisioning, not per run", isolation, o.SandboxClass)
 }
 
+// checkSessionOwner refuses per-session routing for a run with a session but no
+// verified owner (no namespace, app or subject). Its {session} actor would be
+// derived from the caller-chosen session alone, so unrelated direct callers
+// picking the same key would share one standing actor and its snapshot; such a
+// run must dispatch without a session or under a class without {session}.
+func (o Options) checkSessionOwner(spec aei.RunSpec) error {
+	if spec.Session == "" || spec.AppNamespace != "" || spec.App != "" || spec.Identity.Subject != "" {
+		return nil
+	}
+	if !strings.Contains(o.actorIdentity(), sessionToken) {
+		return nil
+	}
+	return fmt.Errorf("per-session actor %q needs a run owner (namespace, app or subject); a session alone cannot select a shared actor", o.actorIdentity())
+}
+
 // actorIdentity is the actor template for logging: the actorHost override if set,
 // else the actor label (which may be the {app} per-app template).
 func (o Options) actorIdentity() string {
@@ -407,8 +422,14 @@ func build(cfg aei.Config) (aei.Launcher, error) {
 // which the runtime redeems for the token before working (rule R2).
 func (l *Launcher) PullsCredential() bool { return true }
 
-// TicketActorHost is the router target bound into the single-use pull ticket.
-func (l *Launcher) TicketActorHost(spec aei.RunSpec) string { return l.opts.resolveActorHost(spec) }
+// TicketActorHost is the router target bound into the single-use pull ticket. It
+// is empty (so no ticket is issued) for a run checkSessionOwner refuses.
+func (l *Launcher) TicketActorHost(spec aei.RunSpec) string {
+	if l.opts.checkSessionOwner(spec) != nil {
+		return ""
+	}
+	return l.opts.resolveActorHost(spec)
+}
 
 // WarmsSession is true: agent-substrate is a durable serve-loop actor, so the runtime
 // SDK's per-session working-set cache survives across a session's turns (warm). A
@@ -432,6 +453,9 @@ func (l *Launcher) Warm(ctx context.Context, spec aei.RunSpec) error {
 // env is frozen in its golden snapshot, so per-run values cannot ride env (rule R1).
 func (l *Launcher) Dispatch(ctx context.Context, spec aei.RunSpec, cred aei.Credential) (aei.Handle, error) {
 	if err := l.opts.checkIsolation(spec.Isolation); err != nil {
+		return aei.Handle{Provider: providerName}, fmt.Errorf("agent-substrate: %w", err)
+	}
+	if err := l.opts.checkSessionOwner(spec); err != nil {
 		return aei.Handle{Provider: providerName}, fmt.Errorf("agent-substrate: %w", err)
 	}
 	actorHost := l.opts.resolveActorHost(spec)

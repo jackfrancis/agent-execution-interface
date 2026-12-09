@@ -162,7 +162,8 @@ dispatch and the control plane refuse a longer one before minting anything.
   contains `{session}` gives each owner's session its own actor, so a
   different namespace, app or subject reusing a session key reaches a
   different actor. This also holds for namespace-free direct runs that have a
-  session. Literal and `{app}` actor names still pool runs (within one
+  session. A run with a session but no owner at all is refused under a
+  `{session}` class rather than routed by the session key alone. Literal and `{app}` actor names still pool runs (within one
   namespace), which is why the runtime cache is keyed separately.
 - **Attestation.** The session is bound into the run credential, and `/redeem`
   (§2.1) attests `session` and a `session_scope` for state reused across runs.
@@ -173,15 +174,16 @@ dispatch and the control plane refuse a longer one before minting anything.
   data a cold rebuild would be denied. A run with no verified owner (no
   namespace, app or subject) is attested no `session_scope`.
 - **Runtime cache.** The SDK keys the process-global working-set cache by the
-  attested `session_scope` together with the broker that attested it. It
-  shares a set across runs only when the ticket was redeemed at the broker
-  that the runtime's trusted environment names (`AEI_BROKER_URL`, else
-  `AEI_CONTROL_URL`; a standing actor pins both) and the broker attested
-  exactly the run's `AEI_SESSION`. Otherwise the run's working set lives in a
+  attested `session_scope` together with the broker that attested it. When
+  the runtime's trusted environment names a broker (`AEI_BROKER_URL`, else
+  `AEI_CONTROL_URL`; a standing actor pins both), task metadata that resolves
+  to a different broker is refused before the ticket is sent. A set is shared
+  across runs only when the ticket was redeemed at that trusted broker and the
+  broker attested exactly the run's `AEI_SESSION`. Otherwise the run's working set lives in a
   store of its own: it may be reused within the run, never across runs, and it
-  is released with the run. That covers a pushed credential, a broker chosen
-  by task metadata, a mismatched session, no attested scope, or a broker that
-  predates the attestation. A session-less run never caches.
+  is released with the run. That covers a pushed credential, no trusted broker
+  in the environment, a mismatched session, no attested scope, or a broker
+  that predates the attestation. A session-less run never caches.
 
 Several principals never share a working set by default. Sharing is an explicit
 decision of the dispatching app, which is the authority over the subjects it

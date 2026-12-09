@@ -194,10 +194,11 @@ type modelTiming struct {
 // metadata is nil for a workload substrate (env transport) and the A2A message
 // metadata for a durable one.
 //
-// A session's working set is shared with other runs in the process only when the
-// ticket was redeemed at the broker the process environment names (getenv), so
-// task metadata that selects another broker cannot place entries in, or read
-// them from, the shared cache.
+// When the process environment (getenv) names a broker — AEI_BROKER_URL, else
+// AEI_CONTROL_URL — task metadata that resolves to a different broker is refused
+// before any request is sent. A session's working set is shared with other runs
+// in the process only when the ticket was redeemed at that trusted broker; with
+// no broker in the environment, the run's working set stays run-private.
 func Load(ctx context.Context, getenv func(string) string, metadata map[string]string) (*Runtime, error) {
 	return load(ctx, getenv, metadata, envBroker(getenv))
 }
@@ -234,6 +235,12 @@ func load(ctx context.Context, getenv func(string) string, metadata map[string]s
 	brokerURL := strings.TrimRight(get(EnvBrokerURL), "/")
 	if brokerURL == "" {
 		brokerURL = controlURL // B-with-default: broker collapses onto control
+	}
+	// Task metadata may describe a run but not redirect it away from the broker
+	// the trusted environment names: refuse before the single-use ticket (or later
+	// the run credential) is sent anywhere, as the serve loop does.
+	if trustedBroker != "" && brokerURL != trustedBroker {
+		return nil, fmt.Errorf("aeiruntime: task broker %q differs from the trusted environment's broker", brokerURL)
 	}
 	// Reject an endpoint no request can be sent to now, rather than letting
 	// Complete retry a failure that can never clear.
@@ -280,7 +287,7 @@ func load(ctx context.Context, getenv func(string) string, metadata map[string]s
 		// Share the session's working set across runs only under the scope a
 		// trusted broker attests for exactly this session. The broker is part of
 		// the key, so one process serving several brokers never mixes them.
-		if rt.spec.Session != "" && trustedBroker != "" && brokerURL == trustedBroker &&
+		if rt.spec.Session != "" && trustedBroker != "" &&
 			c.Session == rt.spec.Session && c.SessionScope != "" {
 			rt.sessionScope, rt.sessionStore = brokerURL+"\x00"+c.SessionScope, sessions
 		}

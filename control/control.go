@@ -414,8 +414,11 @@ func (p *Plane) RunWithOptions(ctx context.Context, launcher aei.Launcher, spec 
 	if launcher == nil {
 		return aei.Result{}, errors.New("control: no launcher")
 	}
+	// A refused run is a failed run: the outcome carries the refusal too, so a
+	// caller that reads only the Result (the AgentRun reconciler) records Failed.
 	if err := aei.ValidateSession(spec.Session); err != nil {
-		return aei.Result{}, fmt.Errorf("control: %w", err)
+		err = fmt.Errorf("control: %w", err)
+		return aei.Result{Err: err}, err
 	}
 	if spec.ID == "" {
 		spec.ID = randID()

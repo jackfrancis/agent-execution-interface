@@ -24,15 +24,17 @@ func mustLoad(t *testing.T, md map[string]string) *Runtime {
 // sessionBroker is a fake trusted broker whose /redeem attests, per ticket, the
 // run's session and its owner-bound scope (control's /redeem answer).
 type sessionBroker struct {
-	srv *httptest.Server
-	mu  sync.Mutex
-	att map[string]map[string]any // ticket -> /redeem body
+	srv      *httptest.Server
+	mu       sync.Mutex
+	att      map[string]map[string]any // ticket -> /redeem body
+	requests atomic.Int32              // every request received
 }
 
 func newSessionBroker(t *testing.T) *sessionBroker {
 	t.Helper()
 	b := &sessionBroker{att: map[string]map[string]any{}}
 	b.srv = httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		b.requests.Add(1)
 		var body struct {
 			Ticket string `json:"ticket"`
 		}
@@ -82,6 +84,14 @@ func (b *sessionBroker) loadWith(t *testing.T, runID, mdSession string, att map[
 // trusted environment and extra task metadata (which may name a broker).
 func (b *sessionBroker) loadVia(t *testing.T, env, extraMD map[string]string, runID, mdSession string, att map[string]any) *Runtime {
 	t.Helper()
+	rt, err := b.tryLoadVia(env, extraMD, runID, mdSession, att)
+	if err != nil {
+		t.Fatalf("Load: %v", err)
+	}
+	return rt
+}
+
+func (b *sessionBroker) tryLoadVia(env, extraMD map[string]string, runID, mdSession string, att map[string]any) (*Runtime, error) {
 	ticket := fmt.Sprintf("tkt-%s-%d", runID, seq.Add(1))
 	b.mu.Lock()
 	b.att[ticket] = att
@@ -93,11 +103,7 @@ func (b *sessionBroker) loadVia(t *testing.T, env, extraMD map[string]string, ru
 	for k, v := range extraMD {
 		md[k] = v
 	}
-	rt, err := Load(context.Background(), func(k string) string { return env[k] }, md)
-	if err != nil {
-		t.Fatalf("Load: %v", err)
-	}
-	return rt
+	return Load(context.Background(), func(k string) string { return env[k] }, md)
 }
 
 // seq makes session keys and tickets unique per test invocation, so a repeated
@@ -217,8 +223,9 @@ func TestWorkingUnattestedOwnerNeverSharesAcrossRuns(t *testing.T) {
 
 // TestWorkingOnlyTrustedBrokerShares: an attested scope keys the shared cache only
 // when the ticket was redeemed at the broker the trusted environment names, and
-// the broker is part of the key. A broker chosen by task metadata keeps the set
-// run-private, and two trusted brokers attesting the same scope never mix.
+// the broker is part of the key. Task metadata that redirects away from that
+// broker is refused before the ticket is sent; with no trusted broker the set is
+// run-private; and two trusted brokers attesting the same scope never mix.
 func TestWorkingOnlyTrustedBrokerShares(t *testing.T) {
 	trusted, rogue := newSessionBroker(t), newSessionBroker(t)
 	session := uniq("broker-session")
@@ -233,10 +240,21 @@ func TestWorkingOnlyTrustedBrokerShares(t *testing.T) {
 		t.Fatalf("trusted build = %q", v)
 	}
 
+	// The environment names the trusted broker; task metadata redirects. The
+	// load is refused and the conflicting endpoint never sees the ticket.
+	for _, md := range []map[string]string{
+		{EnvBrokerURL: rogue.srv.URL},
+		{EnvControlURL: rogue.srv.URL},
+	} {
+		if _, err := rogue.tryLoadVia(map[string]string{EnvControlURL: trusted.srv.URL}, md, "br-r2", session, att("br-r2")); err == nil {
+			t.Fatalf("metadata %v redirected the broker away from the trusted environment", md)
+		}
+	}
+	if n := rogue.requests.Load(); n != 0 {
+		t.Fatalf("the conflicting broker received %d request(s); the ticket must not be sent", n)
+	}
+
 	for name, rt := range map[string]*Runtime{
-		// The environment names the trusted broker; task metadata redirects.
-		"metadata broker": rogue.loadVia(t, map[string]string{EnvControlURL: trusted.srv.URL},
-			map[string]string{EnvBrokerURL: rogue.srv.URL}, "br-r2", session, att("br-r2")),
 		// No trusted environment at all: metadata alone names the broker.
 		"no env broker": rogue.loadVia(t, nil, map[string]string{EnvControlURL: rogue.srv.URL}, "br-r3", session, att("br-r3")),
 		// A second, also-trusted broker attesting the identical scope.
@@ -246,7 +264,7 @@ func TestWorkingOnlyTrustedBrokerShares(t *testing.T) {
 		if v, _ := Working(context.Background(), s, build("other")); v != "other" || s.Warm() {
 			t.Errorf("%s: got %q warm=%v; must not reach the trusted broker's entry", name, v, s.Warm())
 		}
-		if name != "other trusted broker" && rt.sessionStore == sessions {
+		if name == "no env broker" && rt.sessionStore == sessions {
 			t.Errorf("%s: an untrusted broker's scope keyed the shared cache", name)
 		}
 	}

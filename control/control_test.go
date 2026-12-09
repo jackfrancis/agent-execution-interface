@@ -638,8 +638,8 @@ func TestPlaneRejectsOversizedSession(t *testing.T) {
 	if _, err := p.Submit(context.Background(), l, long); err == nil {
 		t.Fatal("Submit accepted an oversized session")
 	}
-	if _, err := p.Run(context.Background(), l, long); err == nil {
-		t.Fatal("Run accepted an oversized session")
+	if res, err := p.Run(context.Background(), l, long); err == nil || res.Err == nil {
+		t.Fatalf("Run accepted an oversized session (result %+v, err %v); the refusal must be the run's outcome", res, err)
 	}
 	select {
 	case <-l.dispatched:

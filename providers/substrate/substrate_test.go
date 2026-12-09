@@ -1,9 +1,13 @@
 package substrate
 
 import (
+	"context"
 	"crypto/sha256"
 	"encoding/hex"
+	"net/http"
+	"net/http/httptest"
 	"strings"
+	"sync/atomic"
 	"testing"
 
 	"k8s.io/apimachinery/pkg/util/validation"
@@ -400,5 +404,54 @@ func TestNamespaceFreeSessionActorBoundToOwner(t *testing.T) {
 	perApp := optionsFromConfig(aei.Config{Params: map[string]string{"actor": "{app}"}})
 	if got := perApp.resolveActorHost(alice); got != "gofer."+defaultAtespace+"."+defaultDNSSuffix {
 		t.Fatalf("namespace-free per-app actor changed: %q", got)
+	}
+}
+
+// TestOwnerlessSessionRefused: a run with a session but no owner (no namespace,
+// app or subject) gets no ticket target and is refused at dispatch under a
+// {session} class, before the router is contacted, so unrelated direct callers
+// can never share a per-session actor by picking the same key. Without a
+// session, or under a class with no {session} token, ownerless runs still route.
+func TestOwnerlessSessionRefused(t *testing.T) {
+	var routed atomic.Int32
+	router := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		routed.Add(1)
+		http.Error(w, "unexpected", http.StatusTeapot)
+	}))
+	defer router.Close()
+
+	ownerless := aei.RunSpec{ID: "r-ownerless", Session: "thread"}
+	for _, params := range []map[string]string{
+		{"actor": "{session}"},
+		{"actor": "{app}-{session}"},
+		{"actorHost": "{session}.pool.example.com"},
+	} {
+		opts := optionsFromConfig(aei.Config{Params: params})
+		opts.RouterURL = router.URL
+		l := New(router.Client(), opts)
+		if got := l.TicketActorHost(ownerless); got != "" {
+			t.Errorf("%v: ownerless session got ticket target %q", params, got)
+		}
+		if _, err := l.Dispatch(context.Background(), ownerless, aei.Credential{Value: "t", Kind: aei.Ticket}); err == nil ||
+			!strings.Contains(err.Error(), "owner") {
+			t.Errorf("%v: ownerless session dispatch err = %v, want an owner refusal", params, err)
+		}
+		for name, ok := range map[string]aei.RunSpec{
+			"subject":    {Session: "thread", Identity: aei.IdentityRequest{Subject: "alice"}},
+			"app":        {Session: "thread", App: "gofer"},
+			"namespace":  {Session: "thread", AppNamespace: "team-a"},
+			"no session": {},
+		} {
+			if l.TicketActorHost(ok) == "" {
+				t.Errorf("%v: a run with %s lost its ticket target", params, name)
+			}
+		}
+	}
+	if n := routed.Load(); n != 0 {
+		t.Fatalf("router received %d request(s) for refused runs", n)
+	}
+	literal := New(nil, optionsFromConfig(aei.Config{Params: map[string]string{"actor": "aei-runtime"}}))
+	if literal.TicketActorHost(ownerless) == "" {
+		t.Fatal("a class without {session} must still route ownerless runs")
 	}
 }
