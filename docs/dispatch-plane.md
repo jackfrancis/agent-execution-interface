@@ -102,7 +102,9 @@ settings.
 
 **Upgrading.** This policy fails closed: an existing class has no `tenants`, so
 after the upgrade it refuses every run until an administrator lists who may use
-it. Install the new CRDs, add the entries (`make allow-tenant CLASS=<class>
+it. `make preflight` lists what would be refused, and `make deploy` stops while
+anything would be ([upgrading.md](upgrading.md) has the whole order). Install the
+new CRDs, add the entries (`make allow-tenant CLASS=<class>
 TENANT_NS=<namespace> [TENANT_APP=<app>]`, or edit the class), then upgrade the
 controller. A class that places runs in `aei-system` (the old `k8s-job` sample did)
 must move them, or opt in with `placement.protectedNamespaces: [aei-system]`; one

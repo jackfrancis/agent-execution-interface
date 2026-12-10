@@ -50,4 +50,12 @@ else
 	patch="[{\"op\":\"add\",\"path\":\"/spec/tenants/-\",\"value\":$entry}]"
 fi
 $KUBECTL patch agentproviderclass --type=json -p "$patch" -- "$class" >/dev/null
+# A CRD from before spec.tenants existed prunes the field without an error, which
+# would report a grant the class does not have; read it back to be sure.
+kept=$($KUBECTL get agentproviderclass -o jsonpath='{range .spec.tenants[*]}{.namespace}{"/"}{.app}{"\n"}{end}' -- "$class")
+if ! printf '%s\n' "$kept" | grep -Fxq -- "$ns/$app"; then
+	echo "allow-tenant: class '$class' did not keep the new spec.tenants entry: this cluster's" >&2
+	echo "  AgentProviderClass CRD predates tenants. Install the current CRDs (make install), then re-run." >&2
+	exit 1
+fi
 echo "class '$class' now allows $who"

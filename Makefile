@@ -49,6 +49,9 @@
 #     make push   IMG=<registry>/aei-manager:<tag> PLATFORM=linux/amd64
 #     make deploy KUBECONFIG=<file> IMG=<registry>/aei-manager:<tag> PROVIDERS=k8s-job
 #     make public-key KUBECONFIG=<file>          the verify key an app is configured with
+#     make preflight  KUBECONFIG=<file>          before upgrading a running install: what
+#                          the class policy would refuse (deploy runs it and stops on it);
+#                          the full order is in docs/upgrading.md
 # `deploy` installs the CRDs + controller, provisions the signing authority, and wires
 # the PROVIDERS classes. AEI does not create, size or manage the cluster. The file's
 # current context is used unless KUBE_CONTEXT names another. The kind-only targets
@@ -112,6 +115,21 @@ AUTHORITY     = KUBECTL="$(KUBECTL)" hack/authority/authority.sh
 # Adds a namespace/app to a provider class's spec.tenants if it is missing (a class
 # with no tenants refuses every run): ALLOW_TENANT <class> <namespace> [<app>].
 ALLOW_TENANT  = KUBECTL="$(KUBECTL)" hack/allowtenant/allow.sh
+# Checks what the provider-class policy would refuse on the target cluster: every
+# AgentApp and pending AgentRun against its class's tenants and placement, with the
+# controller's own checks (controller/cmd/aei-preflight). Read-only. It exits 1 when
+# something in use would be refused, and passes a cluster with no AEI CRDs yet.
+# deploy and dev-up run it before changing anything; PREFLIGHT=skip skips it there.
+PREFLIGHT_RUN = if ! $(KUBECTL) get crd agentproviderclasses.agents.x-k8s.io >/dev/null 2>&1; then \
+		echo "preflight: no AEI CRDs on $(TARGET), so nothing to check (a fresh install)."; \
+	else \
+		$(KUBECTL) get agentproviderclasses,agentapps,agentruns,namespaces -A -o json \
+			| go -C controller run ./cmd/aei-preflight -manager-namespace aei-system; \
+	fi
+PREFLIGHT_GATE = [ "$(PREFLIGHT)" = skip ] || { echo "preflight: checking what the provider-class policy would refuse..."; \
+	( $(PREFLIGHT_RUN) ) || { echo; \
+		echo "Stopped before changing $(TARGET). Fix the BLOCK lines above, then re-run;"; \
+		echo "or re-run with PREFLIGHT=skip to upgrade anyway (those uses are then refused)."; exit 1; }; }
 # Installs a provider class from a manifest without taking it over: creates it, or
 # merge-patches only the fields the manifest sets, never its placement, tenants or
 # identity grants (a manifest's are defaults for a new class), so the admin's
@@ -175,9 +193,8 @@ GVISOR_RELEASE ?= release/latest
 # The taints the 'isolated' class's runs tolerate, as the class's `tolerations`
 # parameter: "key=value:NoSchedule[,…]", the form `kubectl taint` uses. Set it to the
 # taint on a node pool reserved for agent runs, e.g. the one create-aks puts on the
-# Kata pool. The controller reads a class when it first uses it, so after CHANGING
-# this on a running install, restart the controller
-# (kubectl -n aei-system rollout restart deploy/aei-controller).
+# Kata pool. A change reaches runs that start after it, with no controller restart;
+# runs already going keep the settings they started with.
 #
 # The 'isolated' class's run-pod shape, its parameters of the same name (see the
 # class sample): RUNTIME_RUN_AS_USER (runAsUser, default 65532), RUNTIME_READ_ONLY_ROOT
@@ -323,7 +340,8 @@ install: check-cluster ## install just the CRDs
 #     make deploy KUBECONFIG=<file> IMG=<registry>/aei-manager:<tag> PROVIDERS=k8s-job
 # Use a new tag per build: the pod only re-pulls when the image reference changes.
 .PHONY: deploy
-deploy: check-cluster ## provision/reuse the signing key, install CRDs + RBAC + the manager at IMG, roll onto the key, wire PROVIDERS
+deploy: check-cluster ## preflight, provision/reuse the signing key, install CRDs + RBAC + the manager at IMG, roll onto the key, wire PROVIDERS
+	@$(PREFLIGHT_GATE)
 	@$(AUTHORITY_NS)
 	@$(AUTHORITY) provision
 	$(APPLY_INSTALL)
@@ -334,6 +352,14 @@ deploy: check-cluster ## provision/reuse the signing key, install CRDs + RBAC + 
 		exit 1; }
 	@[ -z "$(PROVIDERS)" ] || $(MAKE) providers PROVIDERS="$(PROVIDERS)"
 	@echo "AEI is up on $(TARGET). App devs: 'make public-key $(TARGET_ARG)', then register + smoke."
+
+# preflight is the check deploy and dev-up run first, on its own: run it against a
+# cluster before upgrading AEI there, and again after granting tenants, until it
+# reports nothing refused. It reads the cluster and changes nothing.
+#     make preflight KUBECONFIG=<file>
+.PHONY: preflight
+preflight: check-cluster ## read-only: list every AgentApp/pending AgentRun its provider class's tenants or placement would refuse
+	@$(PREFLIGHT_RUN)
 
 .PHONY: undeploy
 undeploy: ## remove the operator (leaves the cluster running)
@@ -350,7 +376,8 @@ undeploy: ## remove the operator (leaves the cluster running)
 # down deletes the whole cluster.
 
 .PHONY: dev-up
-dev-up: require-kind kind-up image load ## create the cluster if needed, provision/reuse the signing key, build+load+deploy AEI
+dev-up: require-kind kind-up image load ## create the cluster if needed, preflight, provision/reuse the signing key, build+load+deploy AEI
+	@$(PREFLIGHT_GATE)
 	@$(AUTHORITY_NS)
 	@$(AUTHORITY) provision
 	$(APPLY_INSTALL)
@@ -587,10 +614,10 @@ agent-substrate-enable: require-kind ## make durable ready: RBAC, namespace, reg
 		$(KUBECTL) patch agentproviderclass durable --type=merge \
 			-p "{\"spec\":{\"parameters\":{\"snapshotLocation\":\"$(SNAPSHOT_LOCATION)\"}}}"; \
 	fi
-	@# The controller builds and caches the provider launcher per class at first use,
-	@# so the class patch above only reaches a fresh process. Restart it so an already
-	@# deployed app (its AgentApp bound to this class) picks up the configured
-	@# snapshotLocation/ateomImage and provisions its actor on the next warm/dispatch.
+	@# New runs use the patched class without a restart, but the app warmer acts when an
+	@# AgentApp changes, not when its class does. Restart the controller so an already
+	@# deployed app (its AgentApp bound to this class) is warmed again with the
+	@# configured snapshotLocation/ateomImage and provisions its actor.
 	@$(KUBECTL) -n aei-system rollout restart deploy/aei-controller 2>/dev/null \
 		|| echo "  (aei-controller not deployed; it will read the configured class on next start)"
 	@$(KUBECTL) -n aei-system rollout status deploy/aei-controller --timeout=120s 2>/dev/null || true
@@ -672,6 +699,48 @@ agent-substrate-smoke: agent-substrate-enable ## dispatch against the durable cl
 		echo "  AgentRun/$(SUBSTRATE_RUN) never reached Running; is the controller up (make dev-up)?"; \
 		$(KUBECTL) -n aei-system logs deploy/aei-controller --tail=30; exit 1; \
 	fi
+
+## ── tests ─────────────────────────────────────────────────────────────────────
+
+# The Go modules `make test` runs, each with `go test ./...` (the root module
+# includes the hack/ helpers' tests).
+GO_MODULES ?= . controller providers aeiruntime conformance sdks/go
+# The Kubernetes version of the API server and etcd binaries the controller's
+# envtest suite starts. `make test` finds them with setup-envtest when it is on PATH,
+# else in setup-envtest's default download folder; KUBEBUILDER_ASSETS=<dir>
+# overrides both. Without them the controller suite cannot start, so test fails
+# and says how to fetch them.
+ENVTEST_K8S_VERSION ?= 1.37.0
+
+.PHONY: test
+test: ## run every Go module's tests (controller envtest included) and the generated-code check
+	@assets="$${KUBEBUILDER_ASSETS:-}"; \
+	if [ -z "$$assets" ] && command -v setup-envtest >/dev/null 2>&1; then \
+		assets=$$(setup-envtest use -i -p path "$(ENVTEST_K8S_VERSION)" 2>/dev/null || true); \
+	fi; \
+	if [ -z "$$assets" ]; then \
+		for d in "$$HOME/Library/Application Support/io.kubebuilder.envtest/k8s" "$${XDG_DATA_HOME:-$$HOME/.local/share}/kubebuilder-envtest/k8s"; do \
+			for c in "$$d/$(ENVTEST_K8S_VERSION)"-*; do [ -x "$$c/etcd" ] && { assets="$$c"; break 2; }; done; \
+		done; \
+	fi; \
+	if [ -z "$$assets" ]; then \
+		echo "ERROR: no envtest binaries for Kubernetes $(ENVTEST_K8S_VERSION), which the controller suite needs. Fetch them with:"; \
+		echo "  go install sigs.k8s.io/controller-runtime/tools/setup-envtest@latest && setup-envtest use $(ENVTEST_K8S_VERSION)"; \
+		echo "or set KUBEBUILDER_ASSETS=<dir holding etcd and kube-apiserver>."; \
+		exit 1; \
+	fi; \
+	echo "envtest binaries: $$assets"; \
+	failed=; \
+	for m in $(GO_MODULES); do \
+		echo "── go test $$m"; \
+		( cd "$$m" && KUBEBUILDER_ASSETS="$$assets" go test ./... ) || failed="$$failed $$m"; \
+	done; \
+	echo "── controller generated code"; \
+	$(MAKE) --no-print-directory -C controller verify-generate || failed="$$failed verify-generate"; \
+	echo "── hack/aks/cluster_test.sh"; \
+	bash hack/aks/cluster_test.sh >/dev/null || failed="$$failed test-aks"; \
+	if [ -n "$$failed" ]; then echo "FAILED:$$failed"; exit 1; fi; \
+	echo "all tests passed."
 
 ## ── diagnostics ───────────────────────────────────────────────────────────────
 
