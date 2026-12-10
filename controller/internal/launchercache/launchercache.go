@@ -32,6 +32,7 @@ import (
 
 	"github.com/jackfrancis/agent-execution-interface/aei"
 	aeiv1 "github.com/jackfrancis/agent-execution-interface/controller/api/v1alpha1"
+	"github.com/jackfrancis/agent-execution-interface/controller/internal/admission"
 )
 
 // ErrClassChanged reports that a provider class was deleted, recreated, edited or
@@ -240,10 +241,24 @@ type Cache struct {
 }
 
 type entry struct {
-	name     string // the class name
-	launcher aei.Launcher
-	seq      uint64 // when the entry was cached
-	checked  uint64 // when a check last confirmed it; 0 if none has
+	name      string // the class name
+	launcher  aei.Launcher
+	lifecycle *admission.Declaration // the launcher's declared lifecycle
+	seq       uint64                 // when the entry was cached
+	checked   uint64                 // when a check last confirmed it; 0 if none has
+}
+
+// Built is a launcher as the cache built it from one class incarnation and spec.
+type Built struct {
+	Launcher aei.Launcher
+	// Fingerprint is what the launcher was built from, naming its entry; pass it
+	// to Recheck and Lease.
+	Fingerprint Fingerprint
+	// Lifecycle is the launcher's declared runtime lifecycle, which admission
+	// checks a run's requirements against. It belongs to this launcher alone: it
+	// is read once and kept while the launcher is cached, and a rebuilt launcher
+	// gets a fresh one.
+	Lifecycle *admission.Declaration
 }
 
 // settledBefore reports whether nothing about e is newer than a check begun at
@@ -269,46 +284,53 @@ func New(build Builder) *Cache {
 // Get waits only if the builder hands back a launcher that is being closed; it
 // gives up when ctx is done, returning ctx's error.
 func (c *Cache) Get(ctx context.Context, class *aeiv1.AgentProviderClass) (aei.Launcher, Fingerprint, error) {
+	b, err := c.Lookup(ctx, class)
+	return b.Launcher, b.Fingerprint, err
+}
+
+// Lookup is Get, returning the cached launcher together with its Lifecycle.
+func (c *Cache) Lookup(ctx context.Context, class *aeiv1.AgentProviderClass) (Built, error) {
 	fp, err := Of(class)
 	if err != nil {
-		return nil, Fingerprint{}, err
+		return Built{}, err
 	}
 	for {
-		l, got, closing, err := c.get(class, fp)
+		b, closing, err := c.get(class, fp)
 		if closing == nil {
-			return l, got, err
+			return b, err
 		}
 		// The builder handed back a launcher that is being closed (a singleton
 		// another class just let go): wait for that to finish, then build again.
 		select {
 		case <-closing:
 		case <-ctx.Done():
-			return nil, Fingerprint{}, context.Cause(ctx)
+			return Built{}, context.Cause(ctx)
 		}
 	}
 }
 
-// get is one attempt of Get. It returns the launcher and its fingerprint, naming
-// its entry. It returns a non-nil closing channel, and caches nothing, when the
-// launcher it built is being retired.
-func (c *Cache) get(class *aeiv1.AgentProviderClass, fp Fingerprint) (_ aei.Launcher, _ Fingerprint, closing <-chan struct{}, _ error) {
+// get is one attempt of Lookup. It returns the launcher, its fingerprint naming
+// its entry, and its lifecycle. It returns a non-nil closing channel, and caches
+// nothing, when the launcher it built is being retired.
+func (c *Cache) get(class *aeiv1.AgentProviderClass, fp Fingerprint) (_ Built, closing <-chan struct{}, _ error) {
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	if e, ok := c.entries[fp]; ok {
 		fp.entry = e.seq
-		return e.launcher, fp, nil, nil
+		return Built{Launcher: e.launcher, Fingerprint: fp, Lifecycle: e.lifecycle}, nil, nil
 	}
 	l, err := c.build(class)
 	if err != nil {
-		return nil, Fingerprint{}, nil, err
+		return Built{}, nil, err
 	}
 	if done := c.retiringLocked(l); done != nil {
-		return nil, Fingerprint{}, done, nil
+		return Built{}, done, nil
 	}
 	c.seq++
-	c.entries[fp] = entry{name: class.Name, launcher: l, seq: c.seq}
 	fp.entry = c.seq
-	return l, fp, nil, nil
+	e := entry{name: class.Name, launcher: l, lifecycle: admission.NewDeclaration(l, c.holdFor(fp, l)), seq: c.seq}
+	c.entries[fp.key()] = e
+	return Built{Launcher: l, Fingerprint: fp, Lifecycle: e.lifecycle}, nil, nil
 }
 
 // Recheck is the package-level Recheck, which also keeps the cache in step with
@@ -456,6 +478,26 @@ func (c *Cache) holdLocked(l aei.Launcher) func() {
 		c.mu.Unlock()
 		c.finishRetire(retiring)
 	})
+}
+
+// holdFor returns the hold the lifecycle Declaration of fp's entry, built with
+// launcher l, takes around its provider call: a lease like a run's, so l is not
+// closed while Lifecycle runs, even if the entry is retired meanwhile. It is
+// refused once l is retired and nothing holds it (it is being closed, or has
+// been). A launcher that is not keyable is never closed, so it is always granted
+// and holds nothing.
+func (c *Cache) holdFor(fp Fingerprint, l aei.Launcher) admission.Hold {
+	return func() (func(), bool) {
+		if !keyable(l) {
+			return func() {}, true
+		}
+		c.mu.Lock()
+		defer c.mu.Unlock()
+		if e, ok := c.entries[fp.key()]; (ok && e.seq == fp.entry) || c.holds[l] > 0 {
+			return c.holdLocked(l), true
+		}
+		return nil, false
+	}
 }
 
 // staleAfter reports whether a failed check (its resolved class fresh, or its

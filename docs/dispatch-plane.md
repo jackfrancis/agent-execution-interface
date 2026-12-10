@@ -181,7 +181,17 @@ that same instant. When it passes before the runtime's callback or the provider
 reports an outcome, the run ends `Failed` with a `run deadline exceeded` message,
 whether or not the provider honors cancellation; a callback that arrives later does
 not change it. `providerClassName` is ignored: the `AgentApp` fixes
-the class. Dispatch is **non-blocking** — the run outlives the request; its
+the class. `requirements.runtimeLifecycle` and `requirements.statePersistence`
+are admitted against that class exactly as on an `AgentRun` (see the capability
+model in [design.md](design.md)): a requirement the class's provider cannot satisfy
+is refused with `422`, and a value the schema does not define (an explicit `""`
+included; omit the field to state no requirement) with `400`, before anything is
+dispatched. A requirement the class's own capabilities rule out (`DURABLE` or
+`MULTIPLEXED` against `perRun`, `SNAPSHOT` against `statePersistence: none`) is
+refused with `422` without consulting the provider. When the provider's lifecycle
+cannot be read in time, the answer is a retryable `503` with `Retry-After`, and
+nothing was started. A mismatch found while the class was being edited, rebound
+or deleted is answered with the same `503` as any other class change, not `422`. Dispatch is **non-blocking** — the run outlives the request; its
 outcome lands off-API (below).
 
 Dispatch is also **bounded**. The control plane runs at most

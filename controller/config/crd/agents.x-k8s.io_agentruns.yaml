@@ -101,11 +101,23 @@ spec:
                     - none
                     type: string
                   runtimeLifecycle:
+                    description: |-
+                      RuntimeLifecycle "perRun" requires a fresh runtime of the run's own: the run
+                      fails (reason RuntimeLifecycleNotSatisfied) when the class's provider
+                      dispatches to a standing or shared runtime, or does not declare its
+                      lifecycle. "any", or omitted, accepts either.
                     enum:
                     - perRun
                     - any
                     type: string
                   statePersistence:
+                    description: |-
+                      StatePersistence "none" forbids a provider that snapshots or checkpoints
+                      runtime state, or carries it into a later run: the run fails (reason
+                      StatePersistenceNotSatisfied) when the class's provider does, or does not
+                      declare its lifecycle. It does not require teardown when the run completes: a
+                      per-run workload's process and scratch files can remain until the workload
+                      exits or is reaped, unseen by any other run. Omitted accepts either.
                     enum:
                     - none
                     type: string

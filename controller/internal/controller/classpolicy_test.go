@@ -439,3 +439,40 @@ func TestAgentRunRechecksClassAfterPlacement(t *testing.T) {
 		}
 	}
 }
+
+// A class edited while the provider reports an acceptable placement is checked
+// again before the run is marked Running: the run is requeued, and admitted
+// against the class as it is now on the next reconcile.
+func TestAgentRunRechecksClassAfterPassingPlacement(t *testing.T) {
+	l := &hookingPlacer{place: aei.Placement{Namespace: "aei-jobs", Known: true}}
+	r, c, key := hookedReconciler(t, "aei-jobs", l)
+	l.hook = func() {
+		var cl aeiv1.AgentProviderClass
+		if err := c.Get(context.Background(), types.NamespacedName{Name: "hook-class"}, &cl); err != nil {
+			t.Error(err)
+			return
+		}
+		cl.Spec.Parameters["endpoint"] = "https://elsewhere.svc"
+		if err := c.Update(context.Background(), &cl); err != nil {
+			t.Error(err)
+		}
+	}
+	_, err := r.Reconcile(context.Background(), ctrl.Request{NamespacedName: key})
+	var got aeiv1.AgentRun
+	if gerr := c.Get(context.Background(), key, &got); gerr != nil {
+		t.Fatal(gerr)
+	}
+	if !errors.Is(err, launchercache.ErrClassChanged) || got.Status.Phase != "" {
+		t.Fatalf("reconcile %v, phase %q; want a requeue with the run untouched", err, got.Status.Phase)
+	}
+	l.hook = nil
+	if _, err := r.Reconcile(context.Background(), ctrl.Request{NamespacedName: key}); err != nil {
+		t.Fatal(err)
+	}
+	if err := c.Get(context.Background(), key, &got); err != nil {
+		t.Fatal(err)
+	}
+	if got.Status.Phase != aeiv1.PhaseRunning && got.Status.Phase != aeiv1.PhaseSucceeded {
+		t.Fatalf("after the requeue: phase %q, want the run dispatched", got.Status.Phase)
+	}
+}

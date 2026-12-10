@@ -15,6 +15,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"io"
 	"net"
 	"net/http"
@@ -34,6 +35,7 @@ import (
 	"github.com/jackfrancis/agent-execution-interface/aei"
 	"github.com/jackfrancis/agent-execution-interface/control"
 	aeiv1 "github.com/jackfrancis/agent-execution-interface/controller/api/v1alpha1"
+	"github.com/jackfrancis/agent-execution-interface/controller/internal/admission"
 	"github.com/jackfrancis/agent-execution-interface/controller/internal/classpolicy"
 	"github.com/jackfrancis/agent-execution-interface/controller/internal/identity"
 	"github.com/jackfrancis/agent-execution-interface/controller/internal/launchercache"
@@ -292,6 +294,48 @@ type dispatchRequest struct {
 		Subject string   `json:"subject"`
 		Scopes  []string `json:"scopes"`
 	} `json:"identity"`
+	// Requirements are admitted against the app's class exactly as on an AgentRun,
+	// so a caller that requires a per-run runtime is refused rather than
+	// dispatched to a shared one. Isolation stays the class's policy here.
+	Requirements dispatchRequirements `json:"requirements"`
+}
+
+// dispatchRequirements are the requirement fields the data plane admits. They are
+// pointers so a field sent as "" is told apart from one left out: the AgentRun
+// schema rejects an empty value, and so must this ingress, rather than read it as
+// no requirement.
+type dispatchRequirements struct {
+	RuntimeLifecycle *string `json:"runtimeLifecycle,omitempty"`
+	StatePersistence *string `json:"statePersistence,omitempty"`
+}
+
+// requirements returns the admitted fields as a Requirements, or an error naming
+// a field that is present but empty or has a value the API does not define. It
+// is checked as the request is decoded, before the class is resolved or its
+// launcher built, so a request that can never be admitted is a 400 that touches
+// nothing.
+func (d dispatchRequirements) requirements() (aeiv1.Requirements, error) {
+	var out aeiv1.Requirements
+	for _, f := range []struct {
+		name string
+		in   *string
+		out  *string
+	}{
+		{"runtimeLifecycle", d.RuntimeLifecycle, &out.RuntimeLifecycle},
+		{"statePersistence", d.StatePersistence, &out.StatePersistence},
+	} {
+		if f.in == nil {
+			continue
+		}
+		if *f.in == "" {
+			return aeiv1.Requirements{}, fmt.Errorf("requirements.%s must not be empty; omit it to state no requirement", f.name)
+		}
+		*f.out = *f.in
+	}
+	if err := admission.ValidateRequirements(out); err != nil {
+		return aeiv1.Requirements{}, err
+	}
+	return out, nil
 }
 
 func (h *Handler) dispatch(w http.ResponseWriter, r *http.Request) {
@@ -317,6 +361,11 @@ func (h *Handler) dispatch(w http.ResponseWriter, r *http.Request) {
 	}
 	if req.App == "" {
 		http.Error(w, "bad request", http.StatusBadRequest)
+		return
+	}
+	requirements, err := req.Requirements.requirements()
+	if err != nil {
+		http.Error(w, err.Error(), http.StatusBadRequest)
 		return
 	}
 
@@ -409,12 +458,58 @@ func (h *Handler) dispatch(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, err.Error(), http.StatusUnprocessableEntity)
 		return
 	}
-	launcher, built, err := h.launcherForClass(r.Context(), class)
+	built, err := h.launcherForClass(r.Context(), class)
 	if err != nil {
 		if timedOut(w, r) {
 			return
 		}
 		http.Error(w, "provider unavailable", http.StatusBadGateway)
+		return
+	}
+	// A lifecycle requirement may wait on the provider, and a lookup that times
+	// out returns before the checks below. Confirm the launcher first, so one
+	// built from an obsolete copy of the class (deleted since it was read) is
+	// retired rather than left cached by a request that gives up.
+	if admission.Constrained(requirements) {
+		if err := h.launchers.Recheck(r.Context(), h.classReader(), app.Spec.ProviderClassName, built.Fingerprint); err != nil {
+			if timedOut(w, r) {
+				return
+			}
+			http.Error(w, launchercache.ErrClassChanged.Error(), http.StatusServiceUnavailable)
+			return
+		}
+	}
+	if err := admission.CheckLifecycle(r.Context(), class, built.Lifecycle, requirements); err != nil {
+		var ae *admission.Error
+		if errors.As(err, &ae) {
+			switch {
+			case ae.Temporary:
+				// The provider's lifecycle is not known yet: nothing was started, and
+				// the caller may retry, as for any other transient refusal.
+				if timedOut(w, r) {
+					return
+				}
+				w.Header().Set("Retry-After", overloadRetryAfter)
+				http.Error(w, err.Error(), http.StatusServiceUnavailable)
+				return
+			case ae.Reason == admission.ReasonInvalidRequirements:
+				http.Error(w, err.Error(), http.StatusBadRequest)
+				return
+			}
+		}
+		// A mismatch is final only for the launcher that answered it, and the
+		// lookup can outlast an edit or rebind of the class: if that exact
+		// launcher is no longer current (even after an edit rolled back to the
+		// same spec), refuse as for any class change. The check also retires the
+		// launcher if its class is confirmed stale.
+		if err := h.launchers.Recheck(r.Context(), h.classReader(), app.Spec.ProviderClassName, built.Fingerprint); err != nil {
+			if timedOut(w, r) {
+				return
+			}
+			http.Error(w, launchercache.ErrClassChanged.Error(), http.StatusServiceUnavailable)
+			return
+		}
+		http.Error(w, err.Error(), http.StatusUnprocessableEntity)
 		return
 	}
 
@@ -439,8 +534,11 @@ func (h *Handler) dispatch(w http.ResponseWriter, r *http.Request) {
 	// accepted before a change but not yet started never starts with the old
 	// settings either; that check also holds the launcher open until the run's
 	// last provider call.
+	recheck := func(ctx context.Context) error {
+		return h.launchers.Recheck(ctx, h.classReader(), app.Spec.ProviderClassName, built.Fingerprint)
+	}
 	startLease := func(ctx context.Context) (func(), error) {
-		return h.launchers.Lease(ctx, h.classReader(), app.Spec.ProviderClassName, built)
+		return h.launchers.Lease(ctx, h.classReader(), app.Spec.ProviderClassName, built.Fingerprint)
 	}
 	// This check is a short lease of its own: it holds the launcher open while the
 	// provider reports the run's placement below, so a concurrent retirement cannot
@@ -458,7 +556,7 @@ func (h *Handler) dispatch(w http.ResponseWriter, r *http.Request) {
 	// explicitly opted into, as resolved for this app (an "{app}" template).
 	err = func() error {
 		defer release()
-		return classpolicy.CheckPlacement(class, launcher, spec)
+		return classpolicy.CheckPlacement(class, built.Launcher, spec)
 	}()
 	if err != nil {
 		// The class may have been corrected while the provider answered: confirm
@@ -470,13 +568,22 @@ func (h *Handler) dispatch(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, classpolicy.Tenant(err).Error(), http.StatusForbidden)
 		return
 	}
+	// And again once the provider has answered: a class edited during that call
+	// gets the retryable 503, not a run accepted under the settings it replaced.
+	if err := recheck(r.Context()); err != nil {
+		if timedOut(w, r) {
+			return
+		}
+		http.Error(w, launchercache.ErrClassChanged.Error(), http.StatusServiceUnavailable)
+		return
+	}
 	// The 202 and its run id must reach the caller, or the caller's retry launches
 	// a second run. If the lookups above used up the request's deadline (the
 	// listener sets one shorter than its write timeout), refuse before launching.
 	if timedOut(w, r) {
 		return
 	}
-	runID, err := h.plane.Submit(r.Context(), launcher, spec, control.WithProvider(class.Spec.Provider), control.WithProviderClass(class.Name), control.WithStartLease(startLease))
+	runID, err := h.plane.Submit(r.Context(), built.Launcher, spec, control.WithProvider(class.Spec.Provider), control.WithProviderClass(class.Name), control.WithStartLease(startLease))
 	if errors.Is(err, control.ErrOverloaded) {
 		// At the dispatch bound: refuse at once so the caller can back off and
 		// retry, rather than queueing without limit. Nothing was recorded.
@@ -569,12 +676,12 @@ func timedOut(w http.ResponseWriter, r *http.Request) bool {
 }
 
 // launcherForClass returns the launcher built from this exact class (its UID and
-// spec, so an edited or recreated class gets a new one) and the fingerprint it was
-// built from. Mirrors the reconciler's launcherFor — the two dispatch ingresses
+// spec, so an edited or recreated class gets a new one), with the fingerprint it
+// was built from and its declared lifecycle. Mirrors the reconciler's launcherFor — the two dispatch ingresses
 // share the same providers, just reached from a watch vs a request. The launcher
 // is built from class.Spec.Provider, so runs are attributed to that driver.
-func (h *Handler) launcherForClass(ctx context.Context, class *aeiv1.AgentProviderClass) (aei.Launcher, launchercache.Fingerprint, error) {
-	return h.launchers.Get(ctx, class)
+func (h *Handler) launcherForClass(ctx context.Context, class *aeiv1.AgentProviderClass) (launchercache.Built, error) {
+	return h.launchers.Lookup(ctx, class)
 }
 
 // denialStale confirms, against the API server, the class a request is about to

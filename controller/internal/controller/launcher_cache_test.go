@@ -551,8 +551,10 @@ func TestAgentRunRechecksClassAtStart(t *testing.T) {
 				if err := c.Get(ctx, key, obj, opts...); err != nil {
 					return err
 				}
-				// The admin edits the class right after the run is dispatched.
-				if cl, ok := obj.(*aeiv1.AgentProviderClass); ok && gets.Add(1) == 1 {
+				// The admin edits the class right after the run is dispatched: the
+				// first two reads are the checks before it is marked Running (the
+				// placement lease, then the recheck once the provider has answered).
+				if cl, ok := obj.(*aeiv1.AgentProviderClass); ok && gets.Add(1) == 2 {
 					edited := cl.DeepCopy()
 					edited.Spec.Parameters["serviceAccount"] = "restricted"
 					return c.Update(ctx, edited)

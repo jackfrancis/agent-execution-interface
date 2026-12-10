@@ -353,3 +353,21 @@ func TestDispatchRechecksClassAfterPlacement(t *testing.T) {
 		}
 	}
 }
+
+// A class edited while the provider reports an acceptable placement is checked
+// again before the run is accepted: the caller gets the retryable 503, not a 202
+// for a run that would then fail its start check.
+func TestDispatchRechecksClassAfterPassingPlacement(t *testing.T) {
+	l := &hookPlacer{place: aei.Placement{Namespace: "agents", ServiceAccount: "agent-runner", Known: true}}
+	h, c, _ := hookServer(t, recordClass("uid-1"), l)
+	l.hook = func() {
+		editClass(t, c, func(cl *aeiv1.AgentProviderClass) { cl.Spec.Parameters["endpoint"] = "https://elsewhere.svc" })
+	}
+	if code := dispatchRecorded(h); code != http.StatusServiceUnavailable {
+		t.Fatalf("dispatch = %d, want 503", code)
+	}
+	l.hook = nil
+	if code := dispatchRecorded(h); code != http.StatusAccepted {
+		t.Fatalf("dispatch against the edited class = %d, want 202", code)
+	}
+}

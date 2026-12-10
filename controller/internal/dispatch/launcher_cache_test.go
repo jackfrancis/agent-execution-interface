@@ -501,8 +501,10 @@ func TestDispatchAcceptedRunRechecksClassAtStart(t *testing.T) {
 				if err := c.Get(ctx, key, obj, opts...); err != nil {
 					return err
 				}
-				// The admin revokes the grant right after the run is accepted.
-				if cl, ok := obj.(*aeiv1.AgentProviderClass); ok && gets.Add(1) == 1 {
+				// The admin revokes the grant right after the run is accepted: the
+				// first two reads are the checks before acceptance (the placement
+				// lease, then the recheck once the provider has answered).
+				if cl, ok := obj.(*aeiv1.AgentProviderClass); ok && gets.Add(1) == 2 {
 					edited := cl.DeepCopy()
 					edited.Spec.IdentityGrants = nil
 					return c.Update(ctx, edited)
