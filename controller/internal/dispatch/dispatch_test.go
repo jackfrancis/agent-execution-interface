@@ -33,6 +33,9 @@ import (
 // pushed run credential so the test can act as the runtime.
 type captureLauncher struct{ dispatched chan aei.Credential }
 
+// Placement: this stand-in creates no workload on a cluster.
+func (*captureLauncher) Placement(aei.RunSpec) aei.Placement { return aei.Placement{OffCluster: true} }
+
 func (c *captureLauncher) Launch(ctx context.Context, spec aei.RunSpec, cred aei.Credential) (aei.Handle, error) {
 	h, _ := c.Dispatch(ctx, spec, cred)
 	r, _ := c.Await(ctx, h)
@@ -56,6 +59,9 @@ type blockLauncher struct {
 	gate    chan struct{}
 	entered chan struct{}
 }
+
+// Placement: this stand-in creates no workload on a cluster.
+func (*blockLauncher) Placement(aei.RunSpec) aei.Placement { return aei.Placement{OffCluster: true} }
 
 func (b *blockLauncher) Launch(context.Context, aei.RunSpec, aei.Credential) (aei.Handle, error) {
 	return aei.Handle{}, nil
@@ -119,7 +125,7 @@ func newTestServerAudience(t *testing.T, launcher aei.Launcher, cfg control.Conf
 	}
 	class := &aeiv1.AgentProviderClass{
 		ObjectMeta: metav1.ObjectMeta{Name: "standard"},
-		Spec: aeiv1.AgentProviderClassSpec{Provider: "test-dispatch", IdentityGrants: []aeiv1.IdentityGrant{{
+		Spec: aeiv1.AgentProviderClassSpec{Provider: "test-dispatch", Tenants: []aeiv1.ClassTenant{{Namespace: "team", App: "pyfer"}}, IdentityGrants: []aeiv1.IdentityGrant{{
 			Namespace: "team", App: "pyfer", Audiences: []string{"pyfer-agent"},
 			MaxScopes: []string{"signals:read"}, Subjects: []string{"github:1", ""},
 		}}},
@@ -153,7 +159,7 @@ func TestDispatchSanitizesMalformedGrant(t *testing.T) {
 	grant := aeiv1.IdentityGrant{Namespace: "team", App: "pyfer", Audiences: []string{"pyfer-agent"}, Subjects: []string{""}}
 	class := &aeiv1.AgentProviderClass{
 		ObjectMeta: metav1.ObjectMeta{Name: "standard"},
-		Spec:       aeiv1.AgentProviderClassSpec{Provider: "test-dispatch", IdentityGrants: []aeiv1.IdentityGrant{grant, grant}},
+		Spec:       aeiv1.AgentProviderClassSpec{Provider: "test-dispatch", Tenants: []aeiv1.ClassTenant{{Namespace: "team", App: "pyfer"}}, IdentityGrants: []aeiv1.IdentityGrant{grant, grant}},
 	}
 	c := fake.NewClientBuilder().WithScheme(scheme).WithObjects(app, class).Build()
 	h := NewHandler(control.New(control.Config{Secret: []byte("test-key")}), echoAuth{namespace: "team"}, c)
@@ -429,7 +435,7 @@ func deadlineMux(t *testing.T, auth Authenticator, funcs interceptor.Funcs) *htt
 	}
 	class := &aeiv1.AgentProviderClass{
 		ObjectMeta: metav1.ObjectMeta{Name: "standard"},
-		Spec:       aeiv1.AgentProviderClassSpec{Provider: "test-dispatch"},
+		Spec:       aeiv1.AgentProviderClassSpec{Provider: "test-dispatch", Tenants: []aeiv1.ClassTenant{{Namespace: "team", App: "pyfer"}}},
 	}
 	c := fake.NewClientBuilder().WithScheme(scheme).WithObjects(app, class).WithInterceptorFuncs(funcs).Build()
 	h := NewHandler(control.New(control.Config{Secret: []byte("k")}), auth, c)

@@ -24,6 +24,7 @@ import (
 	"github.com/jackfrancis/agent-execution-interface/aei"
 	"github.com/jackfrancis/agent-execution-interface/control"
 	aeiv1 "github.com/jackfrancis/agent-execution-interface/controller/api/v1alpha1"
+	"github.com/jackfrancis/agent-execution-interface/controller/internal/classpolicy"
 	ctrlpkg "github.com/jackfrancis/agent-execution-interface/controller/internal/controller"
 	"github.com/jackfrancis/agent-execution-interface/controller/internal/dispatch"
 	"github.com/jackfrancis/agent-execution-interface/controller/internal/launchercache"
@@ -52,6 +53,14 @@ func main() {
 
 	ctrl.SetLogger(zap.New(zap.UseDevMode(true)))
 	log := ctrl.Log.WithName("aei")
+
+	// Fail closed: tenant runs must never be placed in the controller's own
+	// namespace, so refuse to start in a cluster without knowing it.
+	ownNamespace, err := classpolicy.ManagerNamespace()
+	if err != nil {
+		log.Error(err, "unable to determine the controller namespace")
+		os.Exit(1)
+	}
 
 	// Fail closed: refuse to start without a usable signing key, so no run is ever
 	// dispatched with an empty or forgeable credential. An app with an asymmetric
@@ -162,7 +171,7 @@ func main() {
 	}
 
 	log.Info("starting AEI controller", "abiAddr", abiAddr, "dispatchAddr", dispatchAddr,
-		"dispatchAudience", dispatchAudience, "providers", aei.Names())
+		"dispatchAudience", dispatchAudience, "providers", aei.Names(), "namespace", ownNamespace)
 	if err := mgr.Start(ctx); err != nil {
 		log.Error(err, "manager exited")
 		os.Exit(1)

@@ -83,6 +83,7 @@ func newRebindFixture(t *testing.T, provider string) *rebindFixture {
 		ObjectMeta: metav1.ObjectMeta{Name: "rebind-class", UID: "rebind-class-uid", Generation: 1},
 		Spec: aeiv1.AgentProviderClassSpec{
 			Provider:       provider,
+			Tenants:        []aeiv1.ClassTenant{{Namespace: "*", App: "*"}},
 			IdentityGrants: []aeiv1.IdentityGrant{{Namespace: "team", App: "pyfer", Audiences: []string{"pyfer-agent"}, Subjects: []string{""}}},
 		},
 	}

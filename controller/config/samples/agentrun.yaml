@@ -1,12 +1,12 @@
 # A sample run. `make smoke` deletes and re-applies this so each invocation gets a
-# fresh dispatch. taskRef and parameters are opaque handles — AEI never parses
+# fresh dispatch, in SAMPLE_NS (default "default"), the namespace it lets use the
+# class; no namespace is set here so that one value decides both. taskRef and parameters are opaque handles — AEI never parses
 # them. providerClassName names the k8s-job class above; leaving it empty would
 # resolve to the cluster-default class instead.
 apiVersion: agents.x-k8s.io/v1alpha1
 kind: AgentRun
 metadata:
   name: hello
-  namespace: default
 spec:
   providerClassName: k8s-job
   # The app brings its own runtime image (the class is a generic substrate

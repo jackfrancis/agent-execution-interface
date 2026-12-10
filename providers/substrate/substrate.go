@@ -369,9 +369,20 @@ var (
 	_ aei.ActorBoundPullCredentialLauncher = (*Launcher)(nil)
 	_ aei.Warmer                           = (*Launcher)(nil)
 	_ aei.SessionWarmable                  = (*Launcher)(nil)
+	_ aei.Placer                           = (*Launcher)(nil)
 	_ aei.LifecycleDeclarer                = (*Launcher)(nil)
 	_ io.Closer                            = (*Launcher)(nil)
 )
+
+// Placement reports that this provider cannot verify where a run executes. A run
+// goes to a standing actor on an ate worker: one provisioned out of band or named
+// by an actorHost override, or one whose WorkerPool may be the administrator's
+// (selected by label, or reused when it already exists). ate, not AEI, decides the
+// worker pods' namespace and ServiceAccount. templateNamespace only holds the
+// ActorTemplate, so it is not reported as the execution placement.
+func (l *Launcher) Placement(aei.RunSpec) aei.Placement {
+	return aei.Placement{}
+}
 
 // warmupBackoffStart/Max bound the dispatch retry when the router reports the actor
 // is not ready (503): a durable actor's first dispatch races its golden-snapshot

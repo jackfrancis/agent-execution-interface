@@ -52,7 +52,7 @@ func TestAgentRunRequeuesWhenLifecycleUnknown(t *testing.T) {
 	}
 	class := &aeiv1.AgentProviderClass{
 		ObjectMeta: metav1.ObjectMeta{Name: "stuck-lifecycle-class"},
-		Spec:       aeiv1.AgentProviderClassSpec{Provider: "envtest-stuck"},
+		Spec:       aeiv1.AgentProviderClassSpec{Provider: "envtest-stuck", Tenants: []aeiv1.ClassTenant{{Namespace: "default"}}},
 	}
 	run := &aeiv1.AgentRun{
 		ObjectMeta: metav1.ObjectMeta{Name: "stuck-lifecycle-run", Namespace: "default", UID: types.UID("stuck-lifecycle-uid")},
@@ -94,7 +94,7 @@ func reconcileOnce(t *testing.T, provider string, caps []string, req aeiv1.Requi
 	}
 	class := &aeiv1.AgentProviderClass{
 		ObjectMeta: metav1.ObjectMeta{Name: "lifecycle-class"},
-		Spec:       aeiv1.AgentProviderClassSpec{Provider: provider, Capabilities: caps},
+		Spec:       aeiv1.AgentProviderClassSpec{Provider: provider, Capabilities: caps, Tenants: []aeiv1.ClassTenant{{Namespace: "default"}}},
 	}
 	run := &aeiv1.AgentRun{
 		ObjectMeta: metav1.ObjectMeta{Name: "lifecycle-run", Namespace: "default", UID: types.UID("lifecycle-uid")},
@@ -166,7 +166,7 @@ func TestAgentRunFailsPerRunOnDurableClass(t *testing.T) {
 	ctx := context.Background()
 	class := &aeiv1.AgentProviderClass{
 		ObjectMeta: metav1.ObjectMeta{Name: "durable-class"},
-		Spec:       aeiv1.AgentProviderClassSpec{Provider: "envtest-durable"},
+		Spec:       aeiv1.AgentProviderClassSpec{Provider: "envtest-durable", Tenants: []aeiv1.ClassTenant{{Namespace: "default"}}},
 	}
 	if err := k8sClient.Create(ctx, class); err != nil {
 		t.Fatalf("create class: %v", err)

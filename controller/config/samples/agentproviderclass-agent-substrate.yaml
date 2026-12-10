@@ -71,3 +71,18 @@ spec:
   # standing actor cannot be re-isolated per run.
   defaultIsolationClass: gvisor
   capabilities: [ASYNC, PULL_CREDENTIAL, DURABLE, "ISOLATION:gvisor"]
+  # A durable run goes to a standing actor on an ate worker, whose namespace and
+  # ServiceAccount ate chooses, not AEI (templateNamespace above holds only the
+  # ActorTemplate). AEI cannot verify that placement, so it refuses tenant runs on
+  # this class unless the class accepts that explicitly. It still checks the
+  # placement parameters as written (templateNamespace may not be a protected
+  # namespace). This is a default for a new class only: re-installing never
+  # patches placement, so removing allowUnverified from the live class to refuse
+  # durable tenant runs sticks.
+  placement:
+    allowUnverified: true
+  # No tenants here: a class with none refuses every run until an administrator
+  # lists the namespaces and apps that may use it, kept out of this file so that
+  # re-applying it never drops one. The smoke target adds its own run's namespace;
+  # add others, e.g. an app, with:
+  #   make allow-tenant CLASS=durable TENANT_NS=<namespace> TENANT_APP=<app>

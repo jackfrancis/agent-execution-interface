@@ -21,7 +21,10 @@ func TestAgentRunOversizedSessionFails(t *testing.T) {
 	ctx := context.Background()
 	class := &aeiv1.AgentProviderClass{
 		ObjectMeta: metav1.ObjectMeta{Name: "session-limit-class"},
-		Spec:       aeiv1.AgentProviderClassSpec{Provider: "envtest-stub"},
+		Spec: aeiv1.AgentProviderClassSpec{
+			Provider: "envtest-stub",
+			Tenants:  []aeiv1.ClassTenant{{Namespace: "default"}},
+		},
 	}
 	if err := k8sClient.Create(ctx, class); err != nil {
 		t.Fatalf("create class: %v", err)

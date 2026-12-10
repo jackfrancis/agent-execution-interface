@@ -29,7 +29,7 @@ func TestRejectedAgentRunRetriesFailedStatusWrite(t *testing.T) {
 
 	class := &aeiv1.AgentProviderClass{
 		ObjectMeta: metav1.ObjectMeta{Name: "retry-grant-class"},
-		Spec:       aeiv1.AgentProviderClassSpec{Provider: "envtest-stub"},
+		Spec:       aeiv1.AgentProviderClassSpec{Provider: "envtest-stub", Tenants: []aeiv1.ClassTenant{{Namespace: "default"}}},
 	}
 	run := &aeiv1.AgentRun{
 		ObjectMeta: metav1.ObjectMeta{Name: "retry-grant-run", Namespace: "default", UID: types.UID("retry-grant-uid")},
@@ -87,7 +87,7 @@ func TestDeclarativeMalformedGrantHidesDetails(t *testing.T) {
 	grant := aeiv1.IdentityGrant{Namespace: "default", Audiences: []string{"hello-agent"}, Subjects: []string{""}}
 	class := &aeiv1.AgentProviderClass{
 		ObjectMeta: metav1.ObjectMeta{Name: "malformed-class"},
-		Spec:       aeiv1.AgentProviderClassSpec{Provider: "envtest-stub", IdentityGrants: []aeiv1.IdentityGrant{grant, grant}},
+		Spec:       aeiv1.AgentProviderClassSpec{Provider: "envtest-stub", Tenants: []aeiv1.ClassTenant{{Namespace: "default"}}, IdentityGrants: []aeiv1.IdentityGrant{grant, grant}},
 	}
 	run := &aeiv1.AgentRun{
 		ObjectMeta: metav1.ObjectMeta{Name: "malformed-run", Namespace: "default", UID: types.UID("malformed-uid")},
@@ -128,7 +128,7 @@ func TestDeclarativeMissingGrantHidesDefaultClass(t *testing.T) {
 		ObjectMeta: metav1.ObjectMeta{
 			Name: "internal-default-class", Annotations: map[string]string{aeiv1.IsDefaultClassAnnotation: "true"},
 		},
-		Spec: aeiv1.AgentProviderClassSpec{Provider: "envtest-stub"},
+		Spec: aeiv1.AgentProviderClassSpec{Provider: "envtest-stub", Tenants: []aeiv1.ClassTenant{{Namespace: "default"}}},
 	}
 	run := &aeiv1.AgentRun{
 		ObjectMeta: metav1.ObjectMeta{Name: "no-grant-run", Namespace: "default", UID: types.UID("no-grant-uid")},

@@ -1,0 +1,23 @@
+# The k8s-job sample class's runtime namespace, aei-jobs: a namespace of its own for
+# the untrusted runtime pods, outside the control plane (aei-system, where the
+# signing key lives) and outside every app's namespace. Nothing is bound to its
+# default ServiceAccount, and run pods do not mount its token.
+#
+# `make samples` CREATES it (never applies over it), so an existing namespace of the
+# same name is not adopted. The managed-by label marks it as the samples' own: only
+# a namespace carrying it gets the policies in runtime-namespace-aei-jobs-policies.yaml,
+# and only one carrying it is deleted by `make samples-delete`. An existing namespace
+# must also enforce the restricted level below, or `make samples` stops before it
+# installs the class. This file's name is the one hack/samplens checks: the policies
+# and the class's namespace parameter must name the same namespace.
+apiVersion: v1
+kind: Namespace
+metadata:
+  name: aei-jobs
+  labels:
+    app.kubernetes.io/managed-by: aei-samples
+    # Every run pod meets the Pod Security "restricted" profile
+    # (providers/internal/runtimespec PodShape); anything else is refused here.
+    pod-security.kubernetes.io/enforce: restricted
+    pod-security.kubernetes.io/warn: restricted
+    pod-security.kubernetes.io/audit: restricted

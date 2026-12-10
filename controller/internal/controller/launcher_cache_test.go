@@ -46,6 +46,12 @@ func (l *recordingLauncher) Launch(_ context.Context, spec aei.RunSpec, _ aei.Cr
 	return aei.Handle{Provider: l.provider, Ref: spec.ID}, nil
 }
 
+// Placement reports the namespace and ServiceAccount it was built with, as a
+// pod-shaped provider does.
+func (l *recordingLauncher) Placement(aei.RunSpec) aei.Placement {
+	return aei.Placement{Namespace: l.params["namespace"], ServiceAccount: l.params["serviceAccount"], Known: true}
+}
+
 func (l *recordingLauncher) Warm(_ context.Context, spec aei.RunSpec) error {
 	l.out <- classLaunch{provider: l.provider, params: l.params, run: spec.App}
 	return nil
@@ -117,6 +123,10 @@ func cacheClass(name, uid string) *aeiv1.AgentProviderClass {
 				"endpoint":       "https://router.agents.svc",
 				"caBundle":       "trusted-ca",
 			},
+			// Open to every tenant, and opted in to the ServiceAccounts these tests
+			// switch between, so the class policy admits each edit under test.
+			Tenants:   []aeiv1.ClassTenant{{Namespace: "*", App: "*"}},
+			Placement: aeiv1.ClassPlacement{ServiceAccounts: []string{"agent-runner", "restricted", "recreated-sa"}},
 		},
 	}
 }
@@ -541,8 +551,10 @@ func TestAgentRunRechecksClassAtStart(t *testing.T) {
 				if err := c.Get(ctx, key, obj, opts...); err != nil {
 					return err
 				}
-				// The admin edits the class right after the run is dispatched.
-				if cl, ok := obj.(*aeiv1.AgentProviderClass); ok && gets.Add(1) == 1 {
+				// The admin edits the class right after the run is dispatched: the
+				// first two reads are the checks before it is marked Running (the
+				// placement lease, then the recheck once the provider has answered).
+				if cl, ok := obj.(*aeiv1.AgentProviderClass); ok && gets.Add(1) == 2 {
 					edited := cl.DeepCopy()
 					edited.Spec.Parameters["serviceAccount"] = "restricted"
 					return c.Update(ctx, edited)
@@ -800,12 +812,15 @@ func staleRejections() []struct {
 			c.Spec.DefaultIsolationClass, c.Spec.Capabilities = "gvisor", []string{"ISOLATION:kata"}
 		}},
 		{"identity not granted", "IdentityNotAuthorized", func(c *aeiv1.AgentProviderClass) { c.Spec.IdentityGrants = nil }},
+		{"tenant not listed", "ClassNotPermitted", func(c *aeiv1.AgentProviderClass) { c.Spec.Tenants = nil }},
+		{"placement protected", "PlacementNotPermitted", func(c *aeiv1.AgentProviderClass) { c.Spec.Parameters["namespace"] = "kube-system" }},
 	}
 }
 
 // A run is failed for good only over a class the API server confirms. When the
 // informer cache still holds a copy that rejects the run (a provider name, an
-// isolation setting or a grant the administrator has already corrected), the run
+// isolation setting, a grant, a tenant or a placement the administrator has
+// already corrected), the run
 // is requeued, not failed; once the API server has the same rejecting class, the
 // run fails with that reason.
 func TestAgentRunConfirmsCachedRejection(t *testing.T) {
@@ -1011,6 +1026,9 @@ func TestAgentRunCancelWhileLauncherRetires(t *testing.T) {
 type leasedLauncher struct {
 	closed, launched, usedAfterClose atomic.Bool
 }
+
+// Placement: this stand-in creates no workload on a cluster.
+func (*leasedLauncher) Placement(aei.RunSpec) aei.Placement { return aei.Placement{OffCluster: true} }
 
 func (l *leasedLauncher) Close() error { l.closed.Store(true); return nil }
 func (l *leasedLauncher) Launch(_ context.Context, s aei.RunSpec, _ aei.Credential) (aei.Handle, error) {

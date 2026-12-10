@@ -11,12 +11,14 @@
 # writable, limits dropped).
 #
 # Env: KUBECTL (command plus flags, word-split; default "kubectl"), RENDER (default
-# "go run ./hack/isolatedclass"), KIND_CLUSTER (only for a hint).
+# "go run ./hack/isolatedclass"), CLASS_APPLY (default hack/classapply/apply.sh),
+# KIND_CLUSTER (only for a hint).
 set -euo pipefail
 
 sample=${1:?usage: apply.sh SAMPLE}
 KUBECTL=${KUBECTL:-kubectl}
 RENDER=${RENDER:-go run ./hack/isolatedclass}
+CLASS_APPLY=${CLASS_APPLY:-$(dirname -- "$0")/../classapply/apply.sh}
 
 # KUBECTL and RENDER are deliberately unquoted: they carry flags.
 if ! live=$($KUBECTL get agentproviderclass isolated --request-timeout=10s --ignore-not-found -o json); then
@@ -25,7 +27,10 @@ if ! live=$($KUBECTL get agentproviderclass isolated --request-timeout=10s --ign
 	exit 1
 fi
 manifest=$(printf '%s' "$live" | $RENDER "$sample")
-printf '%s\n' "$manifest" | $KUBECTL apply -f -
+# Create the class, or merge-patch only the fields the manifest sets (never its
+# placement, tenants or identity grants), so an administrator's policy is kept
+# however it was written.
+printf '%s\n' "$manifest" | KUBECTL="$KUBECTL" "$CLASS_APPLY" isolated -
 
 # The class asks for its isolation class, which resolves to a pod RuntimeClass. If the
 # cluster has no such handler the provider fails every dispatch (by design: it will

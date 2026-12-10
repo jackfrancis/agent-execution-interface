@@ -20,6 +20,9 @@ type fakeWarmer struct {
 	spec   aei.RunSpec
 }
 
+// Placement: this stand-in creates no workload on a cluster.
+func (*fakeWarmer) Placement(aei.RunSpec) aei.Placement { return aei.Placement{OffCluster: true} }
+
 func (f *fakeWarmer) Launch(context.Context, aei.RunSpec, aei.Credential) (aei.Handle, error) {
 	return aei.Handle{}, nil
 }
@@ -54,7 +57,10 @@ func TestAgentAppWarmsDurable(t *testing.T) {
 	}
 	class := &aeiv1.AgentProviderClass{
 		ObjectMeta: metav1.ObjectMeta{Name: "durable"},
-		Spec:       aeiv1.AgentProviderClassSpec{Provider: "agent-substrate"},
+		Spec: aeiv1.AgentProviderClassSpec{
+			Provider: "agent-substrate",
+			Tenants:  []aeiv1.ClassTenant{{Namespace: "default", App: "gofer"}},
+		},
 	}
 	c := fake.NewClientBuilder().WithScheme(scheme).WithObjects(app, class).Build()
 

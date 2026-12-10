@@ -187,7 +187,8 @@ spec:
 **cluster-scoped**, so there is no namespace to match and no naming convention
 linking the two objects — any `AgentApp`, in any namespace, may name any class
 (here `isolated`); an empty value selects the cluster default (annotated
-`is-default-class`). The relationship is **N:1 — one app resolves to exactly one
+`is-default-class`). Naming a class is not permission to use it: the class refuses
+every run from a namespace/app its admin-owned `tenants` list does not include. The relationship is **N:1 — one app resolves to exactly one
 class, never 1:many**: `providerClassName` is a single value the dispatch request
 cannot override, while many `AgentApp`s may share one class. An app that needs two
 substrates uses **two `AgentApp`s** (or two classes) — a single `AgentApp` cannot
@@ -212,6 +213,11 @@ spec:
     image: registry.example/hello-runtime:v0     # the aeiruntime agent image (§2)
     serviceAccount: hello-runtime
     controlURL: http://aei-controller.aei-system.svc:8080/aei/v1alpha1
+  tenants:                         # who may use this class at all
+    - namespace: hello
+      app: hello
+  placement:
+    serviceAccounts: [hello-runtime]   # a named runtime ServiceAccount is an explicit opt-in
   identityGrants:
     - namespace: hello
       app: hello
@@ -237,6 +243,11 @@ spec:
     actor: aei-runtime            # standing actor, scoped to the run's namespace
     atespace: aei
     controlURL: http://aei-controller.aei-system.svc:8080/aei/v1alpha1
+  tenants:
+    - namespace: hello
+      app: hello
+  placement:
+    allowUnverified: true          # ate, not AEI, places the actor's worker
   identityGrants:
     - namespace: hello
       app: hello

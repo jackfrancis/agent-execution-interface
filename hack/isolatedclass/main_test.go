@@ -159,7 +159,9 @@ func TestRenderRejectsBadInput(t *testing.T) {
 }
 
 // fakeKubectl serves apply.sh's calls from FAKE_DIR: "live" (and "live.code") for
-// the class read, "applied" saves what apply was given.
+// the class read, "applied" saves the manifest a create or patch was given, and
+// "patched" marks a patch. The local patch that drops policy fields passes its
+// input through. There is no "apply": it would erase admin-added fields.
 const fakeKubectl = `#!/usr/bin/env bash
 d=$FAKE_DIR
 args="$*"
@@ -168,7 +170,10 @@ case "$args" in
   *"get agentproviderclass isolated"*"--ignore-not-found -o json")
     [ -f "$d/live" ] && cat "$d/live"
     exit "$(cat "$d/live.code" 2>/dev/null || echo 0)";;
-  *"apply -f -"*) cat > "$d/applied";;
+  *"get agentproviderclass --ignore-not-found -o name -- isolated") [ -f "$d/live" ] && echo agentproviderclass.agents.x-k8s.io/isolated; exit 0;;
+  *"create -f -"*) cat > "$d/applied";;
+  *"patch --local -f - --type=merge -o json -p "*) cat;; # drops policy fields; the isolated sample sets none
+  *"patch agentproviderclass --type=merge --patch-file=/dev/stdin -- isolated") cat > "$d/applied"; touch "$d/patched";;
   *"get agentproviderclass isolated"*jsonpath*) if [ -f "$d/iso" ]; then cat "$d/iso"; else printf gvisor; fi;;
   *"get runtimeclass"*) exit 0;;
   *) echo "fake kubectl: unexpected call: $args" >&2; exit 99;;
@@ -276,5 +281,34 @@ func TestApplyRuntimeClassNameIsAnOperand(t *testing.T) {
 	}
 	if !strings.Contains(r.out, "not a RuntimeClass name") {
 		t.Errorf("no warning for a bad isolation class:\n%s", r.out)
+	}
+}
+
+// TestApplyCreatesOrPatchesNeverApplies: a first install creates the class, and a
+// redeploy merge-patches it, so fields the sample omits (tenants, identity grants)
+// survive however an administrator wrote them. Nothing is `kubectl apply`'d.
+func TestApplyCreatesOrPatchesNeverApplies(t *testing.T) {
+	r := runApply(t, "", "")
+	if r.err != nil {
+		t.Fatalf("first install: %v\n%s", r.err, r.out)
+	}
+	if _, err := os.Stat(filepath.Join(r.dir, "patched")); err == nil || !strings.Contains(r.calls, "create -f -") {
+		t.Errorf("first install did not create the class:\n%s", r.calls)
+	}
+	live := liveJSON(t, "gvisor", map[string]string{"scratchSize": "3Gi"})
+	r = runApply(t, string(live), "")
+	if r.err != nil {
+		t.Fatalf("redeploy: %v\n%s", r.err, r.out)
+	}
+	if _, err := os.Stat(filepath.Join(r.dir, "patched")); err != nil || strings.Contains(r.calls, "create -f -") {
+		t.Errorf("redeploy did not patch the existing class:\n%s", r.calls)
+	}
+	if got := field(t, r.applied, "    scratchSize"); got != "3Gi" {
+		t.Errorf("patched scratchSize = %q, want the live 3Gi", got)
+	}
+	for _, line := range strings.Split(r.calls, "\n") {
+		if strings.Contains(line, " apply ") || strings.HasPrefix(line, "apply ") {
+			t.Errorf("kubectl apply was called: %q", line)
+		}
 	}
 }

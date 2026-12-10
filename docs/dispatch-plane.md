@@ -56,6 +56,68 @@ One `AgentApp` fronts every run the app dispatches. Runs themselves are **not**
 objects — they exist only as in-memory state on the control plane, addressable by
 the id `/dispatch` returns.
 
+<a id="class-use-and-placement"></a>**Class use and placement.** A tenant chooses its
+class by name, and the class decides where the tenant's image runs, so the
+administrator decides who may use each class at all. The class's `tenants` list is
+checked at both ingresses (`AgentRun` reconcile and `/dispatch`, and when an
+`AgentApp` warms a durable actor) for every run, including one that requests no
+identity. A class with no `tenants` refuses every run.
+
+```yaml
+spec:
+  tenants:
+    - namespace: team-a            # declarative AgentRuns in team-a (no app)
+    - namespace: team-a
+      app: pyfer                   # AgentApp team-a/pyfer
+    - namespace: team-b
+      app: "*"                     # every AgentApp in team-b, and its AgentRuns
+  placement:                       # optional, explicit opt-ins; see below
+    protectedNamespaces: []
+    serviceAccounts: []
+    allowUnverified: false
+```
+
+`namespace: "*"` matches every namespace; it is an explicit choice to open the
+class to all tenants. Separately, AEI refuses to place a tenant run in a protected
+namespace (`aei-system`, `kube-system`, `kube-public`, `kube-node-lease` and the
+controller's own namespace) or under a named ServiceAccount, because AEI cannot see
+what that ServiceAccount is bound to. It checks the class's `namespace`,
+`templateNamespace` and `serviceAccount` parameters, and where the provider runs a
+run after expanding an `{app}` template for it, since the tenant names the app. A
+class that really must do either lists the namespace or ServiceAccount by name in
+`placement`. Refusals tell the tenant only that the class or its placement is not
+permitted; the controller log has the class and placement.
+
+A placement AEI cannot verify is refused too, unless the class sets
+`placement.allowUnverified: true`. That covers a provider that hands runs to
+workloads it does not create, such as agent-substrate's standing actors (ate
+chooses their workers' namespace and ServiceAccount), and any provider that does
+not report where it places runs (`aei.Placer`): such a provider may choose a
+namespace internally whatever its parameters say. A provider that puts nothing on
+the cluster at all reports `Placement.OffCluster` and needs no opt-in. Neither the
+opt-in nor `OffCluster` waives the checks on the class's parameters as written. The checks run against
+the same class revision the run's launcher was built from: a class edited between
+the checks and the launch is resolved again rather than dispatched with its old
+settings.
+
+**Upgrading.** This policy fails closed: an existing class has no `tenants`, so
+after the upgrade it refuses every run until an administrator lists who may use
+it. Install the new CRDs, add the entries (`make allow-tenant CLASS=<class>
+TENANT_NS=<namespace> [TENANT_APP=<app>]`, or edit the class), then upgrade the
+controller. A class that places runs in `aei-system` (the old `k8s-job` sample did)
+must move them, or opt in with `placement.protectedNamespaces: [aei-system]`; one
+that names a `serviceAccount` must list it in `placement.serviceAccounts`; an
+agent-substrate class, or one whose provider does not implement `aei.Placer`, needs
+`placement.allowUnverified: true`. The controller must
+know its own namespace: the stock Deployment sets `POD_NAMESPACE` from the pod's
+`metadata.namespace`, and a controller in a cluster that can find neither it nor its
+ServiceAccount's namespace file refuses to start. `make samples`, `make providers`
+and the `*-enable` targets install a class by creating it, or merge-patching only
+the fields the sample sets. A re-install never patches `placement`, `tenants` or
+`identityGrants`: a sample's (the durable sample's `allowUnverified`) is a default
+for a new class only, so the administrator's policy is kept however it was
+written, including an opt-in they removed.
+
 **Administrator grant.** The tenant-owned `AgentApp.identity` is only an app-local
 ceiling. The cluster-scoped `AgentProviderClass` must also contain an
 administrator-owned grant for the exact namespace/app before any nonempty
@@ -74,7 +136,8 @@ spec:
 The class MUST be admin-only under deployed Kubernetes RBAC; AEI cannot enforce
 that if tenants may edit cluster-scoped classes. Check their effective RBAC
 before enabling tenant dispatch. With no grant, only an empty identity request
-is accepted (a lifecycle-only run still gets its short-lived completion token).
+is accepted from a tenant the class lists (a lifecycle-only run still gets its
+short-lived completion token).
 For declarative `AgentRun`s use a separate grant with `namespace` and no `app`;
 an app grant cannot authorize the CRD path or vice versa. Migrate existing
 approved audiences/scopes/subjects into class grants before upgrading the

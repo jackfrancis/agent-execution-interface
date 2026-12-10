@@ -78,6 +78,16 @@ make public-key KUBECONFIG=/path/to/kubeconfig
   `smoke`, `provider`, `install-agent-sandbox`, `agent-sandbox-enable`,
   `register-app`, `undeploy`). The kind-only ones (`dev-up`, `load`, `kind-up`,
   `install-gvisor`, `install-agent-substrate`, `agent-substrate-enable`) refuse it.
+- A provider class is usable only by the namespaces and apps its `spec.tenants`
+  lists, whatever identity a run asks for, and a class with none refuses every run.
+  The wired classes list none. `make smoke` adds its run's namespace (`SAMPLE_NS`),
+  `make register-app` adds only the app it registers, and `make allow-tenant
+  CLASS=<class> TENANT_NS=<namespace> [TENANT_APP=<app>]` adds any other (it only
+  ever adds, so it is safe to re-run). Re-installing a class (`make samples`,
+  `providers`, `*-enable`) patches only the fields its sample sets, and never the
+  class's placement, tenants or identity grants (a sample's placement is a default
+  for a new class only), so the administrator's policy is kept. See
+  [docs/dispatch-plane.md](docs/dispatch-plane.md#class-use-and-placement).
 - `k8s-job` needs no extra substrate. The `isolated` class (`PROVIDERS=agent-sandbox`,
   after `make install-agent-sandbox`) puts an isolation RuntimeClass on every run's
   pod. It defaults to `gvisor`, which `install-gvisor` provides on kind only. On a
@@ -256,8 +266,24 @@ make public-key KUBECONFIG=/path/to/kubeconfig
     `make create-aks` gives a new cluster Cilium (`AKS_CILIUM=true`, the default),
     which enforces them for Kata pods too. A reused cluster keeps the engine it has;
     create-aks reports it (`az aks show --query networkProfile.networkPolicy`).
-  - The `k8s-job` class runs in `aei-system`, which an admin owns, so its runs get the
-    pod restrictions above but not this egress policy.
+  - The `k8s-job` sample class runs in `aei-jobs`, a namespace of its own that
+    `make samples` creates with the `restricted` labels, a deny-ingress policy and
+    the same egress rules. It creates the namespace only if it is missing and labels
+    it `app.kubernetes.io/managed-by=aei-samples`; an existing `aei-jobs` without
+    that label is left unchanged and `make samples` stops. `make samples` also stops
+    before installing the class if the namespace does not enforce the `restricted`
+    Pod Security level, or if the policies or the class target another namespace
+    (the name comes from the namespace manifest alone). `make samples-delete`
+    deletes the namespace only if it carries the label, and only if it is still the
+    namespace it checked (the delete is conditional on its UID and resourceVersion),
+    and returns once that namespace is gone rather than while it is still
+    Terminating; `make samples` stops on a namespace that is still being deleted.
+    AEI does not manage that
+    namespace (it is a literal, not an `{app}` template), so it does not keep those
+    policies current; the sample does. AEI refuses to place a tenant run in
+    `aei-system`, `kube-system`, `kube-public`, `kube-node-lease` or its own
+    namespace unless the class lists the namespace in
+    `spec.placement.protectedNamespaces`.
 
 ### Example: an AKS cluster
 

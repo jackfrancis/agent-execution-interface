@@ -36,6 +36,7 @@ import (
 	"github.com/jackfrancis/agent-execution-interface/control"
 	aeiv1 "github.com/jackfrancis/agent-execution-interface/controller/api/v1alpha1"
 	"github.com/jackfrancis/agent-execution-interface/controller/internal/admission"
+	"github.com/jackfrancis/agent-execution-interface/controller/internal/classpolicy"
 	"github.com/jackfrancis/agent-execution-interface/controller/internal/identity"
 	"github.com/jackfrancis/agent-execution-interface/controller/internal/launchercache"
 )
@@ -390,7 +391,6 @@ func (h *Handler) dispatch(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, "provider class unavailable", http.StatusBadGateway)
 		return
 	}
-
 	// A provider that binds the run to its origin namespace provisions for the UID
 	// the run carries. Pin it, check the caller is that namespace's, and admit the
 	// run against the AgentApp read live after it, not the cached one above: after
@@ -421,6 +421,19 @@ func (h *Handler) dispatch(w http.ResponseWriter, r *http.Request) {
 		app, namespaceUID = live, uid
 	}
 
+	// The class's tenants must include this app before anything else about the
+	// class applies, whatever identity the run requests (none included). This runs
+	// after the live route check above, so an app that has already moved to
+	// another class gets that check's retryable answer, not a refusal over the
+	// class its cached copy still names; and before the provider is used at all.
+	if err := classpolicy.AuthorizeUse(class, caller.Namespace, req.App); err != nil {
+		if h.denialStale(w, r, app.Spec.ProviderClassName, class) {
+			return
+		}
+		ctrl.LoggerFrom(r.Context()).WithName("dispatch").Info("provider class use refused", "reason", err.Error())
+		http.Error(w, classpolicy.Tenant(err).Error(), http.StatusForbidden)
+		return
+	}
 	requestedIdentity := aei.IdentityRequest{
 		Subject: req.Identity.Subject, Scopes: scopes, Audience: app.Spec.Identity.Audience,
 	}
@@ -529,11 +542,38 @@ func (h *Handler) dispatch(w http.ResponseWriter, r *http.Request) {
 	startLease := func(ctx context.Context) (func(), error) {
 		return h.launchers.Lease(ctx, h.classReader(), app.Spec.ProviderClassName, built.Fingerprint)
 	}
+	// This check is a short lease of its own: it holds the launcher open while the
+	// provider reports the run's placement below, so a concurrent retirement cannot
+	// close it under that call. The lease is released when the call returns, or
+	// panics.
+	release, err := startLease(r.Context())
+	if err != nil {
+		if timedOut(w, r) {
+			return
+		}
+		http.Error(w, launchercache.ErrClassChanged.Error(), http.StatusServiceUnavailable)
+		return
+	}
+	// Refuse a protected namespace or a named ServiceAccount the class has not
+	// explicitly opted into, as resolved for this app (an "{app}" template).
+	placementErr := func() error {
+		defer release()
+		return classpolicy.CheckPlacement(class, built.Launcher, spec)
+	}()
+	// Check again once the provider has answered, whatever it answered, and for
+	// the exact launcher that answered: a class edited during that call (or
+	// edited and rolled back, which retires that launcher) gets the retryable
+	// 503, never a refusal or an accepted run under the settings it replaced.
 	if err := recheck(r.Context()); err != nil {
 		if timedOut(w, r) {
 			return
 		}
 		http.Error(w, launchercache.ErrClassChanged.Error(), http.StatusServiceUnavailable)
+		return
+	}
+	if placementErr != nil {
+		ctrl.LoggerFrom(r.Context()).WithName("dispatch").Error(placementErr, "provider class placement refused", "namespace", caller.Namespace, "app", req.App)
+		http.Error(w, classpolicy.Tenant(placementErr).Error(), http.StatusForbidden)
 		return
 	}
 	// The 202 and its run id must reach the caller, or the caller's retry launches
@@ -644,9 +684,9 @@ func (h *Handler) launcherForClass(ctx context.Context, class *aeiv1.AgentProvid
 }
 
 // denialStale confirms, against the API server, the class a request is about to
-// be denied over (403 for identity, 422 for isolation). The class came from the
-// informer cache, which can briefly hold an obsolete copy (a grant already added,
-// an isolation setting already fixed), and an authorized caller must not be told
+// be denied over (403 for class use, identity or placement, 422 for isolation). The class came from the
+// informer cache, which can briefly hold an obsolete copy (a tenant or grant
+// already added, a placement or isolation setting already fixed), and an authorized caller must not be told
 // no over it. If the class has changed, or cannot be read, it answers the
 // documented retryable 503 and returns true; if the API server has the same class,
 // it returns false and the denial stands.

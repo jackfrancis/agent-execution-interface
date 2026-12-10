@@ -1,0 +1,41 @@
+# Network policies for the k8s-job sample's aei-jobs namespace
+# (runtime-namespace-aei-jobs.yaml). `make samples` applies them only once it has
+# checked that the namespace is the samples' own. Both take effect only on a
+# cluster whose network plugin enforces NetworkPolicy.
+#
+# No other workload may connect to a runtime pod.
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: aei-jobs-deny-ingress
+  namespace: aei-jobs
+  labels:
+    app.kubernetes.io/managed-by: aei-samples
+spec:
+  podSelector: {}
+  policyTypes: [Ingress]
+---
+# A runtime reaches the controller's callback API, in-cluster services and external
+# model/tool APIs, but not the cloud instance metadata endpoints, from which a pod
+# could obtain the node's cloud credentials. The same rules AEI keeps in a runtime
+# namespace it creates (providers/internal/runtimespec RuntimeEgressPolicy).
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: aei-jobs-egress
+  namespace: aei-jobs
+  labels:
+    app.kubernetes.io/managed-by: aei-samples
+spec:
+  podSelector: {}
+  policyTypes: [Egress]
+  egress:
+    - to:
+        - namespaceSelector: {}
+    - to:
+        - ipBlock:
+            cidr: 0.0.0.0/0
+            except: [169.254.169.254/32]
+        - ipBlock:
+            cidr: ::/0
+            except: [fd00:ec2::254/128, fd20:ce::254/128]

@@ -23,6 +23,7 @@ import (
 	"github.com/jackfrancis/agent-execution-interface/control"
 	aeiv1 "github.com/jackfrancis/agent-execution-interface/controller/api/v1alpha1"
 	"github.com/jackfrancis/agent-execution-interface/controller/internal/admission"
+	"github.com/jackfrancis/agent-execution-interface/controller/internal/classpolicy"
 	"github.com/jackfrancis/agent-execution-interface/controller/internal/identity"
 	"github.com/jackfrancis/agent-execution-interface/controller/internal/launchercache"
 )
@@ -90,6 +91,12 @@ func (r *AgentRunReconciler) Reconcile(ctx context.Context, req ctrl.Request) (c
 		}
 		return ctrl.Result{}, r.fail(ctx, &run, "ClassResolutionFailed", err)
 	}
+	// The class's tenants must include this namespace before anything else about
+	// the class applies, whatever identity the run requests (none included).
+	if err := classpolicy.AuthorizeUse(class, run.Namespace, ""); err != nil {
+		ctrl.LoggerFrom(ctx).Info("provider class use refused", "reason", err.Error())
+		return ctrl.Result{}, r.reject(ctx, &run, class, "ClassNotPermitted", classpolicy.Tenant(err))
+	}
 	spec := toRunSpec(&run, class)
 	// Admit isolation before anything is dispatched: a run that cannot get the
 	// isolation it names must fail, not run under the default runtime.
@@ -139,12 +146,30 @@ func (r *AgentRunReconciler) Reconcile(ctx context.Context, req ctrl.Request) (c
 			return ctrl.Result{}, r.fail(ctx, &run, lifecycleReason, lifecycleErr) // the run's own spec; no class involved
 		}
 	}
+	startLease := func(ctx context.Context) (func(), error) {
+		return r.launcherCache().Lease(ctx, r.classReader(), run.Spec.ProviderClassName, built.Fingerprint)
+	}
+	// This check is a short lease of its own: it holds the launcher open while the
+	// provider reports the run's placement below, so a concurrent retirement cannot
+	// close it under that call. The lease is released when the call returns, or
+	// panics.
+	release, err := startLease(ctx)
+	if err != nil {
+		return ctrl.Result{}, err
+	}
+	placementErr := func() error {
+		defer release()
+		return classpolicy.CheckPlacement(class, built.Launcher, spec)
+	}()
 	// Resolve the class again, from the API server, before acting on the checks
 	// above: one deleted, recreated, edited or terminating since must not run with
 	// the settings it had then, nor fail the run for them. This runs after the
-	// lifecycle lookup, which can take a while, and checks the exact launcher that
-	// answered it, so neither an admission nor a rejection is acted on once that
-	// launcher is retired (even by an edit rolled back to the same spec). Requeue,
+	// lifecycle lookup and the placement callback, either of which can take a
+	// while, and checks the exact launcher that answered them, so neither an
+	// admission nor a rejection is acted on once that launcher is retired (even by
+	// an edit rolled back to the same spec): a class edited during the placement
+	// callback is admitted again, rather than marked Running or failed for good
+	// over that callback's answer. Requeue,
 	// so the next reconcile admits the run against the class as it is now. The
 	// same check runs again when the run leaves the plane's queue to start; a
 	// change in between fails the run. That check also holds the launcher open
@@ -152,11 +177,12 @@ func (r *AgentRunReconciler) Reconcile(ctx context.Context, req ctrl.Request) (c
 	if err := r.launcherCache().Recheck(ctx, r.classReader(), run.Spec.ProviderClassName, built.Fingerprint); err != nil {
 		return ctrl.Result{}, err
 	}
+	if placementErr != nil {
+		ctrl.LoggerFrom(ctx).Error(placementErr, "provider class placement refused", "namespace", run.Namespace)
+		return ctrl.Result{}, r.fail(ctx, &run, "PlacementNotPermitted", classpolicy.Tenant(placementErr))
+	}
 	if lifecycleErr != nil {
 		return ctrl.Result{}, r.fail(ctx, &run, lifecycleReason, lifecycleErr)
-	}
-	startLease := func(ctx context.Context) (func(), error) {
-		return r.launcherCache().Lease(ctx, r.classReader(), run.Spec.ProviderClassName, built.Fingerprint)
 	}
 
 	run.Status.Phase = aeiv1.PhaseRunning
@@ -248,10 +274,11 @@ func (r *AgentRunReconciler) launcherCache() *launchercache.Cache {
 
 // reject fails the run for a decision made against class, once the API server
 // confirms class is still current. class came from the informer cache, which can
-// briefly hold an obsolete copy (a provider name or grant already corrected), and
-// a run must not be failed for good over what only that copy says. If the class
-// has changed, or the API server cannot be read, the error is returned instead,
-// and the run is admitted again on its requeue against the class as it is then.
+// briefly hold an obsolete copy (a provider name, tenant, grant or placement
+// already corrected), and a run must not be failed for good over what only that
+// copy says. If the class has changed, or the API server cannot be read, the error
+// is returned instead, and the run is admitted again on its requeue against the
+// class as it is then.
 func (r *AgentRunReconciler) reject(ctx context.Context, run *aeiv1.AgentRun, class *aeiv1.AgentProviderClass, reason string, cause error) error {
 	fp, err := launchercache.Of(class)
 	if err == nil {

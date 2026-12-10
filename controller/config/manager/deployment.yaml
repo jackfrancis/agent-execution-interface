@@ -52,6 +52,12 @@ spec:
             - name: dispatch
               containerPort: 8081
           env:
+            # The controller's own namespace, which it never places a tenant run
+            # in. In a cluster it refuses to start without knowing it.
+            - name: POD_NAMESPACE
+              valueFrom:
+                fieldRef:
+                  fieldPath: metadata.namespace
             # The run-credential signing key, from the aei-signing secret. This
             # install does NOT ship that secret: `make authority` (run by `make
             # deploy` and `make dev-up` before this Deployment is applied) creates

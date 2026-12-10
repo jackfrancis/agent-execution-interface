@@ -109,6 +109,22 @@ APPLY_INSTALL = $(KUBECTL) kustomize controller/config/default | sed 's|image: l
 # onto it and waits, after the new manifest is applied. The namespace must exist first.
 AUTHORITY_NS  = $(KUBECTL) apply -f controller/config/manager/namespace.yaml >/dev/null
 AUTHORITY     = KUBECTL="$(KUBECTL)" hack/authority/authority.sh
+# Adds a namespace/app to a provider class's spec.tenants if it is missing (a class
+# with no tenants refuses every run): ALLOW_TENANT <class> <namespace> [<app>].
+ALLOW_TENANT  = KUBECTL="$(KUBECTL)" hack/allowtenant/allow.sh
+# Installs a provider class from a manifest without taking it over: creates it, or
+# merge-patches only the fields the manifest sets, never its placement, tenants or
+# identity grants (a manifest's are defaults for a new class), so the admin's
+# policy is kept: CLASS_APPLY <class> <manifest|->.
+CLASS_APPLY   = KUBECTL="$(KUBECTL)" hack/classapply/apply.sh
+# The k8s-job sample's runtime namespace. It is created only if missing and then
+# managed only while it carries the samples' label, so an existing namespace of the
+# same name is never adopted or deleted (hack/samplens). Its name comes from the
+# namespace manifest alone, and the policies and class must target the same one.
+SAMPLE_RUNTIME_NS_FILE = $(SAMPLES)/runtime-namespace-aei-jobs.yaml
+SAMPLE_NS_SCRIPT  = KUBECTL="$(KUBECTL)" hack/samplens/samplens.sh
+INSTALL_K8S_JOB   = $(SAMPLE_NS_SCRIPT) ensure $(SAMPLE_RUNTIME_NS_FILE) $(SAMPLES)/runtime-namespace-aei-jobs-policies.yaml \
+	$(SAMPLES)/agentproviderclass-k8s-job.yaml && $(CLASS_APPLY) k8s-job $(SAMPLES)/agentproviderclass-k8s-job.yaml
 
 # The sample run the smoke test (re)creates.
 SAMPLE_NS     ?= default
@@ -384,12 +400,13 @@ public-key: check-cluster ## print AEI's run-credential verification (public) ke
 ## ── samples & smoke test (k8s-job: no external substrate) ─────────────────────
 
 .PHONY: samples
-samples: ## apply the default (generic) k8s-job provider class — an admin substrate binding
-	$(KUBECTL) apply -f $(SAMPLES)/agentproviderclass-k8s-job.yaml
+samples: ## install the default (generic) k8s-job provider class and its aei-jobs runtime namespace; grants no tenant
+	@$(INSTALL_K8S_JOB)
 
 .PHONY: register-app
-register-app: install samples ## register an app: apply its AgentApp (its own runtime image + scopes)
+register-app: install samples ## register an app: apply its AgentApp (its own runtime image + scopes) and let it use the k8s-job class
 	$(KUBECTL) -n $(APP_NS) apply -f $(SAMPLES)/agentapp.yaml
+	@$(ALLOW_TENANT) k8s-job $(APP_NS) hello
 	@echo "registered app in namespace '$(APP_NS)' on $(TARGET)."
 	@echo "Serve dispatch with a running control plane (make dev-up); for a verify-only"
 	@echo "app, provision the authority (make authority) and share it (make public-key)."
@@ -399,9 +416,10 @@ unregister-app: ## remove the AgentApp (leaves the generic class + CRDs)
 	-$(KUBECTL) -n $(APP_NS) delete -f $(SAMPLES)/agentapp.yaml --ignore-not-found
 
 .PHONY: smoke
-smoke: check-cluster samples ## dispatch a sample AgentRun and wait for it to Succeed
+smoke: check-cluster samples ## let SAMPLE_NS's AgentRuns use the k8s-job class, then dispatch a sample AgentRun there and wait for it to Succeed
+	@$(ALLOW_TENANT) k8s-job $(SAMPLE_NS)
 	@$(KUBECTL) -n $(SAMPLE_NS) delete agentrun $(SAMPLE_RUN) --ignore-not-found >/dev/null 2>&1 || true
-	$(KUBECTL) apply -f $(SAMPLES)/agentrun.yaml
+	$(KUBECTL) -n $(SAMPLE_NS) apply -f $(SAMPLES)/agentrun.yaml
 	@echo "waiting for AgentRun/$(SAMPLE_RUN) to finish..."
 	@for i in $$(seq 1 90); do \
 		phase=$$($(KUBECTL) -n $(SAMPLE_NS) get agentrun $(SAMPLE_RUN) -o jsonpath='{.status.phase}' 2>/dev/null); \
@@ -418,10 +436,26 @@ smoke: check-cluster samples ## dispatch a sample AgentRun and wait for it to Su
 .PHONY: k8s-job-smoke
 k8s-job-smoke: smoke ## alias for smoke (the k8s-job round-trip to Succeeded)
 
+# The aei-jobs namespace is deleted, with any run still in it, only if the samples
+# created it (it carries their label); one an administrator owns is left alone.
 .PHONY: samples-delete
-samples-delete: ## remove the sample run + k8s-job class
+samples-delete: ## remove the sample run + k8s-job class, and the aei-jobs namespace if the samples created it
 	-$(KUBECTL) -n $(SAMPLE_NS) delete agentrun $(SAMPLE_RUN) --ignore-not-found
 	-$(KUBECTL) delete -f $(SAMPLES)/agentproviderclass-k8s-job.yaml --ignore-not-found
+	@# Not ignored: an absent or administrator-owned namespace already succeeds,
+	@# so a failure here means the cleanup is incomplete.
+	@$(SAMPLE_NS_SCRIPT) delete $(SAMPLE_RUNTIME_NS_FILE)
+
+# allow-tenant lets a namespace (and, with TENANT_APP, one AgentApp in it) use a
+# provider class. A class refuses every run from a namespace/app its spec.tenants
+# does not list, whatever identity the run asks for. TENANT_APP empty means the
+# namespace's declarative AgentRuns; "*" as TENANT_NS or TENANT_APP matches any.
+# It only adds, so it never drops an entry already there. The values are read from
+# the environment (make exports command-line variables), never as shell source.
+#     make allow-tenant CLASS=isolated TENANT_NS=gofer TENANT_APP=gofer
+.PHONY: allow-tenant
+allow-tenant: check-cluster ## let a namespace/app use a provider class: CLASS=<class> TENANT_NS=<namespace> [TENANT_APP=<app>]
+	@$(ALLOW_TENANT) "$${CLASS:-}" "$${TENANT_NS:-}" "$${TENANT_APP:-}"
 
 ## ── provider prerequisites (delegated to each substrate's own tooling) ────────
 # AEI does NOT own these substrates. Install each with its own operator/CLI, then
@@ -433,17 +467,19 @@ samples-delete: ## remove the sample run + k8s-job class
 # RBAC where a provider needs it — for each LITERAL provider name in PROVIDERS. It
 # does NOT preflight or install the upstream substrate (bring that with its own
 # tooling); a class can exist before its substrate does. Named classes: k8s-job
-# → k8s-job, agent-sandbox → isolated, agent-substrate → durable.
+# → k8s-job, agent-sandbox → isolated, agent-substrate → durable. A class lists no
+# tenants of its own, so it refuses every run until `make allow-tenant` (or an
+# admin's edit) says which namespaces and apps may use it.
 .PHONY: providers
 providers: check-cluster ## wire default AgentProviderClasses for PROVIDERS=<name,…> (literal provider names)
 	@for p in $$(echo "$(PROVIDERS)" | tr ',' ' '); do \
 		echo "wiring provider class for '$$p'"; \
 		case "$$p" in \
-			k8s-job) $(KUBECTL) apply -f $(SAMPLES)/agentproviderclass-k8s-job.yaml || exit 1;; \
+			k8s-job) $(INSTALL_K8S_JOB) || exit 1;; \
 			agent-sandbox) $(KUBECTL) apply -f controller/config/rbac/agent-sandbox.yaml || exit 1; \
 				$(APPLY_ISOLATED_CLASS) || exit 1;; \
 			agent-substrate) $(KUBECTL) apply -f controller/config/rbac/agent-substrate.yaml || exit 1; \
-				$(KUBECTL) apply -f $(SAMPLES)/agentproviderclass-agent-substrate.yaml || exit 1; \
+				$(CLASS_APPLY) durable $(SAMPLES)/agentproviderclass-agent-substrate.yaml || exit 1; \
 				$(MAKE) durable-class-hints KIND_CLUSTER=$(KIND_CLUSTER);; \
 			"") ;; \
 			*) echo "  unknown provider '$$p' (known: k8s-job, agent-sandbox, agent-substrate)"; exit 1;; \
@@ -522,7 +558,7 @@ agent-substrate-enable: require-kind ## make durable ready: RBAC, namespace, reg
 		echo "Install the substrate first: make install-agent-substrate KIND_CLUSTER=$(KIND_CLUSTER)"; \
 		exit 1; }
 	$(KUBECTL) apply -f controller/config/rbac/agent-substrate.yaml
-	$(KUBECTL) apply -f $(SAMPLES)/agentproviderclass-agent-substrate.yaml
+	$(CLASS_APPLY) durable $(SAMPLES)/agentproviderclass-agent-substrate.yaml
 	@# AEI materializes the actor's ActorTemplate + WorkerPool in the class's
 	@# templateNamespace (default aei-actors) but does not create that namespace itself
 	@# (it is the admin's placement namespace for durable actor pods), so ensure it here.
@@ -593,7 +629,8 @@ durable-class-hints: ## warn if the durable class lacks snapshotLocation/ateomIm
 agent-sandbox-smoke: agent-sandbox-enable ## dispatch against the isolated class and verify the provider creates a Sandbox
 	@$(KUBECTL) -n $(SANDBOX_NS) delete sandboxes.agents.x-k8s.io -l app.kubernetes.io/managed-by=aei --ignore-not-found >/dev/null 2>&1 || true
 	@$(KUBECTL) -n $(SAMPLE_NS) delete agentrun $(SANDBOX_RUN) --ignore-not-found >/dev/null 2>&1 || true
-	$(KUBECTL) apply -f $(SAMPLES)/agentrun-agent-sandbox.yaml
+	@$(ALLOW_TENANT) isolated $(SAMPLE_NS)
+	$(KUBECTL) -n $(SAMPLE_NS) apply -f $(SAMPLES)/agentrun-agent-sandbox.yaml
 	@echo "waiting for the agent-sandbox provider to create a Sandbox (dispatch proof)..."
 	@for i in $$(seq 1 45); do \
 		if [ -n "$$($(KUBECTL) -n $(SANDBOX_NS) get sandboxes.agents.x-k8s.io -l app.kubernetes.io/managed-by=aei -o name 2>/dev/null)" ]; then \
@@ -616,7 +653,8 @@ agent-sandbox-smoke: agent-sandbox-enable ## dispatch against the isolated class
 .PHONY: agent-substrate-smoke
 agent-substrate-smoke: agent-substrate-enable ## dispatch against the durable class and verify the router accepts it (needs full ate)
 	@$(KUBECTL) -n $(SAMPLE_NS) delete agentrun $(SUBSTRATE_RUN) --ignore-not-found >/dev/null 2>&1 || true
-	$(KUBECTL) apply -f $(SAMPLES)/agentrun-agent-substrate.yaml
+	@$(ALLOW_TENANT) durable $(SAMPLE_NS)
+	$(KUBECTL) -n $(SAMPLE_NS) apply -f $(SAMPLES)/agentrun-agent-substrate.yaml
 	@echo "checking the agent-substrate dispatch is accepted (run stays Running, not Failed)..."
 	@ok=; for i in $$(seq 1 10); do \
 		phase=$$($(KUBECTL) -n $(SAMPLE_NS) get agentrun $(SUBSTRATE_RUN) -o jsonpath='{.status.phase}' 2>/dev/null); \

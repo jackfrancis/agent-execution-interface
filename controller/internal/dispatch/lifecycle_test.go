@@ -76,6 +76,7 @@ func newLifecycleServer(t *testing.T, provider string, caps ...string) *httptest
 		Spec: aeiv1.AgentProviderClassSpec{
 			Provider:       provider,
 			Capabilities:   caps,
+			Tenants:        []aeiv1.ClassTenant{{Namespace: "team", App: "pyfer"}},
 			IdentityGrants: []aeiv1.IdentityGrant{{Namespace: "team", App: "pyfer", Audiences: []string{"pyfer-agent"}, Subjects: []string{""}}},
 		},
 	}

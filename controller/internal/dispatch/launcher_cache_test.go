@@ -45,6 +45,12 @@ func (l *recordLauncher) Launch(_ context.Context, spec aei.RunSpec, _ aei.Crede
 	return aei.Handle{Provider: l.provider, Ref: spec.ID}, nil
 }
 
+// Placement reports the namespace and ServiceAccount it was built with, as a
+// pod-shaped provider does.
+func (l *recordLauncher) Placement(aei.RunSpec) aei.Placement {
+	return aei.Placement{Namespace: l.params["namespace"], ServiceAccount: l.params["serviceAccount"], Known: true}
+}
+
 var (
 	recordBuilds   atomic.Int64
 	recordLaunches = make(chan launchRecord, 1024)
@@ -101,6 +107,10 @@ func recordClass(uid string) *aeiv1.AgentProviderClass {
 				"endpoint":       "https://router.agents.svc",
 				"caBundle":       "trusted-ca",
 			},
+			// Open to every tenant, and opted in to the ServiceAccounts these tests
+			// switch between, so the class policy admits each edit under test.
+			Tenants:   []aeiv1.ClassTenant{{Namespace: "*", App: "*"}},
+			Placement: aeiv1.ClassPlacement{ServiceAccounts: []string{"agent-runner", "restricted", "recreated-sa"}},
 			IdentityGrants: []aeiv1.IdentityGrant{{
 				Namespace: "team", App: "pyfer", Audiences: []string{"pyfer-agent"}, Subjects: []string{""},
 			}},
@@ -491,8 +501,10 @@ func TestDispatchAcceptedRunRechecksClassAtStart(t *testing.T) {
 				if err := c.Get(ctx, key, obj, opts...); err != nil {
 					return err
 				}
-				// The admin revokes the grant right after the run is accepted.
-				if cl, ok := obj.(*aeiv1.AgentProviderClass); ok && gets.Add(1) == 1 {
+				// The admin revokes the grant right after the run is accepted: the
+				// first two reads are the checks before acceptance (the placement
+				// lease, then the recheck once the provider has answered).
+				if cl, ok := obj.(*aeiv1.AgentProviderClass); ok && gets.Add(1) == 2 {
 					edited := cl.DeepCopy()
 					edited.Spec.IdentityGrants = nil
 					return c.Update(ctx, edited)
@@ -530,10 +542,11 @@ func TestDispatchAcceptedRunRechecksClassAtStart(t *testing.T) {
 	}
 }
 
-// A request is denied (403 for identity, 422 for isolation) only over a class the
-// API server confirms. When the informer cache still holds a copy that denies an
-// authorized request (a grant already added, an isolation setting already
-// fixed), or the API server cannot be read, the caller gets the retryable 503
+// A request is denied (403 for class use, identity or placement, 422 for
+// isolation) only over a class the API server confirms. When the informer cache
+// still holds a copy that denies an authorized request (a tenant or grant already
+// added, a placement or isolation setting already fixed), or the API server cannot
+// be read, the caller gets the retryable 503
 // and nothing starts; once the API server has the same denying class, the denial
 // stands.
 func TestDispatchConfirmsCachedDenial(t *testing.T) {
@@ -543,6 +556,8 @@ func TestDispatchConfirmsCachedDenial(t *testing.T) {
 		edit func(*aeiv1.AgentProviderClass)
 	}{
 		{"identity not granted", http.StatusForbidden, func(c *aeiv1.AgentProviderClass) { c.Spec.IdentityGrants = nil }},
+		{"tenant not listed", http.StatusForbidden, func(c *aeiv1.AgentProviderClass) { c.Spec.Tenants = nil }},
+		{"placement protected", http.StatusForbidden, func(c *aeiv1.AgentProviderClass) { c.Spec.Parameters["namespace"] = "kube-system" }},
 		{"isolation not offered", http.StatusUnprocessableEntity, func(c *aeiv1.AgentProviderClass) {
 			c.Spec.DefaultIsolationClass, c.Spec.Capabilities = "gvisor", []string{"ISOLATION:kata"}
 		}},
@@ -581,6 +596,9 @@ func TestDispatchConfirmsCachedDenial(t *testing.T) {
 type leasedLauncher struct {
 	closed, launched, usedAfterClose atomic.Bool
 }
+
+// Placement: this stand-in creates no workload on a cluster.
+func (*leasedLauncher) Placement(aei.RunSpec) aei.Placement { return aei.Placement{OffCluster: true} }
 
 func (l *leasedLauncher) Close() error { l.closed.Store(true); return nil }
 func (l *leasedLauncher) Launch(_ context.Context, s aei.RunSpec, _ aei.Credential) (aei.Handle, error) {
