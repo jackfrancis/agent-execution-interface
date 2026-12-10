@@ -46,6 +46,12 @@ func (l *recordingLauncher) Launch(_ context.Context, spec aei.RunSpec, _ aei.Cr
 	return aei.Handle{Provider: l.provider, Ref: spec.ID}, nil
 }
 
+// Placement reports the namespace and ServiceAccount it was built with, as a
+// pod-shaped provider does.
+func (l *recordingLauncher) Placement(aei.RunSpec) aei.Placement {
+	return aei.Placement{Namespace: l.params["namespace"], ServiceAccount: l.params["serviceAccount"], Known: true}
+}
+
 func (l *recordingLauncher) Warm(_ context.Context, spec aei.RunSpec) error {
 	l.out <- classLaunch{provider: l.provider, params: l.params, run: spec.App}
 	return nil
@@ -1018,6 +1024,9 @@ func TestAgentRunCancelWhileLauncherRetires(t *testing.T) {
 type leasedLauncher struct {
 	closed, launched, usedAfterClose atomic.Bool
 }
+
+// Placement: this stand-in creates no workload on a cluster.
+func (*leasedLauncher) Placement(aei.RunSpec) aei.Placement { return aei.Placement{OffCluster: true} }
 
 func (l *leasedLauncher) Close() error { l.closed.Store(true); return nil }
 func (l *leasedLauncher) Launch(_ context.Context, s aei.RunSpec, _ aei.Credential) (aei.Handle, error) {

@@ -282,3 +282,57 @@ func TestAgentRunClassPolicyEndToEnd(t *testing.T) {
 		}
 	}
 }
+
+// evictingPlacer retires its own launcher from cache while it reports a
+// placement, and records whether it was closed under that call.
+type evictingPlacer struct {
+	cache                      *launchercache.Cache
+	closed, closedWhilePlacing atomic.Bool
+}
+
+func (*evictingPlacer) Launch(_ context.Context, s aei.RunSpec, _ aei.Credential) (aei.Handle, error) {
+	return aei.Handle{Provider: "envtest-stub", Ref: s.ID}, nil
+}
+func (l *evictingPlacer) Close() error { l.closed.Store(true); return nil }
+func (l *evictingPlacer) Placement(aei.RunSpec) aei.Placement {
+	l.cache.Evict("placer-class-uid") // the class is deleted mid-check
+	time.Sleep(50 * time.Millisecond) // give an eager Close the chance to run
+	l.closedWhilePlacing.Store(l.closed.Load())
+	return aei.Placement{Namespace: "aei-jobs", Known: true}
+}
+
+// The provider reports an AgentRun's placement under a lease: a launcher retired
+// while it does is not closed under that call, and is closed once the check lets
+// go of it.
+func TestAgentRunHoldsLauncherThroughPlacement(t *testing.T) {
+	scheme := runtime.NewScheme()
+	if err := aeiv1.AddToScheme(scheme); err != nil {
+		t.Fatal(err)
+	}
+	class := &aeiv1.AgentProviderClass{
+		ObjectMeta: metav1.ObjectMeta{Name: "placer-class", UID: "placer-class-uid"},
+		Spec:       aeiv1.AgentProviderClassSpec{Provider: "envtest-stub", Tenants: []aeiv1.ClassTenant{{Namespace: "default"}}},
+	}
+	run := &aeiv1.AgentRun{
+		ObjectMeta: metav1.ObjectMeta{Name: "placer-run", Namespace: "default", UID: "placer-run-uid"},
+		Spec:       aeiv1.AgentRunSpec{ProviderClassName: class.Name, Image: "tenant/image:1", TimeoutSeconds: 30},
+	}
+	c := fake.NewClientBuilder().WithScheme(scheme).WithStatusSubresource(&aeiv1.AgentRun{}).WithObjects(class, run).Build()
+	l := &evictingPlacer{}
+	l.cache = launchercache.New(func(*aeiv1.AgentProviderClass) (aei.Launcher, error) { return l, nil })
+	r := &AgentRunReconciler{
+		Client: c, Scheme: scheme, Plane: control.New(control.Config{Secret: []byte("test-key")}),
+		inflight: map[types.UID]bool{}, Launchers: l.cache,
+	}
+	_, _ = r.Reconcile(context.Background(), ctrl.Request{NamespacedName: types.NamespacedName{Name: run.Name, Namespace: run.Namespace}})
+	if l.closedWhilePlacing.Load() {
+		t.Fatal("the launcher was closed while the provider reported its placement")
+	}
+	deadline := time.Now().Add(5 * time.Second)
+	for !l.closed.Load() {
+		if time.Now().After(deadline) {
+			t.Fatal("the retired launcher was never closed")
+		}
+		time.Sleep(5 * time.Millisecond)
+	}
+}

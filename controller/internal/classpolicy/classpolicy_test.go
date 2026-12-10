@@ -37,6 +37,10 @@ func (plain) Launch(context.Context, aei.RunSpec, aei.Credential) (aei.Handle, e
 	return aei.Handle{}, nil
 }
 
+// offCluster is a provider that runs nothing on the cluster, so only its
+// placement parameters as written are checked.
+var offCluster = placer{func(aei.RunSpec) aei.Placement { return aei.Placement{OffCluster: true} }}
+
 func setManagerNamespace(t *testing.T, ns string) {
 	t.Helper()
 	prev := managerNamespace
@@ -101,7 +105,7 @@ func TestCheckPlacementRefusesProtectedNamespaces(t *testing.T) {
 		for _, param := range []string{"namespace", "templateNamespace"} {
 			c := class()
 			c.Spec.Parameters = map[string]string{param: ns}
-			err := CheckPlacement(c, plain{}, aei.RunSpec{})
+			err := CheckPlacement(c, offCluster, aei.RunSpec{})
 			if !errors.Is(err, ErrPlacementNotPermitted) {
 				t.Fatalf("%s=%s: err = %v, want ErrPlacementNotPermitted", param, ns, err)
 			}
@@ -109,7 +113,7 @@ func TestCheckPlacementRefusesProtectedNamespaces(t *testing.T) {
 				t.Fatalf("tenant error reveals placement: %q", got)
 			}
 			c.Spec.Placement.ProtectedNamespaces = []string{ns}
-			if err := CheckPlacement(c, plain{}, aei.RunSpec{}); err != nil {
+			if err := CheckPlacement(c, offCluster, aei.RunSpec{}); err != nil {
 				t.Fatalf("%s=%s with explicit opt-in: %v", param, ns, err)
 			}
 		}
@@ -118,7 +122,7 @@ func TestCheckPlacementRefusesProtectedNamespaces(t *testing.T) {
 	c := class()
 	c.Spec.Parameters = map[string]string{"namespace": "kube-system"}
 	c.Spec.Placement.ProtectedNamespaces = []string{"aei-system"}
-	if err := CheckPlacement(c, plain{}, aei.RunSpec{}); err == nil {
+	if err := CheckPlacement(c, offCluster, aei.RunSpec{}); err == nil {
 		t.Fatal("opting into aei-system allowed kube-system")
 	}
 }
@@ -144,6 +148,36 @@ func TestCheckPlacementUsesResolvedPlacement(t *testing.T) {
 	c.Spec.Placement.AllowUnverified = true
 	if err := CheckPlacement(c, plain{}, aei.RunSpec{App: "pyfer"}); err != nil {
 		t.Fatalf("templated namespace with allowUnverified: %v", err)
+	}
+}
+
+// A provider that does not report its placement may choose any namespace
+// internally, whatever its parameters say, so it needs the opt-in even with an
+// ordinary namespace parameter or none. One that reports it runs nothing on the
+// cluster does not. Neither waives the parameter checks.
+func TestCheckPlacementWithoutPlacerNeedsOptIn(t *testing.T) {
+	setManagerNamespace(t, "")
+	for _, params := range []map[string]string{nil, {"namespace": "aei-jobs"}} {
+		c := class()
+		c.Spec.Parameters = params
+		if err := CheckPlacement(c, plain{}, aei.RunSpec{}); !errors.Is(err, ErrPlacementNotPermitted) {
+			t.Fatalf("%v without a Placer: err = %v, want refusal", params, err)
+		}
+		if err := CheckPlacement(c, offCluster, aei.RunSpec{}); err != nil {
+			t.Fatalf("%v off cluster: %v", params, err)
+		}
+		c.Spec.Placement.AllowUnverified = true
+		if err := CheckPlacement(c, plain{}, aei.RunSpec{}); err != nil {
+			t.Fatalf("%v without a Placer, allowUnverified: %v", params, err)
+		}
+	}
+	for _, l := range []aei.Launcher{plain{}, offCluster} {
+		c := class()
+		c.Spec.Placement.AllowUnverified = true
+		c.Spec.Parameters = map[string]string{"namespace": "kube-system"}
+		if err := CheckPlacement(c, l, aei.RunSpec{}); !errors.Is(err, ErrPlacementNotPermitted) {
+			t.Fatalf("%T: a protected namespace parameter passed: %v", l, err)
+		}
 	}
 }
 
@@ -207,7 +241,7 @@ func TestPlacementFailsClosedWhenManagerNamespaceUnknown(t *testing.T) {
 	t.Cleanup(func() { managerNamespace = prev })
 	c := class()
 	c.Spec.Parameters = map[string]string{"namespace": "aei-jobs"}
-	if err := CheckPlacement(c, plain{}, aei.RunSpec{}); !errors.Is(err, ErrPlacementNotPermitted) {
+	if err := CheckPlacement(c, offCluster, aei.RunSpec{}); !errors.Is(err, ErrPlacementNotPermitted) {
 		t.Fatalf("err = %v, want refusal while the controller namespace is unknown", err)
 	}
 }
@@ -216,20 +250,20 @@ func TestCheckPlacementServiceAccounts(t *testing.T) {
 	setManagerNamespace(t, "")
 	c := class()
 	c.Spec.Parameters = map[string]string{"namespace": "aei-jobs"}
-	if err := CheckPlacement(c, plain{}, aei.RunSpec{}); err != nil {
+	if err := CheckPlacement(c, offCluster, aei.RunSpec{}); err != nil {
 		t.Fatalf("default ServiceAccount: %v", err)
 	}
 	c.Spec.Parameters["serviceAccount"] = "default"
-	if err := CheckPlacement(c, plain{}, aei.RunSpec{}); err != nil {
+	if err := CheckPlacement(c, offCluster, aei.RunSpec{}); err != nil {
 		t.Fatalf(`serviceAccount "default": %v`, err)
 	}
 	for _, sa := range []string{"aei-controller", "workload-identity"} {
 		c.Spec.Parameters["serviceAccount"] = sa
-		if err := CheckPlacement(c, plain{}, aei.RunSpec{}); !errors.Is(err, ErrPlacementNotPermitted) {
+		if err := CheckPlacement(c, offCluster, aei.RunSpec{}); !errors.Is(err, ErrPlacementNotPermitted) {
 			t.Fatalf("serviceAccount %q without opt-in: err = %v", sa, err)
 		}
 		c.Spec.Placement.ServiceAccounts = []string{sa}
-		if err := CheckPlacement(c, plain{}, aei.RunSpec{}); err != nil {
+		if err := CheckPlacement(c, offCluster, aei.RunSpec{}); err != nil {
 			t.Fatalf("serviceAccount %q listed: %v", sa, err)
 		}
 		c.Spec.Placement.ServiceAccounts = nil
@@ -248,15 +282,15 @@ func TestAdmitChecksUseBeforePlacement(t *testing.T) {
 	setManagerNamespace(t, "")
 	c := class()
 	c.Spec.Parameters = map[string]string{"namespace": "aei-system"}
-	if err := Admit(c, plain{}, "team", "pyfer", aei.RunSpec{}); !errors.Is(err, ErrClassNotPermitted) {
+	if err := Admit(c, offCluster, "team", "pyfer", aei.RunSpec{}); !errors.Is(err, ErrClassNotPermitted) {
 		t.Fatalf("ungranted: err = %v, want ErrClassNotPermitted", err)
 	}
 	c.Spec.Tenants = []aeiv1.ClassTenant{{Namespace: "team", App: "pyfer"}}
-	if err := Admit(c, plain{}, "team", "pyfer", aei.RunSpec{}); !errors.Is(err, ErrPlacementNotPermitted) {
+	if err := Admit(c, offCluster, "team", "pyfer", aei.RunSpec{}); !errors.Is(err, ErrPlacementNotPermitted) {
 		t.Fatalf("granted, protected placement: err = %v, want ErrPlacementNotPermitted", err)
 	}
 	c.Spec.Parameters["namespace"] = "aei-jobs"
-	if err := Admit(c, plain{}, "team", "pyfer", aei.RunSpec{}); err != nil {
+	if err := Admit(c, offCluster, "team", "pyfer", aei.RunSpec{}); err != nil {
 		t.Fatalf("granted, ordinary placement: %v", err)
 	}
 }

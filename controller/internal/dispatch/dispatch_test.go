@@ -33,6 +33,9 @@ import (
 // pushed run credential so the test can act as the runtime.
 type captureLauncher struct{ dispatched chan aei.Credential }
 
+// Placement: this stand-in creates no workload on a cluster.
+func (*captureLauncher) Placement(aei.RunSpec) aei.Placement { return aei.Placement{OffCluster: true} }
+
 func (c *captureLauncher) Launch(ctx context.Context, spec aei.RunSpec, cred aei.Credential) (aei.Handle, error) {
 	h, _ := c.Dispatch(ctx, spec, cred)
 	r, _ := c.Await(ctx, h)
@@ -56,6 +59,9 @@ type blockLauncher struct {
 	gate    chan struct{}
 	entered chan struct{}
 }
+
+// Placement: this stand-in creates no workload on a cluster.
+func (*blockLauncher) Placement(aei.RunSpec) aei.Placement { return aei.Placement{OffCluster: true} }
 
 func (b *blockLauncher) Launch(context.Context, aei.RunSpec, aei.Credential) (aei.Handle, error) {
 	return aei.Handle{}, nil

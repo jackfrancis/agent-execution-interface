@@ -111,21 +111,28 @@ func (r *AgentRunReconciler) Reconcile(ctx context.Context, req ctrl.Request) (c
 		}
 		return ctrl.Result{}, r.reject(ctx, &run, class, "ProviderBuildFailed", err)
 	}
-	if err := classpolicy.CheckPlacement(class, launcher, spec); err != nil {
-		ctrl.LoggerFrom(ctx).Error(err, "provider class placement refused", "namespace", run.Namespace)
-		return ctrl.Result{}, r.reject(ctx, &run, class, "PlacementNotPermitted", classpolicy.Tenant(err))
-	}
 	// Resolve the class again, from the API server, before dispatching: one
 	// deleted, recreated, edited or terminating since the checks above must not run
 	// with the settings it had then. Requeue, so the next reconcile admits the run
 	// against the class as it is now. The same check runs again when the run
 	// leaves the plane's queue to start; a change in between fails the run. That
 	// check also holds the launcher open until the run's last provider call.
-	if err := r.launcherCache().Recheck(ctx, r.classReader(), run.Spec.ProviderClassName, built); err != nil {
-		return ctrl.Result{}, err
-	}
 	startLease := func(ctx context.Context) (func(), error) {
 		return r.launcherCache().Lease(ctx, r.classReader(), run.Spec.ProviderClassName, built)
+	}
+	// This check is a short lease of its own: it holds the launcher open while the
+	// provider reports the run's placement below, so a concurrent retirement cannot
+	// close it under that call, and a refusal made under it is against the class
+	// the API server has just confirmed, so it fails the run for good.
+	release, err := startLease(ctx)
+	if err != nil {
+		return ctrl.Result{}, err
+	}
+	err = classpolicy.CheckPlacement(class, launcher, spec)
+	release()
+	if err != nil {
+		ctrl.LoggerFrom(ctx).Error(err, "provider class placement refused", "namespace", run.Namespace)
+		return ctrl.Result{}, r.fail(ctx, &run, "PlacementNotPermitted", classpolicy.Tenant(err))
 	}
 
 	run.Status.Phase = aeiv1.PhaseRunning

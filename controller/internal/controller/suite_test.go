@@ -29,6 +29,9 @@ import (
 // independent of any real substrate.
 type stubLauncher struct{}
 
+// Placement: this stand-in creates no workload on a cluster.
+func (stubLauncher) Placement(aei.RunSpec) aei.Placement { return aei.Placement{OffCluster: true} }
+
 func (stubLauncher) Launch(_ context.Context, spec aei.RunSpec, _ aei.Credential) (aei.Handle, error) {
 	return aei.Handle{Provider: "envtest-stub", Ref: spec.ID}, nil
 }

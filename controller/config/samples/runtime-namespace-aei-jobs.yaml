@@ -6,7 +6,10 @@
 # `make samples` CREATES it (never applies over it), so an existing namespace of the
 # same name is not adopted. The managed-by label marks it as the samples' own: only
 # a namespace carrying it gets the policies in runtime-namespace-aei-jobs-policies.yaml,
-# and only one carrying it is deleted by `make samples-delete`.
+# and only one carrying it is deleted by `make samples-delete`. An existing namespace
+# must also enforce the restricted level below, or `make samples` stops before it
+# installs the class. This file's name is the one hack/samplens checks: the policies
+# and the class's namespace parameter must name the same namespace.
 apiVersion: v1
 kind: Namespace
 metadata:

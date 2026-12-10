@@ -12,6 +12,7 @@ import (
 
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/runtime"
+	"k8s.io/apimachinery/pkg/types"
 	"sigs.k8s.io/controller-runtime/pkg/client/fake"
 
 	"github.com/jackfrancis/agent-execution-interface/aei"
@@ -204,5 +205,59 @@ func assertNotLaunched(t *testing.T, l *placingLauncher) {
 	time.Sleep(50 * time.Millisecond) // a submitted run would launch on its own goroutine
 	if n := l.launched.Load(); n != 0 {
 		t.Fatalf("refused dispatch launched %d runs", n)
+	}
+}
+
+// closingPlacer is a placer that retires its own launcher from cache while it
+// reports a placement, and records whether it was closed under that call.
+type closingPlacer struct {
+	cache                      *launchercache.Cache
+	uid                        string
+	closed, closedWhilePlacing atomic.Bool
+}
+
+func (*closingPlacer) Launch(_ context.Context, s aei.RunSpec, _ aei.Credential) (aei.Handle, error) {
+	return aei.Handle{Provider: "closing", Ref: s.ID}, nil
+}
+func (l *closingPlacer) Close() error { l.closed.Store(true); return nil }
+func (l *closingPlacer) Placement(aei.RunSpec) aei.Placement {
+	l.cache.Evict(types.UID(l.uid))   // the class is deleted mid-check
+	time.Sleep(50 * time.Millisecond) // give an eager Close the chance to run
+	l.closedWhilePlacing.Store(l.closed.Load())
+	return aei.Placement{Namespace: "agents", ServiceAccount: "agent-runner", Known: true}
+}
+
+// The provider reports a run's placement under a lease: a launcher retired while
+// it does (its class deleted or edited meanwhile) is not closed under that call,
+// and is closed once the check lets go of it.
+func TestDispatchHoldsLauncherThroughPlacement(t *testing.T) {
+	app := &aeiv1.AgentApp{
+		ObjectMeta: metav1.ObjectMeta{Name: "pyfer", Namespace: "team"},
+		Spec: aeiv1.AgentAppSpec{
+			ProviderClassName: "standard", Dispatchers: []string{"pyfer"},
+			Identity: aeiv1.AgentAppIdentity{Audience: "pyfer-agent"},
+		},
+	}
+	c := fake.NewClientBuilder().WithScheme(classScheme(t)).WithObjects(app, recordClass("uid-1")).Build()
+	l := &closingPlacer{uid: "uid-1"}
+	l.cache = launchercache.New(func(*aeiv1.AgentProviderClass) (aei.Launcher, error) { return l, nil })
+	plane := control.New(control.Config{Secret: []byte("k")})
+	h := NewHandler(plane, echoAuth{namespace: "team"}, c, WithLauncherCache(l.cache))
+	mux := http.NewServeMux()
+	plane.RegisterRoutes(mux)
+	h.RegisterRoutes(mux)
+	srv := httptest.NewServer(mux)
+	t.Cleanup(srv.Close)
+
+	dispatchOnce(t, srv)
+	if l.closedWhilePlacing.Load() {
+		t.Fatal("the launcher was closed while the provider reported its placement")
+	}
+	deadline := time.Now().Add(5 * time.Second)
+	for !l.closed.Load() {
+		if time.Now().After(deadline) {
+			t.Fatal("the retired launcher was never closed")
+		}
+		time.Sleep(5 * time.Millisecond)
 	}
 }

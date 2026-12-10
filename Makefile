@@ -119,11 +119,12 @@ ALLOW_TENANT  = KUBECTL="$(KUBECTL)" hack/allowtenant/allow.sh
 CLASS_APPLY   = KUBECTL="$(KUBECTL)" hack/classapply/apply.sh
 # The k8s-job sample's runtime namespace. It is created only if missing and then
 # managed only while it carries the samples' label, so an existing namespace of the
-# same name is never adopted or deleted (hack/samplens).
-SAMPLE_RUNTIME_NS = aei-jobs
+# same name is never adopted or deleted (hack/samplens). Its name comes from the
+# namespace manifest alone, and the policies and class must target the same one.
+SAMPLE_RUNTIME_NS_FILE = $(SAMPLES)/runtime-namespace-aei-jobs.yaml
 SAMPLE_NS_SCRIPT  = KUBECTL="$(KUBECTL)" hack/samplens/samplens.sh
-INSTALL_K8S_JOB   = $(SAMPLE_NS_SCRIPT) ensure $(SAMPLE_RUNTIME_NS) $(SAMPLES)/runtime-namespace-aei-jobs.yaml $(SAMPLES)/runtime-namespace-aei-jobs-policies.yaml \
-	&& $(CLASS_APPLY) k8s-job $(SAMPLES)/agentproviderclass-k8s-job.yaml
+INSTALL_K8S_JOB   = $(SAMPLE_NS_SCRIPT) ensure $(SAMPLE_RUNTIME_NS_FILE) $(SAMPLES)/runtime-namespace-aei-jobs-policies.yaml \
+	$(SAMPLES)/agentproviderclass-k8s-job.yaml && $(CLASS_APPLY) k8s-job $(SAMPLES)/agentproviderclass-k8s-job.yaml
 
 # The sample run the smoke test (re)creates.
 SAMPLE_NS     ?= default
@@ -441,7 +442,7 @@ k8s-job-smoke: smoke ## alias for smoke (the k8s-job round-trip to Succeeded)
 samples-delete: ## remove the sample run + k8s-job class, and the aei-jobs namespace if the samples created it
 	-$(KUBECTL) -n $(SAMPLE_NS) delete agentrun $(SAMPLE_RUN) --ignore-not-found
 	-$(KUBECTL) delete -f $(SAMPLES)/agentproviderclass-k8s-job.yaml --ignore-not-found
-	-@$(SAMPLE_NS_SCRIPT) delete $(SAMPLE_RUNTIME_NS)
+	-@$(SAMPLE_NS_SCRIPT) delete $(SAMPLE_RUNTIME_NS_FILE)
 
 # allow-tenant lets a namespace (and, with TENANT_APP, one AgentApp in it) use a
 # provider class. A class refuses every run from a namespace/app its spec.tenants

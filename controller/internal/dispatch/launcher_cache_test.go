@@ -45,6 +45,12 @@ func (l *recordLauncher) Launch(_ context.Context, spec aei.RunSpec, _ aei.Crede
 	return aei.Handle{Provider: l.provider, Ref: spec.ID}, nil
 }
 
+// Placement reports the namespace and ServiceAccount it was built with, as a
+// pod-shaped provider does.
+func (l *recordLauncher) Placement(aei.RunSpec) aei.Placement {
+	return aei.Placement{Namespace: l.params["namespace"], ServiceAccount: l.params["serviceAccount"], Known: true}
+}
+
 var (
 	recordBuilds   atomic.Int64
 	recordLaunches = make(chan launchRecord, 1024)
@@ -588,6 +594,9 @@ func TestDispatchConfirmsCachedDenial(t *testing.T) {
 type leasedLauncher struct {
 	closed, launched, usedAfterClose atomic.Bool
 }
+
+// Placement: this stand-in creates no workload on a cluster.
+func (*leasedLauncher) Placement(aei.RunSpec) aei.Placement { return aei.Placement{OffCluster: true} }
 
 func (l *leasedLauncher) Close() error { l.closed.Store(true); return nil }
 func (l *leasedLauncher) Launch(_ context.Context, s aei.RunSpec, _ aei.Credential) (aei.Handle, error) {

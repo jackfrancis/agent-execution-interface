@@ -31,6 +31,10 @@ any-language over the wire ([runtime-abi.md](runtime-abi.md), proven by the
 The dispatch boundary is the Go interface + registry in `aei`:
 
 - `aei.Launcher` (required `Launch`) + optional `AsyncLauncher` / `PullCredentialLauncher`;
+- `aei.Placer` reports where a run's workload would land (namespace and
+  ServiceAccount), or that the provider puts none on the cluster (`OffCluster`).
+  It is optional, but the controller refuses tenant runs on a class whose provider
+  lacks it unless the class sets `placement.allowUnverified`;
 - `aei.Register(name, Factory)` from a provider's `init()`, `aei.Build(name, cfg)` to construct it — the `database/sql` pattern;
 - the reference controller resolves an `AgentProviderClass` and calls
   `aei.Build(class.Spec.Provider, aei.Config{Params: class.Spec.Parameters})`, then

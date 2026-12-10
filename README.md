@@ -165,8 +165,13 @@ make public-key KUBECONFIG=/path/to/kubeconfig
     `make samples` creates with the `restricted` labels, a deny-ingress policy and
     the same egress rules. It creates the namespace only if it is missing and labels
     it `app.kubernetes.io/managed-by=aei-samples`; an existing `aei-jobs` without
-    that label is left unchanged and `make samples` stops, and `make samples-delete`
-    deletes the namespace only if it carries the label. AEI does not manage that
+    that label is left unchanged and `make samples` stops. `make samples` also stops
+    before installing the class if the namespace does not enforce the `restricted`
+    Pod Security level, or if the policies or the class target another namespace
+    (the name comes from the namespace manifest alone). `make samples-delete`
+    deletes the namespace only if it carries the label, and only if it is still the
+    namespace it checked (the delete is conditional on its UID and resourceVersion).
+    AEI does not manage that
     namespace (it is a literal, not an `{app}` template), so it does not keep those
     policies current; the sample does. AEI refuses to place a tenant run in
     `aei-system`, `kube-system`, `kube-public`, `kube-node-lease` or its own

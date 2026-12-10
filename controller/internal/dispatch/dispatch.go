@@ -247,16 +247,6 @@ func (h *Handler) dispatch(w http.ResponseWriter, r *http.Request) {
 		Identity:     requestedIdentity, // the app fixes the audience; the admin grant bounds it
 		Deadline:     control.DeadlineFromSeconds(req.TimeoutSeconds),
 	}
-	// Refuse a protected namespace or a named ServiceAccount the class has not
-	// explicitly opted into, as resolved for this app (an "{app}" template).
-	if err := classpolicy.CheckPlacement(class, launcher, spec); err != nil {
-		if h.denialStale(w, r, app.Spec.ProviderClassName, class) {
-			return
-		}
-		ctrl.LoggerFrom(r.Context()).WithName("dispatch").Error(err, "provider class placement refused", "namespace", caller.Namespace, "app", req.App)
-		http.Error(w, classpolicy.Tenant(err).Error(), http.StatusForbidden)
-		return
-	}
 	// Resolve the class again, from the API server, right before accepting the
 	// run: one deleted, recreated, edited or terminating since the checks above (a
 	// revoked grant, another namespace, endpoint or provider) must not be
@@ -265,17 +255,28 @@ func (h *Handler) dispatch(w http.ResponseWriter, r *http.Request) {
 	// accepted before a change but not yet started never starts with the old
 	// settings either; that check also holds the launcher open until the run's
 	// last provider call.
-	recheck := func(ctx context.Context) error {
-		return h.launchers.Recheck(ctx, h.classReader(), app.Spec.ProviderClassName, built)
-	}
 	startLease := func(ctx context.Context) (func(), error) {
 		return h.launchers.Lease(ctx, h.classReader(), app.Spec.ProviderClassName, built)
 	}
-	if err := recheck(r.Context()); err != nil {
+	// This check is a short lease of its own: it holds the launcher open while the
+	// provider reports the run's placement below, so a concurrent retirement cannot
+	// close it under that call, and a refusal made under it is against the class
+	// the API server has just confirmed.
+	release, err := startLease(r.Context())
+	if err != nil {
 		if timedOut(w, r) {
 			return
 		}
 		http.Error(w, launchercache.ErrClassChanged.Error(), http.StatusServiceUnavailable)
+		return
+	}
+	// Refuse a protected namespace or a named ServiceAccount the class has not
+	// explicitly opted into, as resolved for this app (an "{app}" template).
+	err = classpolicy.CheckPlacement(class, launcher, spec)
+	release()
+	if err != nil {
+		ctrl.LoggerFrom(r.Context()).WithName("dispatch").Error(err, "provider class placement refused", "namespace", caller.Namespace, "app", req.App)
+		http.Error(w, classpolicy.Tenant(err).Error(), http.StatusForbidden)
 		return
 	}
 	// The 202 and its run id must reach the caller, or the caller's retry launches

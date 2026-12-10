@@ -20,6 +20,9 @@ import (
 // the control plane but never put on the wire.
 type specCapture struct{ specs chan aei.RunSpec }
 
+// Placement: this stand-in creates no workload on a cluster.
+func (*specCapture) Placement(aei.RunSpec) aei.Placement { return aei.Placement{OffCluster: true} }
+
 func (s *specCapture) Launch(ctx context.Context, spec aei.RunSpec, cred aei.Credential) (aei.Handle, error) {
 	h, _ := s.Dispatch(ctx, spec, cred)
 	r, _ := s.Await(ctx, h)

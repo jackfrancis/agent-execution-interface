@@ -93,22 +93,19 @@ func AuthorizeUse(class *aeiv1.AgentProviderClass, namespace, app string) error 
 // this run (an "{app}" namespace template expanded for the run's app).
 //
 // A placement AEI cannot verify is refused unless spec.placement.allowUnverified
-// is set: a Placer that reports an unknown placement, or a templated namespace
-// parameter on a provider that does not report its placement at all.
+// is set: a Placer that reports an unknown placement, or any provider that does
+// not report its placement at all (it may choose a namespace internally, whatever
+// its parameters say). A Placer that reports it runs nothing on the cluster
+// (OffCluster) needs no opt-in.
 func CheckPlacement(class *aeiv1.AgentProviderClass, launcher aei.Launcher, spec aei.RunSpec) error {
 	if class == nil {
 		return fmt.Errorf("placement check requires a class")
 	}
 	allow := class.Spec.Placement
 	var namespaces, serviceAccounts []string
-	templated := ""
 	for _, p := range placementParams {
-		v := strings.TrimSpace(class.Spec.Parameters[p])
-		switch {
-		case v == "":
-		case strings.Contains(v, "{"):
-			templated = p
-		default:
+		// A templated value ("{app}") is checked as the provider resolves it.
+		if v := strings.TrimSpace(class.Spec.Parameters[p]); v != "" && !strings.Contains(v, "{") {
 			namespaces = append(namespaces, v)
 		}
 	}
@@ -117,8 +114,15 @@ func CheckPlacement(class *aeiv1.AgentProviderClass, launcher aei.Launcher, spec
 	}
 	placer, isPlacer := launcher.(aei.Placer)
 	switch {
-	case isPlacer:
+	case !isPlacer:
+		if !allow.AllowUnverified {
+			return &Refusal{ErrPlacementNotPermitted, fmt.Sprintf("class %q uses a provider that does not report where it places runs, and spec.placement.allowUnverified is not set", class.Name)}
+		}
+	default:
 		p := placer.Placement(spec)
+		if p.OffCluster {
+			break
+		}
 		if !p.Known || p.Namespace == "" {
 			if !allow.AllowUnverified {
 				return &Refusal{ErrPlacementNotPermitted, fmt.Sprintf("class %q uses a provider that cannot verify where it runs this run, and spec.placement.allowUnverified is not set", class.Name)}
@@ -129,8 +133,6 @@ func CheckPlacement(class *aeiv1.AgentProviderClass, launcher aei.Launcher, spec
 		if p.ServiceAccount != "" {
 			serviceAccounts = append(serviceAccounts, p.ServiceAccount)
 		}
-	case templated != "" && !allow.AllowUnverified:
-		return &Refusal{ErrPlacementNotPermitted, fmt.Sprintf("class %q has a templated %s parameter its provider cannot resolve per run, and spec.placement.allowUnverified is not set", class.Name, templated)}
 	}
 	for _, ns := range namespaces {
 		protected, err := IsProtectedNamespace(ns)

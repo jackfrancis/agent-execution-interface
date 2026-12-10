@@ -20,6 +20,9 @@ type fakeWarmer struct {
 	spec   aei.RunSpec
 }
 
+// Placement: this stand-in creates no workload on a cluster.
+func (*fakeWarmer) Placement(aei.RunSpec) aei.Placement { return aei.Placement{OffCluster: true} }
+
 func (f *fakeWarmer) Launch(context.Context, aei.RunSpec, aei.Credential) (aei.Handle, error) {
 	return aei.Handle{}, nil
 }

@@ -91,9 +91,11 @@ permitted; the controller log has the class and placement.
 A placement AEI cannot verify is refused too, unless the class sets
 `placement.allowUnverified: true`. That covers a provider that hands runs to
 workloads it does not create, such as agent-substrate's standing actors (ate
-chooses their workers' namespace and ServiceAccount), and a templated namespace
-parameter on a provider that cannot report how it resolves per run. The opt-in does
-not waive the checks on the class's parameters as written. The checks run against
+chooses their workers' namespace and ServiceAccount), and any provider that does
+not report where it places runs (`aei.Placer`): such a provider may choose a
+namespace internally whatever its parameters say. A provider that puts nothing on
+the cluster at all reports `Placement.OffCluster` and needs no opt-in. Neither the
+opt-in nor `OffCluster` waives the checks on the class's parameters as written. The checks run against
 the same class revision the run's launcher was built from: a class edited between
 the checks and the launch is resolved again rather than dispatched with its old
 settings.
@@ -105,7 +107,8 @@ TENANT_NS=<namespace> [TENANT_APP=<app>]`, or edit the class), then upgrade the
 controller. A class that places runs in `aei-system` (the old `k8s-job` sample did)
 must move them, or opt in with `placement.protectedNamespaces: [aei-system]`; one
 that names a `serviceAccount` must list it in `placement.serviceAccounts`; an
-agent-substrate class needs `placement.allowUnverified: true`. The controller must
+agent-substrate class, or one whose provider does not implement `aei.Placer`, needs
+`placement.allowUnverified: true`. The controller must
 know its own namespace: the stock Deployment sets `POD_NAMESPACE` from the pod's
 `metadata.namespace`, and a controller in a cluster that can find neither it nor its
 ServiceAccount's namespace file refuses to start. `make samples`, `make providers`
