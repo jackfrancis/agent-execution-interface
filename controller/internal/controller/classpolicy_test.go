@@ -56,7 +56,7 @@ func reconcileLifecycleRun(t *testing.T, class *aeiv1.AgentProviderClass, l *cou
 	r := &AgentRunReconciler{
 		Client: c, Scheme: scheme, Plane: control.New(control.Config{Secret: []byte("test-key")}),
 		inflight:  map[types.UID]bool{},
-		launchers: launchercache.New(func(*aeiv1.AgentProviderClass) (aei.Launcher, error) { return l, nil }),
+		Launchers: launchercache.New(func(*aeiv1.AgentProviderClass) (aei.Launcher, error) { return l, nil }),
 	}
 	key := types.NamespacedName{Name: run.Name, Namespace: run.Namespace}
 	if _, err := r.Reconcile(context.Background(), ctrl.Request{NamespacedName: key}); err != nil {

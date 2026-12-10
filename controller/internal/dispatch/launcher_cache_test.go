@@ -2,15 +2,18 @@ package dispatch
 
 import (
 	"context"
+	"encoding/json"
 	"fmt"
 	"maps"
 	"net/http"
 	"net/http/httptest"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
 
+	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/runtime"
 	"k8s.io/apimachinery/pkg/types"
@@ -21,6 +24,7 @@ import (
 	"github.com/jackfrancis/agent-execution-interface/aei"
 	"github.com/jackfrancis/agent-execution-interface/control"
 	aeiv1 "github.com/jackfrancis/agent-execution-interface/controller/api/v1alpha1"
+	"github.com/jackfrancis/agent-execution-interface/controller/internal/launchercache"
 )
 
 // launchRecord is what a recordLauncher was built from, reported when it launches.
@@ -112,6 +116,13 @@ func recordClass(uid string) *aeiv1.AgentProviderClass {
 // (recordClass), over a fake client the test edits, with funcs intercepting it.
 func recordServer(t *testing.T, funcs interceptor.Funcs) (*httptest.Server, client.Client) {
 	t.Helper()
+	return recordServerAPI(t, funcs, nil)
+}
+
+// recordServerAPI is recordServer with api as the handler's uncached reader
+// (nil: none, so the final checks read through the client).
+func recordServerAPI(t *testing.T, funcs interceptor.Funcs, api client.Reader) (*httptest.Server, client.Client) {
+	t.Helper()
 	drainLaunches()
 	scheme := runtime.NewScheme()
 	if err := aeiv1.AddToScheme(scheme); err != nil {
@@ -126,7 +137,11 @@ func recordServer(t *testing.T, funcs interceptor.Funcs) (*httptest.Server, clie
 	}
 	c := fake.NewClientBuilder().WithScheme(scheme).WithObjects(app, recordClass("uid-1")).WithInterceptorFuncs(funcs).Build()
 	plane := control.New(control.Config{Secret: []byte("k"), MaxQueued: 512})
-	h := NewHandler(plane, echoAuth{namespace: "team"}, c)
+	var opts []Option
+	if api != nil {
+		opts = append(opts, WithAPIReader(api))
+	}
+	h := NewHandler(plane, echoAuth{namespace: "team"}, c, opts...)
 	mux := http.NewServeMux()
 	plane.RegisterRoutes(mux)
 	h.RegisterRoutes(mux)
@@ -352,11 +367,23 @@ func TestConcurrentDispatchDuringClassEdits(t *testing.T) {
 	close(stop)
 	wg.Wait()
 
-	for range accepted.Load() {
-		got := nextLaunch(t)
-		if _, ok := valid.Load(got.params["namespace"]); !ok {
-			t.Fatalf("a run launched with namespace %q the class never had", got.params["namespace"])
+	// An accepted run whose class changed again before it left the queue fails its
+	// start check and launches nothing, so launches can be fewer than accepted runs.
+	launched := int64(0)
+	for {
+		select {
+		case got := <-recordLaunches:
+			launched++
+			if _, ok := valid.Load(got.params["namespace"]); !ok {
+				t.Fatalf("a run launched with namespace %q the class never had", got.params["namespace"])
+			}
+			continue
+		case <-time.After(500 * time.Millisecond):
 		}
+		break
+	}
+	if launched > accepted.Load() {
+		t.Fatalf("%d launches for %d accepted runs", launched, accepted.Load())
 	}
 	final := editClass(t, c, func(cl *aeiv1.AgentProviderClass) { cl.Spec.Parameters["namespace"] = "final" })
 	if code := dispatchOnce(t, srv); code != http.StatusAccepted {
@@ -364,5 +391,288 @@ func TestConcurrentDispatchDuringClassEdits(t *testing.T) {
 	}
 	if got := nextLaunch(t); got.params["namespace"] != final.Spec.Parameters["namespace"] {
 		t.Fatalf("dispatch after edits ran in namespace %q, want %q", got.params["namespace"], "final")
+	}
+}
+
+func classScheme(t *testing.T) *runtime.Scheme {
+	t.Helper()
+	s := runtime.NewScheme()
+	if err := aeiv1.AddToScheme(s); err != nil {
+		t.Fatal(err)
+	}
+	return s
+}
+
+func terminating(c *aeiv1.AgentProviderClass) *aeiv1.AgentProviderClass {
+	now := metav1.Now()
+	c.DeletionTimestamp, c.Finalizers = &now, []string{"example.com/hold"}
+	return c
+}
+
+// The final class check reads the API server, not the informer cache: while the
+// cache still holds the old class, a revocation, deletion, recreate or deletion in
+// progress the API server has already committed stops the dispatch.
+func TestDispatchFinalCheckReadsAPIServer(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		api  []client.Object
+	}{
+		{"grant revoked", []client.Object{func() *aeiv1.AgentProviderClass {
+			c := recordClass("uid-1")
+			c.Spec.IdentityGrants = nil
+			return c
+		}()}},
+		{"namespace edited", []client.Object{func() *aeiv1.AgentProviderClass {
+			c := recordClass("uid-1")
+			c.Spec.Parameters["namespace"] = "quarantine"
+			return c
+		}()}},
+		{"deleted", nil},
+		{"recreated", []client.Object{recordClass("uid-2")}},
+		{"terminating", []client.Object{terminating(recordClass("uid-1"))}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			api := fake.NewClientBuilder().WithScheme(classScheme(t)).WithObjects(tc.api...).Build()
+			srv, _ := recordServerAPI(t, interceptor.Funcs{}, api) // the client (cache) keeps the old class
+			if code := dispatchOnce(t, srv); code != http.StatusServiceUnavailable {
+				t.Fatalf("dispatch with a stale cache = %d, want 503", code)
+			}
+			noLaunch(t)
+		})
+	}
+
+	// The same class in both: the dispatch goes through.
+	api := fake.NewClientBuilder().WithScheme(classScheme(t)).WithObjects(recordClass("uid-1")).Build()
+	srv, _ := recordServerAPI(t, interceptor.Funcs{}, api)
+	if code := dispatchOnce(t, srv); code != http.StatusAccepted {
+		t.Fatalf("dispatch with an up-to-date cache = %d, want 202", code)
+	}
+	nextLaunch(t)
+}
+
+// Just after a same-name recreate the API server has the new class while the
+// cache still has the old one terminating: the dispatch confirms the cached miss
+// and runs on the new class rather than refusing it.
+func TestDispatchConfirmsCachedClassMiss(t *testing.T) {
+	recreated := recordClass("uid-2")
+	recreated.Spec.Parameters["namespace"] = "recreated"
+	api := fake.NewClientBuilder().WithScheme(classScheme(t)).WithObjects(recreated).Build()
+	srv, c := recordServerAPI(t, interceptor.Funcs{}, api)
+	editClass(t, c, func(cl *aeiv1.AgentProviderClass) { cl.Finalizers = []string{"example.com/hold"} })
+	if err := c.Delete(context.Background(), recordClass("uid-1")); err != nil { // the cache: old class terminating
+		t.Fatal(err)
+	}
+	if code := dispatchOnce(t, srv); code != http.StatusAccepted {
+		t.Fatalf("dispatch just after a recreate = %d, want 202", code)
+	}
+	if got := nextLaunch(t); got.params["namespace"] != "recreated" {
+		t.Fatalf("dispatch ran in namespace %q, want the recreated class's", got.params["namespace"])
+	}
+}
+
+// A class whose deletion is in progress (held by a finalizer, still readable with
+// its UID and spec) dispatches nothing.
+func TestDispatchTerminatingClassIsUnavailable(t *testing.T) {
+	srv, c := recordServer(t, interceptor.Funcs{})
+	editClass(t, c, func(cl *aeiv1.AgentProviderClass) { cl.Finalizers = []string{"example.com/hold"} })
+	if err := c.Delete(context.Background(), recordClass("uid-1")); err != nil {
+		t.Fatal(err)
+	}
+	if code := dispatchOnce(t, srv); code != http.StatusBadGateway {
+		t.Fatalf("dispatch on a terminating class = %d, want 502", code)
+	}
+	noLaunch(t)
+}
+
+// A run accepted before a class change but not yet started never starts with the
+// old settings: the class is checked again, from the API server, when the run
+// leaves the plane's queue, and the run fails without launching.
+func TestDispatchAcceptedRunRechecksClassAtStart(t *testing.T) {
+	var gets atomic.Int64
+	api := fake.NewClientBuilder().WithScheme(classScheme(t)).WithObjects(recordClass("uid-1")).
+		WithInterceptorFuncs(interceptor.Funcs{
+			Get: func(ctx context.Context, c client.WithWatch, key client.ObjectKey, obj client.Object, opts ...client.GetOption) error {
+				if err := c.Get(ctx, key, obj, opts...); err != nil {
+					return err
+				}
+				// The admin revokes the grant right after the run is accepted.
+				if cl, ok := obj.(*aeiv1.AgentProviderClass); ok && gets.Add(1) == 1 {
+					edited := cl.DeepCopy()
+					edited.Spec.IdentityGrants = nil
+					return c.Update(ctx, edited)
+				}
+				return nil
+			},
+		}).Build()
+	srv, _ := recordServerAPI(t, interceptor.Funcs{}, api)
+	resp := do(t, http.MethodPost, srv.URL+"/aei/v1alpha1/dispatch", "pyfer",
+		dispatchRequest{App: "pyfer", TaskRef: "item://1", TimeoutSeconds: 30})
+	var body struct{ RunID string }
+	err := json.NewDecoder(resp.Body).Decode(&body)
+	_ = resp.Body.Close()
+	if resp.StatusCode != http.StatusAccepted || err != nil {
+		t.Fatalf("dispatch = %d (%v), want 202", resp.StatusCode, err)
+	}
+	noLaunch(t)
+
+	deadline := time.Now().Add(5 * time.Second)
+	for {
+		resp := do(t, http.MethodGet, srv.URL+"/aei/v1alpha1/runs/"+body.RunID, "pyfer", nil)
+		var st struct{ Phase, Message string }
+		_ = json.NewDecoder(resp.Body).Decode(&st)
+		_ = resp.Body.Close()
+		if st.Phase == "Failed" {
+			if !strings.Contains(st.Message, "not started") || !strings.Contains(st.Message, "provider class changed") {
+				t.Fatalf("run message %q, want it not started because the class changed", st.Message)
+			}
+			return
+		}
+		if time.Now().After(deadline) {
+			t.Fatalf("run phase %q, want Failed", st.Phase)
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+}
+
+// A request is denied (403 for identity, 422 for isolation) only over a class the
+// API server confirms. When the informer cache still holds a copy that denies an
+// authorized request (a grant already added, an isolation setting already
+// fixed), or the API server cannot be read, the caller gets the retryable 503
+// and nothing starts; once the API server has the same denying class, the denial
+// stands.
+func TestDispatchConfirmsCachedDenial(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		code int
+		edit func(*aeiv1.AgentProviderClass)
+	}{
+		{"identity not granted", http.StatusForbidden, func(c *aeiv1.AgentProviderClass) { c.Spec.IdentityGrants = nil }},
+		{"isolation not offered", http.StatusUnprocessableEntity, func(c *aeiv1.AgentProviderClass) {
+			c.Spec.DefaultIsolationClass, c.Spec.Capabilities = "gvisor", []string{"ISOLATION:kata"}
+		}},
+	} {
+		denying := recordClass("uid-1")
+		tc.edit(denying)
+		for _, api := range []struct {
+			name    string
+			objects []client.Object
+			funcs   interceptor.Funcs
+			code    int
+		}{
+			{"api has the fix", []client.Object{recordClass("uid-1")}, interceptor.Funcs{}, http.StatusServiceUnavailable},
+			{"api unreadable", []client.Object{recordClass("uid-1")}, interceptor.Funcs{
+				Get: func(context.Context, client.WithWatch, client.ObjectKey, client.Object, ...client.GetOption) error {
+					return apierrors.NewServiceUnavailable("overloaded")
+				},
+			}, http.StatusServiceUnavailable},
+			{"api agrees", []client.Object{denying.DeepCopy()}, interceptor.Funcs{}, tc.code},
+		} {
+			t.Run(tc.name+"/"+api.name, func(t *testing.T) {
+				reader := fake.NewClientBuilder().WithScheme(classScheme(t)).WithObjects(api.objects...).
+					WithInterceptorFuncs(api.funcs).Build()
+				srv, c := recordServerAPI(t, interceptor.Funcs{}, reader)
+				editClass(t, c, tc.edit)
+				if code := dispatchOnce(t, srv); code != api.code {
+					t.Fatalf("dispatch = %d, want %d", code, api.code)
+				}
+				noLaunch(t)
+			})
+		}
+	}
+}
+
+// leasedLauncher records whether the plane called Launch after it was closed.
+type leasedLauncher struct {
+	closed, launched, usedAfterClose atomic.Bool
+}
+
+func (l *leasedLauncher) Close() error { l.closed.Store(true); return nil }
+func (l *leasedLauncher) Launch(_ context.Context, s aei.RunSpec, _ aei.Credential) (aei.Handle, error) {
+	if l.closed.Load() {
+		l.usedAfterClose.Store(true)
+	}
+	l.launched.Store(true)
+	return aei.Handle{Provider: "leased", Ref: s.ID}, nil
+}
+
+// heldMint is a credential authority whose Mint waits for release.
+type heldMint struct{ entered, release chan struct{} }
+
+func (m *heldMint) Mint(control.Claims) (string, error) {
+	close(m.entered)
+	<-m.release
+	return "token", nil
+}
+func (*heldMint) Verify(string) (control.Claims, bool) { return control.Claims{}, false }
+
+// A launcher retired after a run's start check passed (the class was edited
+// while the run's credential was minted) stays open until the run's provider
+// calls are done: the plane's Launch never reaches a closed launcher, and the
+// launcher is closed once the run lets go of it.
+func TestDispatchKeepsLauncherOpenThroughLaunch(t *testing.T) {
+	drainLaunches()
+	scheme := classScheme(t)
+	app := &aeiv1.AgentApp{
+		ObjectMeta: metav1.ObjectMeta{Name: "pyfer", Namespace: "team"},
+		Spec: aeiv1.AgentAppSpec{
+			ProviderClassName: "standard", Dispatchers: []string{"pyfer"},
+			Identity: aeiv1.AgentAppIdentity{Audience: "pyfer-agent"},
+		},
+	}
+	c := fake.NewClientBuilder().WithScheme(scheme).WithObjects(app, recordClass("uid-1")).Build()
+	built := make(chan *leasedLauncher, 4)
+	cache := launchercache.New(func(*aeiv1.AgentProviderClass) (aei.Launcher, error) {
+		l := &leasedLauncher{}
+		built <- l
+		return l, nil
+	})
+	mint := &heldMint{make(chan struct{}), make(chan struct{})}
+	unblock := sync.OnceFunc(func() { close(mint.release) })
+	defer unblock()
+	plane := control.New(control.Config{Authority: mint})
+	h := NewHandler(plane, echoAuth{namespace: "team"}, c, WithLauncherCache(cache))
+	mux := http.NewServeMux()
+	plane.RegisterRoutes(mux)
+	h.RegisterRoutes(mux)
+	srv := httptest.NewServer(mux)
+	t.Cleanup(srv.Close)
+
+	if code := dispatchOnce(t, srv); code != http.StatusAccepted {
+		t.Fatalf("dispatch = %d, want 202", code)
+	}
+	fp, ok := cache.Cached("standard")
+	if !ok {
+		t.Fatal("no launcher cached")
+	}
+	l := <-built // the run's launcher
+	select {
+	case <-mint.entered: // the start check has passed
+	case <-time.After(5 * time.Second):
+		t.Fatal("the run's credential was never minted")
+	}
+	ctx := context.Background()
+	edited := editClass(t, c, func(cl *aeiv1.AgentProviderClass) { cl.Spec.Parameters["namespace"] = "edited" })
+	_, efp, err := cache.Get(ctx, edited)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := cache.Recheck(ctx, c, "standard", efp); err != nil {
+		t.Fatal(err)
+	}
+	if got, _ := cache.Cached("standard"); got == fp {
+		t.Fatal("the edit did not retire the run's launcher")
+	}
+	time.Sleep(50 * time.Millisecond) // give an eager Close the chance to run
+	unblock()
+
+	deadline := time.Now().Add(5 * time.Second)
+	for !l.launched.Load() || !l.closed.Load() {
+		if time.Now().After(deadline) {
+			t.Fatalf("launched=%v closed=%v; want the run launched, then its launcher closed", l.launched.Load(), l.closed.Load())
+		}
+		time.Sleep(5 * time.Millisecond)
+	}
+	if l.usedAfterClose.Load() {
+		t.Fatal("the plane called Launch on a launcher the cache had already closed")
 	}
 }
