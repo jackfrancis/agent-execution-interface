@@ -40,14 +40,42 @@ current-context: ` + current + "\n"
 	return path
 }
 
-func makeDryRun(t *testing.T, args ...string) (string, error) {
+// inherited are the caller's variables that would change what these makes select
+// or run: cluster selectors, a kubectl override, the preflight switch, the
+// providers to wire, and an outer make's flags.
+var inherited = []string{"KUBECONFIG", "KUBE_CONTEXT", "KIND_CLUSTER", "KUBECTL", "KUBECTL_BIN",
+	"PREFLIGHT", "PROVIDERS", "MAKEFLAGS", "MFLAGS", "MAKELEVEL", "GNUMAKEFLAGS", "MAKEFILES"}
+
+// isolated runs cmd in the repository with the caller's environment minus
+// inherited, plus extra, so a test sees only the selection it sets itself.
+func isolated(cmd *exec.Cmd, extra ...string) *exec.Cmd {
+	cmd.Dir = repo
+	for _, kv := range os.Environ() {
+		name, _, _ := strings.Cut(kv, "=")
+		drop := false
+		for _, v := range inherited {
+			drop = drop || name == v
+		}
+		if !drop {
+			cmd.Env = append(cmd.Env, kv)
+		}
+	}
+	cmd.Env = append(cmd.Env, extra...)
+	return cmd
+}
+
+func needKubectl(t *testing.T) {
 	t.Helper()
 	if _, err := exec.LookPath("kubectl"); err != nil {
 		t.Skip("kubectl not on PATH: the Makefile reads the kubeconfig's context with it")
 	}
-	cmd := exec.Command("make", append([]string{"-n", "--no-print-directory"}, args...)...)
-	cmd.Dir = repo
-	out, err := cmd.CombinedOutput()
+}
+
+// makeDryRun runs make -n with args, in an isolated environment plus env.
+func makeDryRun(t *testing.T, env []string, args ...string) (string, error) {
+	t.Helper()
+	needKubectl(t)
+	out, err := isolated(exec.Command("make", append([]string{"-n", "--no-print-directory"}, args...)...), env...).CombinedOutput()
 	return string(out), err
 }
 
@@ -55,9 +83,9 @@ func makeDryRun(t *testing.T, args ...string) (string, error) {
 // checker prints, runs it through make, and checks the helper would get kubectl
 // aimed at the checked kubeconfig and context, each as one argument.
 func TestEmittedGrantRunsOnTheCheckedCluster(t *testing.T) {
+	needKubectl(t)
 	kc := kubeconfig(t, "other")
-	check := exec.Command("go", "-C", "controller", "run", "./cmd/aei-preflight", "-kubeconfig", kc, "-context", "admin")
-	check.Dir = repo
+	check := isolated(exec.Command("go", "-C", "controller", "run", "./cmd/aei-preflight", "-kubeconfig", kc, "-context", "admin"))
 	check.Stdin = strings.NewReader(`{"kind":"List","items":[` +
 		`{"kind":"AgentProviderClass","metadata":{"name":"isolated"},"spec":{"provider":"agent-sandbox","parameters":{"namespace":"{app}-runtime"}}},` +
 		`{"kind":"AgentApp","metadata":{"namespace":"gofer","name":"gofer"},"spec":{"providerClassName":"isolated"}}]}`)
@@ -66,9 +94,7 @@ func TestEmittedGrantRunsOnTheCheckedCluster(t *testing.T) {
 	if emitted == "" {
 		t.Fatalf("no allow-tenant command in:\n%s", report)
 	}
-	cmd := exec.Command("sh", "-c", emitted+" -n --no-print-directory")
-	cmd.Dir = repo
-	out, err := cmd.CombinedOutput()
+	out, err := isolated(exec.Command("sh", "-c", emitted+" -n --no-print-directory")).CombinedOutput()
 	if err != nil {
 		t.Fatalf("%s: %v\n%s", emitted, err, out)
 	}
@@ -78,46 +104,98 @@ func TestEmittedGrantRunsOnTheCheckedCluster(t *testing.T) {
 	}
 }
 
-// TestDeployPinsOneContext: with a kubeconfig and no KUBE_CONTEXT, every kubectl
-// command of a deploy and its preflight uses the context that was current when
-// make started. (No PROVIDERS here: make -n still runs a recipe line holding
-// $(MAKE), and the providers recipe would then run its scripts.)
+// TestDeployPinsOneContext: with a kubeconfig and no usable KUBE_CONTEXT (unset, or
+// set empty on the command line or in the environment), every kubectl command of a
+// deploy and its preflight uses the context that was current when make started.
+// PROVIDERS is forced empty: make -n still runs a recipe line holding $(MAKE), and
+// the providers recipe would then run its scripts.
 func TestDeployPinsOneContext(t *testing.T) {
 	kc := kubeconfig(t, "admin")
-	out, err := makeDryRun(t, "deploy", "KUBECONFIG="+kc)
-	if err != nil {
-		t.Fatalf("make -n deploy: %v\n%s", err, out)
-	}
-	calls := regexp.MustCompile(`kubectl +--kubeconfig \S+( --context \S+)?`).FindAllString(out, -1)
-	if len(calls) < 5 {
-		t.Fatalf("found %d kubectl commands, want the deploy's:\n%s", len(calls), out)
-	}
-	for _, c := range calls {
-		if !strings.HasSuffix(strings.TrimRight(c, `"`), "--context admin") {
-			t.Errorf("unpinned kubectl command: %q", c)
+	for _, tc := range []struct {
+		name string
+		env  []string
+		args []string
+	}{
+		{"unset", nil, nil},
+		{"empty on the command line", nil, []string{"KUBE_CONTEXT="}},
+		{"empty in the environment", []string{"KUBE_CONTEXT="}, nil},
+	} {
+		out, err := makeDryRun(t, tc.env, append([]string{"deploy", "KUBECONFIG=" + kc, "PROVIDERS="}, tc.args...)...)
+		if err != nil {
+			t.Fatalf("%s: make -n deploy: %v\n%s", tc.name, err, out)
 		}
-	}
-	if !strings.Contains(out, `PREFLIGHT_CONTEXT="admin"`) {
-		t.Errorf("preflight is not given the pinned context:\n%s", out)
+		calls := regexp.MustCompile(`kubectl +--kubeconfig \S+( --context \S+)?`).FindAllString(out, -1)
+		if len(calls) < 5 {
+			t.Fatalf("%s: found %d kubectl commands, want the deploy's:\n%s", tc.name, len(calls), out)
+		}
+		for _, c := range calls {
+			if !strings.HasSuffix(strings.TrimRight(c, `"`), "--context admin") {
+				t.Errorf("%s: unpinned kubectl command: %q", tc.name, c)
+			}
+		}
+		if !strings.Contains(out, `PREFLIGHT_CONTEXT="admin"`) {
+			t.Errorf("%s: preflight is not given the pinned context:\n%s", tc.name, out)
+		}
 	}
 }
 
-// TestUnsafeSelectorsAreRefused: a context or kubeconfig path make would split is
-// refused before anything runs, and so is a kubeconfig with no current context.
+// TestUnsafeSelectorsAreRefused: a kubeconfig path, context, kind cluster or kubectl
+// binary outside the plain-value allowlist is refused before any shell sees it:
+// one written into a command (even from a kubeconfig file's own current context)
+// runs nothing. So is a kubeconfig with no current context, and a KUBECTL given
+// from outside, which would replace the selected cluster's flags.
 func TestUnsafeSelectorsAreRefused(t *testing.T) {
+	needKubectl(t)
+	dir := t.TempDir()
+	marker := func(name string) string { return filepath.Join(dir, name) }
 	kc := kubeconfig(t, "admin")
-	for _, args := range [][]string{
-		{"allow-tenant", "KUBECONFIG=" + kc, "KUBE_CONTEXT=prod admin", "CLASS=isolated", "TENANT_NS=gofer"},
-		{"allow-tenant", "KUBECONFIG=" + kc, `KUBE_CONTEXT=it's`, "CLASS=isolated", "TENANT_NS=gofer"},
+	evil := filepath.Join(dir, "evil.kubeconfig")
+	b, _ := os.ReadFile(kc)
+	cfg := strings.Replace(string(b), "current-context: admin", `current-context: "admin;touch `+marker("from-context")+`"`, 1)
+	if err := os.WriteFile(evil, []byte(cfg), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	for _, tc := range []struct {
+		args []string
+		env  []string
+		want string
+	}{
+		{[]string{"allow-tenant", "KUBECONFIG=" + kc, "KUBE_CONTEXT=prod admin"}, nil, "KUBE_CONTEXT must be a plain value"},
+		{[]string{"allow-tenant", "KUBECONFIG=" + kc, "KUBE_CONTEXT=it's"}, nil, "KUBE_CONTEXT must be a plain value"},
+		{[]string{"deploy", "KUBECONFIG=x';touch " + marker("from-path") + ";'"}, nil, "KUBECONFIG (as an absolute path) must be a plain value"},
+		{[]string{"deploy", "KUBECONFIG=" + evil}, nil, "KUBE_CONTEXT must be a plain value"},
+		{[]string{"smoke", "KIND_CLUSTER=dev;touch " + marker("from-kind")}, nil, "KIND_CLUSTER must be a plain value"},
+		{[]string{"smoke", "KIND_CLUSTER=dev", "KUBECTL_BIN=kubectl;touch " + marker("from-bin")}, nil, "KUBECTL_BIN must be a plain value"},
+		{[]string{"deploy", "KUBECONFIG=" + kc, "KUBECTL=kubectl"}, nil, "KUBECTL is set from the command line"},
+		{[]string{"smoke", "KIND_CLUSTER=dev"}, []string{"KUBECTL=kubectl"}, "KUBECTL is set from the environment"},
+		{[]string{"deploy", "KUBECONFIG=" + kubeconfig(t, `""`)}, nil, "could not read the current context"},
 	} {
-		out, err := makeDryRun(t, args...)
-		if err == nil || !strings.Contains(out, "must not contain whitespace or quotes") {
-			t.Errorf("%q: want a refusal, got err=%v\n%s", args, err, out)
+		out, err := makeDryRun(t, tc.env, append(tc.args, "CLASS=isolated", "TENANT_NS=gofer", "PROVIDERS=")...)
+		if err == nil || !strings.Contains(out, tc.want) {
+			t.Errorf("%q: want %q, got err=%v\n%s", tc.args, tc.want, err, out)
 		}
 	}
-	none := kubeconfig(t, `""`)
-	if out, err := makeDryRun(t, "deploy", "KUBECONFIG="+none); err == nil || !strings.Contains(out, "could not read the current context") {
-		t.Errorf("kubeconfig without a current context: want a refusal, got err=%v\n%s", err, out)
+	entries, _ := os.ReadDir(dir)
+	for _, e := range entries {
+		if strings.HasPrefix(e.Name(), "from-") {
+			t.Errorf("a refused selector ran a command: %s exists", e.Name())
+		}
+	}
+}
+
+// TestKubectlBinIsUsed: KUBECTL_BIN replaces only the executable (also for reading
+// the kubeconfig's context); the selected cluster's flags stay.
+func TestKubectlBinIsUsed(t *testing.T) {
+	needKubectl(t)
+	bin, _ := exec.LookPath("kubectl")
+	kc := kubeconfig(t, "admin")
+	out, err := makeDryRun(t, nil, "allow-tenant", "KUBECONFIG="+kc, "KUBECTL_BIN="+bin, "CLASS=isolated", "TENANT_NS=gofer")
+	if err != nil || !strings.Contains(out, `KUBECTL="`+bin+` --kubeconfig `+kc+` --context admin"`) {
+		t.Fatalf("err=%v\n%s", err, out)
+	}
+	// A binary that cannot read the file stops make rather than leave it unpinned.
+	if out, err := makeDryRun(t, nil, "allow-tenant", "KUBECONFIG="+kc, "KUBECTL_BIN=/nonexistent/kubectl"); err == nil || !strings.Contains(out, "could not read the current context") {
+		t.Errorf("want a refusal, got err=%v\n%s", err, out)
 	}
 }
 
@@ -125,9 +203,7 @@ func TestUnsafeSelectorsAreRefused(t *testing.T) {
 // context between make's start and a sub-make (as another terminal could) does not
 // move the sub-make: it inherits the context the outer make pinned.
 func TestSubMakeKeepsThePinnedContext(t *testing.T) {
-	if _, err := exec.LookPath("kubectl"); err != nil {
-		t.Skip("kubectl not on PATH")
-	}
+	needKubectl(t)
 	kc := kubeconfig(t, "admin")
 	extra := filepath.Join(t.TempDir(), "extra.mk")
 	mk := "pin-outer:\n" +
@@ -139,9 +215,7 @@ func TestSubMakeKeepsThePinnedContext(t *testing.T) {
 	if err := os.WriteFile(extra, []byte(mk), 0o644); err != nil {
 		t.Fatal(err)
 	}
-	cmd := exec.Command("make", "--no-print-directory", "-f", "Makefile", "-f", extra, "pin-outer", "KUBECONFIG="+kc, "EXTRA="+extra)
-	cmd.Dir = repo
-	out, err := cmd.CombinedOutput()
+	out, err := isolated(exec.Command("make", "--no-print-directory", "-f", "Makefile", "-f", extra, "pin-outer", "KUBECONFIG="+kc, "EXTRA="+extra)).CombinedOutput()
 	if err != nil {
 		t.Fatalf("make: %v\n%s", err, out)
 	}

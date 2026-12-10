@@ -233,16 +233,24 @@ func TestForeignGroupIsRejected(t *testing.T) {
 // The direct kubectl edit, shell-quoted, still works and is printed.
 func TestUnsafeSelectorPrintsNoMakeCommand(t *testing.T) {
 	sa := `{"kind":"AgentProviderClass","metadata":{"name":"isolated"},"spec":{"provider":"agent-sandbox","parameters":{"namespace":"{app}-runtime","serviceAccount":"runner"},"tenants":[{"namespace":"gofer","app":"gofer"}]}}`
-	for _, o := range []options{
-		{managerNS: "aei-system", kubeconfig: "/k/prod", context: "prod admin"},
-		{managerNS: "aei-system", kubeconfig: "/k/prod config", context: "admin"},
+	for _, tc := range []struct {
+		o    options
+		hint string
+	}{
+		{options{managerNS: "aei-system", kubeconfig: "/k/prod", context: "prod admin"}, "kubectl --kubeconfig /k/prod config rename-context 'prod admin' <plain-name>"},
+		{options{managerNS: "aei-system", kubeconfig: "/k/prod", context: "a;id"}, "config rename-context 'a;id' <plain-name>"},
+		{options{managerNS: "aei-system", kubeconfig: "/k/prod config", context: "admin"}, "move the kubeconfig file to a plain path"},
+		{options{managerNS: "aei-system", context: "$(id)"}, "kubectl config rename-context '$(id)' <plain-name>"},
 	} {
+		o := tc.o
 		out, _ := preflightOn(t, o, list(isolatedNoTenants, goferApp))
-		if strings.Contains(out, "make allow-tenant KUBE") || !strings.Contains(out, "config rename-context") || !strings.Contains(out, "TENANT_APP=gofer") {
-			t.Errorf("%+v: want rename guidance and no runnable make command:\n%s", o, out)
+		// No make command at all: one without the selection would act on make's
+		// default cluster.
+		if strings.Contains(out, "make allow-tenant") || !strings.Contains(out, tc.hint) || !strings.Contains(out, "re-run make preflight") {
+			t.Errorf("%+v: want %q, a re-run, and no make command:\n%s", o, tc.hint, out)
 		}
 		out, _ = preflightOn(t, o, list(sa, goferApp))
-		if want := "kubectl --kubeconfig " + shellQuote(o.kubeconfig) + " --context " + shellQuote(o.context) + " edit agentproviderclasses.agents.x-k8s.io isolated"; !strings.Contains(out, want) {
+		if want := o.kubectl() + " edit agentproviderclasses.agents.x-k8s.io isolated"; !strings.Contains(out, want) {
 			t.Errorf("%+v: missing %q:\n%s", o, want, out)
 		}
 	}

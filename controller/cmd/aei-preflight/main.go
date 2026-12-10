@@ -72,16 +72,38 @@ func (o options) makeArgs() string {
 	return "KUBECONFIG=<the checked cluster's kubeconfig>"
 }
 
-// makeSafe reports whether the cluster selection can ride a make command line: the
-// Makefile carries it inside KUBECTL, a string split on whitespace, so it refuses a
-// kubeconfig path or context holding whitespace or quotes.
+// makeSelector is what the Makefile accepts as a kubeconfig path, context or kind
+// cluster (SELECTOR_CHARS there): it writes them into shell commands, so it refuses
+// anything else before any shell sees it.
+var makeSelector = regexp.MustCompile(`^[A-Za-z0-9._:@/+=,-]*$`)
+
+// makeSafe reports whether the cluster selection can ride a make command line.
 func (o options) makeSafe() bool {
 	for _, s := range []string{o.kubeconfig, o.context, o.kindCluster} {
-		if strings.ContainsAny(s, " \t\n\r'\"") {
+		if !makeSelector.MatchString(s) {
 			return false
 		}
 	}
 	return true
+}
+
+// renameHint says how to give the checked cluster a selection make accepts.
+func (o options) renameHint() string {
+	var steps []string
+	if !makeSelector.MatchString(o.kubeconfig) {
+		steps = append(steps, "move the kubeconfig file to a plain path")
+	}
+	if !makeSelector.MatchString(o.context) {
+		kubectl := "kubectl"
+		if o.kubeconfig != "" {
+			kubectl += " --kubeconfig " + shellQuote(o.kubeconfig)
+		}
+		steps = append(steps, fmt.Sprintf("rename the context (%s config rename-context %s <plain-name>)", kubectl, shellQuote(o.context)))
+	}
+	if !makeSelector.MatchString(o.kindCluster) {
+		steps = append(steps, "use a kind cluster with a plain name")
+	}
+	return strings.Join(steps, " and ")
 }
 
 // kubectl is kubectl aimed at the checked cluster.
@@ -343,9 +365,9 @@ func fix(class *aeiv1.AgentProviderClass, u user, err error, o options) string {
 			who = u.namespace + "/" + u.app + " is"
 		}
 		if !o.makeSafe() {
-			// A make command naming this cluster would be refused (or, split, select
-			// another), so do not print one.
-			return fmt.Sprintf("If %s meant to use this class, grant it with make allow-tenant %s; but the checked cluster's kubeconfig path or context holds whitespace or quotes, which make targets refuse. Give it a plain name first (%s config rename-context <context> <plain-name>), then name that with KUBECONFIG/KUBE_CONTEXT. If not, correct or remove its providerClassName instead of granting it.", who, grant, o.kubectl())
+			// make refuses this cluster's selection, and a grant command without it
+			// would act on make's default cluster instead: print none.
+			return fmt.Sprintf("If %s meant to use this class, it needs a grant, but make targets cannot name the checked cluster as it is selected: %s, then re-run make preflight for a grant command aimed at it. If not, correct or remove its providerClassName instead of granting it.", who, o.renameHint())
 		}
 		return fmt.Sprintf("If %s meant to use this class: make allow-tenant %s %s. If not, correct or remove its providerClassName instead of granting it.", who, o.makeArgs(), grant)
 	case errors.Is(err, classpolicy.ErrPlacementNotPermitted):

@@ -98,26 +98,54 @@ KIND_CLUSTER  ?= $(if $(CURRENT_KIND_CLUSTER),$(CURRENT_KIND_CLUSTER),aei)
 # deploy's writes alike) uses that one context even if the file's current context
 # changes meanwhile.
 KUBECONFIG_GIVEN := $(filter command line,$(origin KUBECONFIG))
+# The kubeconfig path, the context, the kind cluster and the kubectl binary are
+# written into shell recipes and into KUBECTL, a string the recipes and the hack/
+# scripts split on whitespace. A context can come from a kubeconfig file's own
+# content. So each must be a plain value, checked here BEFORE any shell sees it:
+# letters, digits and . _ - : @ / + = , only (an EKS context ARN and a GKE context
+# name fit). SELECTOR_BAD,<value> is nonempty for anything else.
+SELECTOR_CHARS := a b c d e f g h i j k l m n o p q r s t u v w x y z A B C D E F G H I J K L M N O P Q R S T U V W X Y Z 0 1 2 3 4 5 6 7 8 9 . _ - : @ / + = ,
+SELECTOR_STRIP = $(if $(2),$(call SELECTOR_STRIP,$(subst $(firstword $(2)),,$(1)),$(wordlist 2,$(words $(2)),$(2))),$(1))
+SELECTOR_BAD   = $(or $(filter-out 0 1,$(words $(1))),$(call SELECTOR_STRIP,$(1),$(SELECTOR_CHARS)))
+SELECTOR_ERROR = must be a plain value (letters, digits and . _ - : @ / + = , only), because these targets write it into shell commands
+# KUBECTL is assembled here from KUBECTL_BIN (the kubectl executable, which may be
+# overridden) and the selected cluster's flags, which must not be: a KUBECTL given
+# from outside would replace the flags and act on a cluster no check verified.
+KUBECTL_BIN ?= kubectl
+ifneq ($(origin KUBECTL),undefined)
+$(error KUBECTL is set from the $(origin KUBECTL), which would replace the selected cluster's flags. Unset it; to use another kubectl executable, set KUBECTL_BIN=<path>, and select the cluster with KUBECONFIG, KUBE_CONTEXT or KIND_CLUSTER)
+endif
+ifneq ($(call SELECTOR_BAD,$(KUBECTL_BIN)),)
+$(error KUBECTL_BIN $(SELECTOR_ERROR))
+endif
+ifneq ($(call SELECTOR_BAD,$(KIND_CLUSTER)),)
+$(error KIND_CLUSTER $(SELECTOR_ERROR))
+endif
 ifneq ($(KUBECONFIG_GIVEN),)
-ifeq ($(origin KUBE_CONTEXT),undefined)
-KUBE_CONTEXT := $(shell kubectl --kubeconfig '$(abspath $(KUBECONFIG))' config current-context 2>/dev/null)
+ifneq ($(call SELECTOR_BAD,$(abspath $(KUBECONFIG))),)
+$(error KUBECONFIG (as an absolute path) $(SELECTOR_ERROR). Move the file to a plain path)
+endif
+endif
+# An empty KUBE_CONTEXT (given as KUBE_CONTEXT=, or exported empty) counts as not
+# given: it would otherwise drop --context, and kubectl would follow whatever
+# context is current when each command runs.
+ifeq ($(strip $(KUBE_CONTEXT)),)
+ifneq ($(KUBECONFIG_GIVEN),)
+override KUBE_CONTEXT := $(shell $(KUBECTL_BIN) --kubeconfig '$(abspath $(KUBECONFIG))' config current-context 2>/dev/null)
 ifeq ($(KUBE_CONTEXT),)
 $(error could not read the current context of KUBECONFIG=$(KUBECONFIG) (is it a kubeconfig file with a current context?). Name the context with KUBE_CONTEXT=<context>)
 endif
+else
+override KUBE_CONTEXT := kind-$(KIND_CLUSTER)
+endif
+endif
 export KUBE_CONTEXT
-endif
-endif
-KUBE_CONTEXT  ?= $(if $(KUBECONFIG_GIVEN),,kind-$(KIND_CLUSTER))
-# The kubeconfig path and context ride inside KUBECTL, a string the recipes and the
-# hack/ scripts split on whitespace, so one holding whitespace or quotes would
-# become several arguments (and select something else). Refuse those outright.
-SELECTOR_UNSAFE = $(or $(filter-out 0 1,$(words $(1))),$(findstring ',$(1)),$(findstring ",$(1)))
-ifneq ($(call SELECTOR_UNSAFE,$(KUBE_CONTEXT))$(if $(KUBECONFIG_GIVEN),$(call SELECTOR_UNSAFE,$(KUBECONFIG))),)
-$(error KUBECONFIG and KUBE_CONTEXT must not contain whitespace or quotes, which these targets cannot pass to kubectl intact. Rename the context (kubectl config rename-context) or move the file, then re-run)
+ifneq ($(call SELECTOR_BAD,$(KUBE_CONTEXT)),)
+$(error KUBE_CONTEXT $(SELECTOR_ERROR). Rename the context (kubectl config rename-context) and re-run)
 endif
 # Every kubectl command is pinned to that one cluster; check-cluster (a dep
 # of the install targets) validates it exists and echoes the resolved target.
-KUBECTL       ?= kubectl $(if $(KUBECONFIG_GIVEN),--kubeconfig $(abspath $(KUBECONFIG))) $(if $(KUBE_CONTEXT),--context $(KUBE_CONTEXT))
+KUBECTL       := $(KUBECTL_BIN) $(if $(KUBECONFIG_GIVEN),--kubeconfig $(abspath $(KUBECONFIG))) --context $(KUBE_CONTEXT)
 # How messages name the target, and the argument that selects it again.
 TARGET        = $(if $(KUBECONFIG_GIVEN),the cluster in $(KUBECONFIG),kind cluster '$(KIND_CLUSTER)')
 TARGET_ARG    = $(if $(KUBECONFIG_GIVEN),KUBECONFIG=$(KUBECONFIG),KIND_CLUSTER=$(KIND_CLUSTER))
@@ -279,15 +307,8 @@ require-kind:
 		echo "       KUBE_CONTEXT=$(KUBE_CONTEXT) points kubectl elsewhere. Nothing was checked or changed."; \
 		echo "       Drop KUBE_CONTEXT, or set it to kind-$(KIND_CLUSTER) (or pick the cluster with KIND_CLUSTER=<name>)."; \
 		exit 1; }
-	@# A KUBECTL given from outside replaces the command that carries that context (a
-	@# CI wrapper pinned to another kubeconfig, say), so where it points cannot be
-	@# verified: refuse it rather than check one cluster and change another. Its value
-	@# is not printed: it can carry a credential.
-	@[ "$(origin KUBECTL)" = file ] || { \
-		echo "ERROR: '$(MAKECMDGOALS)' includes a kind-only step, but KUBECTL is set from the $(origin KUBECTL),"; \
-		echo "       so the cluster it changes cannot be verified as kind cluster '$(KIND_CLUSTER)'."; \
-		echo "       Nothing was checked or changed. Unset KUBECTL for kind targets."; \
-		exit 1; }
+	@# (A KUBECTL given from outside never gets here: the Makefile refuses it at the
+	@# top, for every target.)
 
 # require-kind-cluster is require-kind for a step that writes to an EXISTING kind
 # cluster through kubectl: the cluster must be listed, and its context must talk to

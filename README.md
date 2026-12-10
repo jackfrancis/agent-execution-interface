@@ -68,9 +68,15 @@ make public-key KUBECONFIG=/path/to/kubeconfig
   current context is used unless `KUBE_CONTEXT=<name>` picks another. It is read
   once, when make starts, and used by every command of that run (a deploy's
   preflight and writes alike), so switching the file's context mid-run moves
-  nothing. A path or context holding whitespace or quotes is refused: rename it.
-- The kind-only targets refuse a `KUBE_CONTEXT` other than `kind-<KIND_CLUSTER>`
-  and a `KUBECTL` set from outside the Makefile. Those that change an existing kind
+  nothing. An empty `KUBE_CONTEXT=` counts as not given. The kubeconfig path, the
+  context, `KIND_CLUSTER` and `KUBECTL_BIN` must be plain values (letters, digits
+  and `. _ - : @ / + = ,`), checked before any shell sees them: rename or move
+  anything else.
+- `KUBECTL` cannot be set from outside the Makefile, since it would replace the
+  selected cluster's flags. To use another kubectl executable, set
+  `KUBECTL_BIN=<path>`.
+- The kind-only targets refuse a `KUBE_CONTEXT` other than `kind-<KIND_CLUSTER>`.
+  Those that change an existing kind
   cluster through kubectl (`load`, `install-gvisor`, `agent-substrate-enable`, …)
   also check that the context talks to the API server kind reports for it, and stop
   if the kind clusters cannot be listed.
