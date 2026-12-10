@@ -131,7 +131,7 @@ func TestCheckerJudgesTheFullInventory(t *testing.T) {
 			}
 		}
 	}
-	if r := preflight(t, cluster{crdOut: crdFound, invOut: inv}); !strings.Contains(r.calls, "get agentproviderclasses,agentapps,agentruns,namespaces -A -o json") {
+	if r := preflight(t, cluster{crdOut: crdFound, invOut: inv}); !strings.Contains(r.calls, "get agentproviderclasses.agents.x-k8s.io,agentapps.agents.x-k8s.io,agentruns.agents.x-k8s.io,namespaces -A -o json") {
 		t.Errorf("inventory read = %q", r.calls)
 	}
 }

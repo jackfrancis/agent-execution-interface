@@ -90,11 +90,25 @@ upgrading the controller, not after. The new controller warms an app's actor as
 soon as it starts, even with dispatch paused, and an actor's template is
 immutable: an actor warmed from the old digest cannot simply be moved to the new
 one afterwards. So, while dispatch is paused, rebuild the runtime on the new SDK,
-and point each durable AgentApp at the new digest together with a new, versioned
-actor (`{app}-v2`, say), as [hello-world.md](hello-world.md), "Changing an app
-image digest", describes. The old controller may warm that actor too, under its old
-naming; retire whatever it leaves once the upgrade is done. Resume dispatch only
-after step 8 shows both the new controller and the new runtime working.
+and switch each durable AgentApp to the new digest and to a new class with a
+versioned actor template together, as [hello-world.md](hello-world.md), "Changing
+an app image digest", describes. The new class needs its own tenant entry for the
+app and `placement.allowUnverified: true` (step 2).
+
+Version the class's existing actor template by adding a suffix, and keep every
+routing token it has: `{app}` becomes `{app}-v2`, and `{app}-{session}` becomes
+`{app}-{session}-v2`. Dropping `{session}` would put sessions that had actors of
+their own onto one shared actor and snapshot.
+
+Do not retire anything just because the old controller created it. An older
+controller that already scopes actor names by namespace computes the same name for
+the versioned template as the new one, so the actor it warms before the cutover
+can be the very actor serving after it. Retire an actor, its template or its
+snapshot path only once you have confirmed both that nothing routes to it (derive
+the name the upgraded controller routes each app to, as in hello-world.md,
+"Durable actor-name migration", or read it from the ate-api, and compare) and that
+its runs have drained. Resume dispatch only after step 8 shows both the new
+controller and the new runtime working.
 
 ## 5. Check run requirements
 

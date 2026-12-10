@@ -44,7 +44,7 @@ func main() {
 	var o options
 	flag.StringVar(&o.managerNS, "manager-namespace", "aei-system", "the namespace the controller runs in (protected like aei-system)")
 	flag.StringVar(&o.kubeconfig, "kubeconfig", "", "the kubeconfig file of the checked cluster, for the fixes this prints")
-	flag.StringVar(&o.context, "context", "", "the context within -kubeconfig, for the fixes this prints")
+	flag.StringVar(&o.context, "context", "", "the context within -kubeconfig (or, alone, of the default kubeconfig), for the fixes this prints")
 	flag.StringVar(&o.kindCluster, "kind-cluster", "", "the kind cluster checked, for the fixes this prints (instead of -kubeconfig)")
 	flag.Parse()
 	os.Exit(run(os.Stdin, os.Stdout, o))
@@ -64,6 +64,8 @@ func (o options) makeArgs() string {
 			s += " KUBE_CONTEXT=" + shellQuote(o.context)
 		}
 		return s
+	case o.context != "":
+		return "KUBE_CONTEXT=" + shellQuote(o.context)
 	case o.kindCluster != "":
 		return "KIND_CLUSTER=" + shellQuote(o.kindCluster)
 	}
@@ -79,6 +81,8 @@ func (o options) kubectl() string {
 			s += " --context " + shellQuote(o.context)
 		}
 		return s
+	case o.context != "":
+		return "kubectl --context " + shellQuote(o.context)
 	case o.kindCluster != "":
 		return "kubectl --context " + shellQuote("kind-"+o.kindCluster)
 	}
@@ -176,10 +180,19 @@ func decode(in io.Reader) (*cluster, error) {
 	c := &cluster{classes: map[string]*aeiv1.AgentProviderClass{}, namespaces: map[string]*corev1.Namespace{}}
 	for _, raw := range list.Items {
 		var meta struct {
-			Kind string `json:"kind"`
+			APIVersion string `json:"apiVersion"`
+			Kind       string `json:"kind"`
 		}
 		if err := json.Unmarshal(raw, &meta); err != nil {
 			return nil, err
+		}
+		// AEI's kinds come only from its own API group: another group's AgentApp
+		// standing in for AEI's would make an inventory look clean that is not.
+		switch meta.Kind {
+		case "AgentProviderClass", "AgentApp", "AgentRun":
+			if meta.APIVersion != "" && !strings.HasPrefix(meta.APIVersion, aeiv1.GroupVersion.Group+"/") {
+				return nil, fmt.Errorf("the input has a %s from API group %q, not %s: read AEI's resources by their group-qualified names", meta.Kind, meta.APIVersion, aeiv1.GroupVersion.Group)
+			}
 		}
 		var err error
 		switch meta.Kind {

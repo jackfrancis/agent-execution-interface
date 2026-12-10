@@ -122,8 +122,11 @@ ALLOW_TENANT  = KUBECTL="$(KUBECTL)" hack/allowtenant/allow.sh
 # full; only a cluster confirmed to have no AEI CRDs passes unchecked
 # (hack/preflight). The fixes it prints target the cluster it checked. deploy and
 # dev-up run it before changing anything; PREFLIGHT=skip skips it there.
+# The fixes name the cluster kubectl actually read: the kubeconfig file and context,
+# the kind cluster when the context is its own, or else the context alone.
 PREFLIGHT_RUN = KUBECTL="$(KUBECTL)" $(if $(KUBECONFIG_GIVEN),PREFLIGHT_KUBECONFIG="$(abspath $(KUBECONFIG))" \
-	PREFLIGHT_CONTEXT="$(KUBE_CONTEXT)",PREFLIGHT_KIND_CLUSTER="$(KIND_CLUSTER)") hack/preflight/preflight.sh
+	PREFLIGHT_CONTEXT="$(KUBE_CONTEXT)",$(if $(filter kind-$(KIND_CLUSTER),$(KUBE_CONTEXT)),PREFLIGHT_KIND_CLUSTER="$(KIND_CLUSTER)",\
+	PREFLIGHT_CONTEXT="$(KUBE_CONTEXT)")) hack/preflight/preflight.sh
 PREFLIGHT_GATE = [ "$(PREFLIGHT)" = skip ] || { echo "preflight: checking what the provider-class policy would refuse..."; \
 	( $(PREFLIGHT_RUN) ) || { echo; \
 		echo "Stopped before changing $(TARGET). Fix the BLOCK lines above, then re-run;"; \
@@ -248,6 +251,14 @@ require-kind:
 	@[ -z "$(KUBECONFIG_GIVEN)" ] || { \
 		echo "ERROR: '$(MAKECMDGOALS)' includes a kind-only step, but KUBECONFIG=$(KUBECONFIG) targets another cluster."; \
 		echo "       On a non-kind cluster: push the image (make push IMG=...), then make deploy KUBECONFIG=... IMG=..."; \
+		exit 1; }
+	@# A kind-only step acts on the nodes of KIND_CLUSTER (create, tune, load) and on
+	@# the API through KUBE_CONTEXT; both must be the same cluster, or a check could
+	@# read one while the change lands on another.
+	@[ "$(KUBE_CONTEXT)" = "kind-$(KIND_CLUSTER)" ] || { \
+		echo "ERROR: '$(MAKECMDGOALS)' includes a kind-only step for kind cluster '$(KIND_CLUSTER)', but"; \
+		echo "       KUBE_CONTEXT=$(KUBE_CONTEXT) points kubectl elsewhere. Nothing was checked or changed."; \
+		echo "       Drop KUBE_CONTEXT, or set it to kind-$(KIND_CLUSTER) (or pick the cluster with KIND_CLUSTER=<name>)."; \
 		exit 1; }
 
 .PHONY: kind-up

@@ -65,6 +65,10 @@ func TestFixesTargetTheCheckedCluster(t *testing.T) {
 		{options{kindCluster: "gofer"},
 			"make allow-tenant KIND_CLUSTER=gofer CLASS=isolated",
 			"kubectl --context kind-gofer edit agentproviderclass isolated"},
+		// A context of the default kubeconfig that is not a kind cluster's own.
+		{options{context: "staging"},
+			"make allow-tenant KUBE_CONTEXT=staging CLASS=isolated",
+			"kubectl --context staging edit agentproviderclass isolated"},
 		{options{},
 			"make allow-tenant KUBECONFIG=<the checked cluster's kubeconfig> CLASS=isolated",
 			"kubectl --kubeconfig <the checked cluster's kubeconfig> edit agentproviderclass isolated"},
@@ -207,5 +211,18 @@ func TestUnusedClassWithoutTenantsIsNoted(t *testing.T) {
 func TestBadInputFails(t *testing.T) {
 	if _, code := preflight(t, "not json"); code != 2 {
 		t.Fatalf("exit = %d, want 2", code)
+	}
+}
+
+// TestForeignGroupIsRejected: an AgentApp from another API group is not AEI's,
+// and judging it would hide that AEI's own were never read.
+func TestForeignGroupIsRejected(t *testing.T) {
+	foreign := `{"apiVersion":"example.com/v1","kind":"AgentApp","metadata":{"namespace":"gofer","name":"gofer"},"spec":{}}`
+	if out, code := preflight(t, list(isolatedGofer, foreign)); code != 2 || !strings.Contains(out, `API group "example.com/v1"`) {
+		t.Fatalf("exit = %d, want 2 naming the group\n%s", code, out)
+	}
+	ours := `{"apiVersion":"agents.x-k8s.io/v1alpha1","kind":"AgentApp","metadata":{"namespace":"gofer","name":"gofer"},"spec":{"providerClassName":"isolated"}}`
+	if out, code := preflight(t, list(isolatedGofer, ours)); code != 0 {
+		t.Fatalf("AEI's own group: exit = %d, want 0\n%s", code, out)
 	}
 }

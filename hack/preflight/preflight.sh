@@ -13,7 +13,8 @@
 # way the Makefile builds it), PREFLIGHT_CMD (the checker; default `go -C controller
 # run ./cmd/aei-preflight`), PREFLIGHT_MANAGER_NAMESPACE (default aei-system), and
 # the cluster the fixes it prints must target: PREFLIGHT_KUBECONFIG and
-# PREFLIGHT_CONTEXT, or PREFLIGHT_KIND_CLUSTER.
+# PREFLIGHT_CONTEXT, PREFLIGHT_CONTEXT alone (a context of the default kubeconfig),
+# or PREFLIGHT_KIND_CLUSTER.
 set -euo pipefail
 KUBECTL=${KUBECTL:-kubectl}
 CHECK=${PREFLIGHT_CMD:-go -C controller run ./cmd/aei-preflight}
@@ -31,7 +32,9 @@ fi
 
 inventory=$(mktemp)
 trap 'rm -f "$inventory"' EXIT
-if ! $KUBECTL get agentproviderclasses,agentapps,agentruns,namespaces -A -o json >"$inventory"; then
+# Group-qualified, so another API group's agentapps or agentruns cannot stand in.
+resources=agentproviderclasses.agents.x-k8s.io,agentapps.agents.x-k8s.io,agentruns.agents.x-k8s.io,namespaces
+if ! $KUBECTL get "$resources" -A -o json >"$inventory"; then
 	echo "preflight: could not read every provider class, AgentApp, AgentRun and namespace, so the" >&2
 	echo "  cluster was NOT checked: what it could not read may be what the new controller refuses." >&2
 	echo "  Preflight needs list on all four, cluster-wide. Fix that and re-run." >&2
