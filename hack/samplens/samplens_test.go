@@ -14,8 +14,9 @@ import (
 // never reaches an API server) is run by the real kubectl when REAL_KUBECTL names
 // one, and otherwise answered from FAKE_DIR/fields/<file>/<jsonpath, sanitized>.
 // FAKE_DIR's "state" is the live namespace: "absent", "ours" (owner label and
-// restricted enforcement), "ours-unenforced" (owner label only) or "admin"
-// (exists, unlabeled). "conflict" makes a conditional delete fail its
+// restricted enforcement), "ours-unenforced" (owner label only), "admin"
+// (exists, unlabeled) or "terminating" (ours, being deleted, with "polls" UID
+// reads left before it is gone). "conflict" makes a conditional delete fail its
 // precondition; "deletebody" saves the delete's body.
 const fakeKubectl = `#!/usr/bin/env bash
 d=$FAKE_DIR
@@ -33,7 +34,13 @@ case "$*" in
     if [ "$state" = absent ]; then echo "ours" > "$d/state"; echo "namespace/aei-jobs created"; exit 0; fi
     echo 'Error from server (AlreadyExists): namespaces "aei-jobs" already exists' >&2; exit 1;;
   "get namespace -o jsonpath="*" -- aei-jobs")
-    case $state in ours) printf aei-samples/restricted;; ours-unenforced) printf aei-samples/;; admin) printf /;; esac; exit 0;;
+    case $state in ours) printf aei-samples/restricted/Active;; ours-unenforced) printf aei-samples//Active;; admin) printf //Active;;
+      terminating) printf aei-samples/restricted/Terminating;; esac; exit 0;;
+  "get namespace --ignore-not-found -o jsonpath={.metadata.uid} -- aei-jobs")
+    if [ "$state" = terminating ]; then
+      n=$(cat "$d/polls" 2>/dev/null || echo 0)
+      if [ "$n" -gt 0 ]; then echo $((n-1)) > "$d/polls"; printf uid-1; else echo absent > "$d/state"; fi
+    elif [ "$state" != absent ]; then printf uid-1; fi; exit 0;;
   "get namespace --ignore-not-found -o jsonpath="*" -- aei-jobs")
     case $state in ours|ours-unenforced) printf 'uid-1 42 aei-samples';; admin) printf 'uid-1 42 ';; esac; exit 0;;
   "apply -f "*) touch "$d/policies"; echo applied;;
@@ -42,7 +49,7 @@ case "$*" in
     if [ -f "$d/conflict" ]; then
       echo 'Error from server (Conflict): Operation cannot be fulfilled on namespaces "aei-jobs": Precondition failed: UID in precondition: uid-1, UID in object meta: uid-2' >&2; exit 1
     fi
-    echo absent > "$d/state"; echo '{"kind":"Namespace"}';;
+    echo terminating > "$d/state"; echo '{"kind":"Namespace"}';;
   *) echo "fake kubectl: unexpected call: $*" >&2; exit 99;;
 esac
 `
@@ -238,5 +245,39 @@ func TestRejectsBadUsage(t *testing.T) {
 		if r.err == nil || r.calls != "" {
 			t.Fatalf("%q: err=%v calls=%q", args, r.err, r.calls)
 		}
+	}
+}
+
+// TestDeleteWaitsUntilGone: delete returns only once the namespace it deleted is
+// no longer there (it stays Terminating while Kubernetes empties it).
+func TestDeleteWaitsUntilGone(t *testing.T) {
+	r := samplensWith(t, "ours", good(), []string{"SAMPLENS_POLL_SECONDS=0"}, func(dir string) {
+		_ = os.WriteFile(filepath.Join(dir, "polls"), []byte("3"), 0o644)
+	}, "delete", "ns.yaml")
+	if r.err != nil || r.state != "absent" || !strings.Contains(r.out, "deleted") {
+		t.Fatalf("err=%v state=%s\n%s", r.err, r.state, r.out)
+	}
+	if n := strings.Count(r.calls, "jsonpath={.metadata.uid} --"); n != 4 {
+		t.Fatalf("checked for the namespace %d times, want 4 (3 while terminating, then gone):\n%s", n, r.calls)
+	}
+}
+
+// TestDeleteFailsIfStillTerminating: a namespace that does not go within the wait
+// is reported as a failure, not as deleted.
+func TestDeleteFailsIfStillTerminating(t *testing.T) {
+	r := samplensWith(t, "ours", good(), []string{"SAMPLENS_POLL_SECONDS=0", "SAMPLENS_WAIT_SECONDS=0"}, func(dir string) {
+		_ = os.WriteFile(filepath.Join(dir, "polls"), []byte("1000"), 0o644)
+	}, "delete", "ns.yaml")
+	if r.err == nil || strings.Contains(r.out, "deleted\"") || !strings.Contains(r.out, "still terminating") {
+		t.Fatalf("err=%v\n%s", r.err, r.out)
+	}
+}
+
+// TestEnsureRefusesTerminatingNamespace: a namespace still being deleted gets no
+// policies, and make does not install the class into it.
+func TestEnsureRefusesTerminatingNamespace(t *testing.T) {
+	r := samplens(t, "terminating", ensure...)
+	if r.err == nil || policiesApplied(r) || !strings.Contains(r.out, "being deleted") {
+		t.Fatalf("err=%v policies=%v\n%s", r.err, policiesApplied(r), r.out)
 	}
 }

@@ -1,7 +1,9 @@
 package dispatch
 
 import (
+	"bytes"
 	"context"
+	"encoding/json"
 	"io"
 	"net/http"
 	"net/http/httptest"
@@ -13,6 +15,7 @@ import (
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/runtime"
 	"k8s.io/apimachinery/pkg/types"
+	"sigs.k8s.io/controller-runtime/pkg/client"
 	"sigs.k8s.io/controller-runtime/pkg/client/fake"
 
 	"github.com/jackfrancis/agent-execution-interface/aei"
@@ -259,5 +262,94 @@ func TestDispatchHoldsLauncherThroughPlacement(t *testing.T) {
 			t.Fatal("the retired launcher was never closed")
 		}
 		time.Sleep(5 * time.Millisecond)
+	}
+}
+
+// hookPlacer runs hook while it reports placement, and records Close.
+type hookPlacer struct {
+	hook   func()
+	place  aei.Placement
+	closed atomic.Bool
+}
+
+func (*hookPlacer) Launch(_ context.Context, s aei.RunSpec, _ aei.Credential) (aei.Handle, error) {
+	return aei.Handle{Provider: "hook", Ref: s.ID}, nil
+}
+func (l *hookPlacer) Close() error { l.closed.Store(true); return nil }
+func (l *hookPlacer) Placement(aei.RunSpec) aei.Placement {
+	if l.hook != nil {
+		l.hook()
+	}
+	return l.place
+}
+
+// hookServer serves dispatch for app "pyfer" on class, built as l.
+func hookServer(t *testing.T, class *aeiv1.AgentProviderClass, l *hookPlacer) (http.Handler, client.Client, *launchercache.Cache) {
+	t.Helper()
+	app := &aeiv1.AgentApp{
+		ObjectMeta: metav1.ObjectMeta{Name: "pyfer", Namespace: "team"},
+		Spec: aeiv1.AgentAppSpec{
+			ProviderClassName: class.Name, Dispatchers: []string{"pyfer"},
+			Identity: aeiv1.AgentAppIdentity{Audience: "pyfer-agent"},
+		},
+	}
+	c := fake.NewClientBuilder().WithScheme(classScheme(t)).WithObjects(app, class).Build()
+	cache := launchercache.New(func(*aeiv1.AgentProviderClass) (aei.Launcher, error) { return l, nil })
+	plane := control.New(control.Config{Secret: []byte("k")})
+	h := NewHandler(plane, echoAuth{namespace: "team"}, c, WithLauncherCache(cache))
+	mux := http.NewServeMux()
+	plane.RegisterRoutes(mux)
+	h.RegisterRoutes(mux)
+	return mux, c, cache
+}
+
+func dispatchRecorded(h http.Handler) int {
+	body, _ := json.Marshal(dispatchRequest{App: "pyfer", TaskRef: "item://1", TimeoutSeconds: 30})
+	req := httptest.NewRequest(http.MethodPost, "/aei/v1alpha1/dispatch", bytes.NewReader(body))
+	req.Header.Set("Authorization", "Bearer pyfer")
+	rec := httptest.NewRecorder()
+	h.ServeHTTP(rec, req)
+	return rec.Code
+}
+
+// A provider whose Placement panics does not keep the launcher leased: once the
+// launcher is retired, it is closed.
+func TestDispatchReleasesPlacementLeaseOnPanic(t *testing.T) {
+	l := &hookPlacer{hook: func() { panic("provider bug") }}
+	h, _, cache := hookServer(t, recordClass("uid-1"), l)
+	func() {
+		defer func() { _ = recover() }()
+		dispatchRecorded(h)
+	}()
+	cache.Evict("uid-1")
+	deadline := time.Now().Add(5 * time.Second)
+	for !l.closed.Load() {
+		if time.Now().After(deadline) {
+			t.Fatal("the launcher stayed leased after its Placement panicked")
+		}
+		time.Sleep(5 * time.Millisecond)
+	}
+}
+
+// A placement refusal is confirmed against the API server after the provider
+// answers: a class corrected while it did gets the retryable 503, not 403.
+func TestDispatchRechecksClassAfterPlacement(t *testing.T) {
+	for _, corrected := range []bool{false, true} {
+		class := recordClass("uid-1")
+		class.Spec.Parameters["namespace"] = "kube-system"
+		l := &hookPlacer{place: aei.Placement{Namespace: "kube-system", Known: true}}
+		h, c, _ := hookServer(t, class, l)
+		if corrected {
+			l.hook = func() {
+				editClass(t, c, func(cl *aeiv1.AgentProviderClass) { cl.Spec.Parameters["namespace"] = "agents" })
+			}
+		}
+		want := http.StatusForbidden
+		if corrected {
+			want = http.StatusServiceUnavailable
+		}
+		if code := dispatchRecorded(h); code != want {
+			t.Fatalf("corrected=%v: dispatch = %d, want %d", corrected, code, want)
+		}
 	}
 }

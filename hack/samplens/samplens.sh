@@ -20,9 +20,13 @@
 #   delete deletes the namespace only if it carries the owner label, so it never
 #          removes an administrator's namespace (or the workloads in it). The
 #          delete is conditional on the UID and resourceVersion it saw, so a
-#          namespace whose ownership changes in between is left in place.
+#          namespace whose ownership changes in between is left in place. It
+#          returns once that namespace is gone (Kubernetes first empties it,
+#          Terminating), so a re-install that follows never lands in it.
 #
-# Env: KUBECTL (command plus flags, word-split; default "kubectl").
+# Env: KUBECTL (command plus flags, word-split; default "kubectl");
+#      SAMPLENS_WAIT_SECONDS (how long delete waits for the namespace to go,
+#      default 300); SAMPLENS_POLL_SECONDS (between checks, default 2).
 set -euo pipefail
 
 KUBECTL=${KUBECTL:-kubectl}
@@ -88,15 +92,19 @@ ensure)
 	fi
 	# Whether just created or already there, it must be the samples' own, and
 	# enforce the Pod Security level the run pods are built for.
-	live=$($KUBECTL get namespace -o "jsonpath={.metadata.labels.app\.kubernetes\.io/managed-by}/{.metadata.labels.pod-security\.kubernetes\.io/enforce}" -- "$ns")
-	if [ "${live%%/*}" != "$owner" ]; then
+	live=$($KUBECTL get namespace -o "jsonpath={.metadata.labels.app\.kubernetes\.io/managed-by}/{.metadata.labels.pod-security\.kubernetes\.io/enforce}/{.status.phase}" -- "$ns")
+	IFS=/ read -r live_owner live_psa live_phase <<<"$live"
+	if [ "${live_owner:-}" != "$owner" ]; then
 		echo "samplens: namespace '$ns' already exists and was not created by the AEI samples (no $owner_key=$owner label), so it was left unchanged." >&2
 		echo "  Point the class's namespace parameter at another namespace, or, if this one is meant for AEI runs," >&2
 		echo "  hand it over with: kubectl label namespace $ns $owner_key=$owner $psa_key=$psa" >&2
 		exit 1
 	fi
-	if [ "${live#*/}" != "$psa" ]; then
-		echo "samplens: namespace '$ns' does not enforce Pod Security level '$psa' ($psa_key=${live#*/}), so the sample class was not installed." >&2
+	if [ "${live_phase:-}" = Terminating ]; then
+		die "namespace '$ns' is being deleted; wait for it to go (make samples-delete waits), then re-run"
+	fi
+	if [ "${live_psa:-}" != "$psa" ]; then
+		echo "samplens: namespace '$ns' does not enforce Pod Security level '$psa' ($psa_key=${live_psa:-}), so the sample class was not installed." >&2
 		echo "  Set it with: kubectl label --overwrite namespace $ns $psa_key=$psa" >&2
 		exit 1
 	fi
@@ -125,6 +133,15 @@ delete)
 		printf '%s\n' "$out" >&2
 		exit 1
 	fi
+	# A deleted namespace is Terminating until Kubernetes has removed its
+	# contents. Wait until the namespace seen above (by UID) is gone.
+	deadline=$((SECONDS + ${SAMPLENS_WAIT_SECONDS:-300}))
+	while [ "$($KUBECTL get namespace --ignore-not-found -o "jsonpath={.metadata.uid}" -- "$ns")" = "$uid" ]; do
+		if [ "$SECONDS" -ge "$deadline" ]; then
+			die "namespace '$ns' is still terminating after ${SAMPLENS_WAIT_SECONDS:-300}s; check it with: kubectl get namespace $ns -o yaml"
+		fi
+		sleep "${SAMPLENS_POLL_SECONDS:-2}"
+	done
 	echo "namespace \"$ns\" deleted"
 	;;
 *)

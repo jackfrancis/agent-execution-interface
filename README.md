@@ -170,7 +170,9 @@ make public-key KUBECONFIG=/path/to/kubeconfig
     Pod Security level, or if the policies or the class target another namespace
     (the name comes from the namespace manifest alone). `make samples-delete`
     deletes the namespace only if it carries the label, and only if it is still the
-    namespace it checked (the delete is conditional on its UID and resourceVersion).
+    namespace it checked (the delete is conditional on its UID and resourceVersion),
+    and returns once that namespace is gone rather than while it is still
+    Terminating; `make samples` stops on a namespace that is still being deleted.
     AEI does not manage that
     namespace (it is a literal, not an `{app}` template), so it does not keep those
     policies current; the sample does. AEI refuses to place a tenant run in

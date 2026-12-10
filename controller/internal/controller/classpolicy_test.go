@@ -2,6 +2,7 @@ package controller
 
 import (
 	"context"
+	"errors"
 	"strings"
 	"sync/atomic"
 	"testing"
@@ -12,6 +13,7 @@ import (
 	"k8s.io/apimachinery/pkg/runtime"
 	"k8s.io/apimachinery/pkg/types"
 	ctrl "sigs.k8s.io/controller-runtime"
+	"sigs.k8s.io/controller-runtime/pkg/client"
 	"sigs.k8s.io/controller-runtime/pkg/client/fake"
 
 	"github.com/jackfrancis/agent-execution-interface/aei"
@@ -334,5 +336,106 @@ func TestAgentRunHoldsLauncherThroughPlacement(t *testing.T) {
 			t.Fatal("the retired launcher was never closed")
 		}
 		time.Sleep(5 * time.Millisecond)
+	}
+}
+
+// hookingPlacer runs hook while it reports placement, and records Close.
+type hookingPlacer struct {
+	hook   func()
+	place  aei.Placement
+	closed atomic.Bool
+}
+
+func (*hookingPlacer) Launch(_ context.Context, s aei.RunSpec, _ aei.Credential) (aei.Handle, error) {
+	return aei.Handle{Provider: "envtest-stub", Ref: s.ID}, nil
+}
+func (l *hookingPlacer) Close() error { l.closed.Store(true); return nil }
+func (l *hookingPlacer) Placement(aei.RunSpec) aei.Placement {
+	if l.hook != nil {
+		l.hook()
+	}
+	return l.place
+}
+
+// hookedReconciler sets up one lifecycle AgentRun in "default" on a class with
+// the given namespace parameter, launched by l.
+func hookedReconciler(t *testing.T, namespace string, l *hookingPlacer) (*AgentRunReconciler, client.Client, types.NamespacedName) {
+	t.Helper()
+	scheme := runtime.NewScheme()
+	if err := aeiv1.AddToScheme(scheme); err != nil {
+		t.Fatal(err)
+	}
+	class := &aeiv1.AgentProviderClass{
+		ObjectMeta: metav1.ObjectMeta{Name: "hook-class", UID: "hook-class-uid"},
+		Spec: aeiv1.AgentProviderClassSpec{Provider: "envtest-stub", Tenants: []aeiv1.ClassTenant{{Namespace: "default"}},
+			Parameters: map[string]string{"namespace": namespace}},
+	}
+	run := &aeiv1.AgentRun{
+		ObjectMeta: metav1.ObjectMeta{Name: "hook-run", Namespace: "default", UID: "hook-run-uid"},
+		Spec:       aeiv1.AgentRunSpec{ProviderClassName: class.Name, Image: "tenant/image:1", TimeoutSeconds: 30},
+	}
+	c := fake.NewClientBuilder().WithScheme(scheme).WithStatusSubresource(&aeiv1.AgentRun{}).WithObjects(class, run).Build()
+	r := &AgentRunReconciler{
+		Client: c, Scheme: scheme, Plane: control.New(control.Config{Secret: []byte("test-key")}),
+		inflight:  map[types.UID]bool{},
+		Launchers: launchercache.New(func(*aeiv1.AgentProviderClass) (aei.Launcher, error) { return l, nil }),
+	}
+	return r, c, types.NamespacedName{Name: run.Name, Namespace: run.Namespace}
+}
+
+// A provider whose Placement panics does not keep the launcher leased: once the
+// launcher is retired, it is closed.
+func TestAgentRunReleasesPlacementLeaseOnPanic(t *testing.T) {
+	l := &hookingPlacer{hook: func() { panic("provider bug") }}
+	r, _, key := hookedReconciler(t, "aei-jobs", l)
+	func() {
+		defer func() { _ = recover() }()
+		_, _ = r.Reconcile(context.Background(), ctrl.Request{NamespacedName: key})
+	}()
+	r.Launchers.Evict("hook-class-uid")
+	deadline := time.Now().Add(5 * time.Second)
+	for !l.closed.Load() {
+		if time.Now().After(deadline) {
+			t.Fatal("the launcher stayed leased after its Placement panicked")
+		}
+		time.Sleep(5 * time.Millisecond)
+	}
+}
+
+// A placement refusal is confirmed against the API server after the provider
+// answers: a class corrected while it did requeues the run instead of failing it
+// for good under the old policy.
+func TestAgentRunRechecksClassAfterPlacement(t *testing.T) {
+	for _, corrected := range []bool{false, true} {
+		l := &hookingPlacer{place: aei.Placement{Namespace: "kube-system", Known: true}}
+		r, c, key := hookedReconciler(t, "kube-system", l)
+		if corrected {
+			l.hook = func() {
+				var cl aeiv1.AgentProviderClass
+				if err := c.Get(context.Background(), types.NamespacedName{Name: "hook-class"}, &cl); err != nil {
+					t.Error(err)
+					return
+				}
+				cl.Spec.Parameters["namespace"] = "aei-jobs"
+				if err := c.Update(context.Background(), &cl); err != nil {
+					t.Error(err)
+				}
+			}
+		}
+		_, err := r.Reconcile(context.Background(), ctrl.Request{NamespacedName: key})
+		var got aeiv1.AgentRun
+		if gerr := c.Get(context.Background(), key, &got); gerr != nil {
+			t.Fatal(gerr)
+		}
+		cond := apimeta.FindStatusCondition(got.Status.Conditions, "Finished")
+		if corrected {
+			if !errors.Is(err, launchercache.ErrClassChanged) || got.Status.Phase == aeiv1.PhaseFailed {
+				t.Fatalf("corrected class: reconcile %v, phase %q; want a requeue, not a failure", err, got.Status.Phase)
+			}
+			continue
+		}
+		if err != nil || got.Status.Phase != aeiv1.PhaseFailed || cond == nil || cond.Reason != "PlacementNotPermitted" {
+			t.Fatalf("unchanged class: reconcile %v, phase %q, condition %+v; want Failed PlacementNotPermitted", err, got.Status.Phase, cond)
+		}
 	}
 }

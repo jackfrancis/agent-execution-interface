@@ -122,17 +122,21 @@ func (r *AgentRunReconciler) Reconcile(ctx context.Context, req ctrl.Request) (c
 	}
 	// This check is a short lease of its own: it holds the launcher open while the
 	// provider reports the run's placement below, so a concurrent retirement cannot
-	// close it under that call, and a refusal made under it is against the class
-	// the API server has just confirmed, so it fails the run for good.
+	// close it under that call. The lease is released when the call returns, or
+	// panics.
 	release, err := startLease(ctx)
 	if err != nil {
 		return ctrl.Result{}, err
 	}
-	err = classpolicy.CheckPlacement(class, launcher, spec)
-	release()
+	err = func() error {
+		defer release()
+		return classpolicy.CheckPlacement(class, launcher, spec)
+	}()
 	if err != nil {
+		// reject confirms the class again first: it may have been corrected while
+		// the provider answered, and the run must not fail for good over that.
 		ctrl.LoggerFrom(ctx).Error(err, "provider class placement refused", "namespace", run.Namespace)
-		return ctrl.Result{}, r.fail(ctx, &run, "PlacementNotPermitted", classpolicy.Tenant(err))
+		return ctrl.Result{}, r.reject(ctx, &run, class, "PlacementNotPermitted", classpolicy.Tenant(err))
 	}
 
 	run.Status.Phase = aeiv1.PhaseRunning

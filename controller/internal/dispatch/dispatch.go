@@ -260,8 +260,8 @@ func (h *Handler) dispatch(w http.ResponseWriter, r *http.Request) {
 	}
 	// This check is a short lease of its own: it holds the launcher open while the
 	// provider reports the run's placement below, so a concurrent retirement cannot
-	// close it under that call, and a refusal made under it is against the class
-	// the API server has just confirmed.
+	// close it under that call. The lease is released when the call returns, or
+	// panics.
 	release, err := startLease(r.Context())
 	if err != nil {
 		if timedOut(w, r) {
@@ -272,9 +272,16 @@ func (h *Handler) dispatch(w http.ResponseWriter, r *http.Request) {
 	}
 	// Refuse a protected namespace or a named ServiceAccount the class has not
 	// explicitly opted into, as resolved for this app (an "{app}" template).
-	err = classpolicy.CheckPlacement(class, launcher, spec)
-	release()
+	err = func() error {
+		defer release()
+		return classpolicy.CheckPlacement(class, launcher, spec)
+	}()
 	if err != nil {
+		// The class may have been corrected while the provider answered: confirm
+		// it again before refusing.
+		if h.denialStale(w, r, app.Spec.ProviderClassName, class) {
+			return
+		}
 		ctrl.LoggerFrom(r.Context()).WithName("dispatch").Error(err, "provider class placement refused", "namespace", caller.Namespace, "app", req.App)
 		http.Error(w, classpolicy.Tenant(err).Error(), http.StatusForbidden)
 		return
