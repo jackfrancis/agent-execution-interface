@@ -131,6 +131,21 @@ make public-key KUBECONFIG=/path/to/kubeconfig
   - Such a cluster needs TokenReview authentication: an offline SPIFFE JWT-SVID
     names its namespace and ServiceAccount but not their UIDs, so it cannot show
     which namespace of that name it was issued in, and dispatch refuses it.
+  - The controller learns of a cluster's first per-app class through its cache.
+    Until it has, a dispatch for an app it still has cached on a literal-namespace
+    class skips the live checks above. So add the first per-app class with dispatch
+    paused:
+    1. Stop the apps dispatching (scale their callers to zero, say).
+    2. Create the per-app class, stage its runtime namespaces (the upgrade steps
+       below), and point the apps at the class.
+    3. Restart the controller and wait for it:
+       `kubectl -n aei-system rollout restart deploy/aei-controller && kubectl -n aei-system rollout status deploy/aei-controller`.
+       It opens the dispatch port only after its cache has synced, so it has the
+       class and the apps' new classes.
+    4. Resume dispatching.
+
+    Once the controller has a per-app class, it checks every dispatch live, so later
+    per-app classes and app moves need no pause.
   - Anyone who can label or annotate namespaces can mark one for any owner, so keep
     that right with cluster admins before selecting on these labels in a
     NetworkPolicy.
