@@ -120,6 +120,11 @@ func main() {
 	}
 	disp := dispatch.NewHandler(plane, auth, mgr.GetClient(),
 		dispatch.WithAPIReader(mgr.GetAPIReader()), dispatch.WithLauncherCache(launchers))
+	// Uncached, so pinning a caller's namespace UID and checking its ServiceAccount
+	// need only get on namespaces and serviceaccounts, and the AgentApp is read as the
+	// API server has it. Used only once some provider class binds runs to their origin
+	// namespace (per-app runtime namespaces).
+	disp.SetLiveReader(mgr.GetAPIReader())
 
 	// Two listeners, so a NetworkPolicy (which matches ports, not paths) can admit
 	// runtime pods and Prometheus to the ABI while only apps reach dispatch. The

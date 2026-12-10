@@ -72,7 +72,7 @@ func (f *fakeAPIServer) clientset() *k8sfake.Clientset {
 		}
 		if known && len(overlap) > 0 {
 			tr.Status = authnv1.TokenReviewStatus{Authenticated: true, Audiences: overlap,
-				User: authnv1.UserInfo{Username: tok.user}}
+				User: authnv1.UserInfo{Username: tok.user, UID: "uid-" + tok.user}}
 		} else {
 			tr.Status = authnv1.TokenReviewStatus{Error: "token audiences are invalid for the target audiences"}
 		}
@@ -116,7 +116,8 @@ func TestTokenReviewAudiences(t *testing.T) {
 			if tc.wantOK != (err == nil) {
 				t.Fatalf("Authenticate(%s) err = %v, want ok=%v", tc.token, err, tc.wantOK)
 			}
-			if tc.wantOK && c != (Caller{Namespace: "team", ServiceAccount: "pyfer"}) {
+			// The ServiceAccount's UID, as reviewed, binds the caller to its namespace.
+			if tc.wantOK && c != (Caller{Namespace: "team", ServiceAccount: "pyfer", ServiceAccountUID: "uid-system:serviceaccount:team:pyfer"}) {
 				t.Errorf("caller = %+v", c)
 			}
 			if got := f.reviews; len(got) != 1 || !slices.Equal(got[0], []string{DefaultAudience}) {
