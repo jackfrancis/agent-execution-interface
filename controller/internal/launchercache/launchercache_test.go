@@ -172,7 +172,7 @@ func TestBuildErrorIsNotCached(t *testing.T) {
 // a dispatch does right before using its launcher: a passing check retires every
 // other launcher of the class name.
 func confirmErr(c *Cache, class *aeiv1.AgentProviderClass) error {
-	fp, err := Of(class)
+	_, fp, err := c.Get(context.Background(), class)
 	if err != nil {
 		return err
 	}
@@ -1014,4 +1014,124 @@ func TestPanickingCloseIsContained(t *testing.T) {
 	if _, _, err := c.Get(ctx, other); err != nil {
 		t.Fatalf("lookup after a panicking Close: %v", err)
 	}
+}
+
+// A check accepts only the exact launcher its run holds. After A → B → A, the
+// launcher rebuilt for A shares the first one's UID and spec, but a run still
+// holding the first (retired, closed) launcher fails its check.
+func TestCheckValidatesTheHeldInstance(t *testing.T) {
+	ctx := context.Background()
+	var built []*closingLauncher
+	c := New(func(*aeiv1.AgentProviderClass) (aei.Launcher, error) {
+		l := &closingLauncher{}
+		built = append(built, l)
+		return l, nil
+	})
+	_, first, err := c.Get(ctx, baseClass())
+	if err != nil {
+		t.Fatal(err)
+	}
+	edited := baseClass()
+	edited.Spec.Parameters["endpoint"] = "https://new.router"
+	confirm(t, c, edited)      // retires the first A launcher
+	confirm(t, c, baseClass()) // back to A: a rebuilt launcher, B retired
+	c.waitRetired()
+	_, rebuilt, err := c.Get(ctx, baseClass())
+	if err != nil || rebuilt == first || built[0].closed.Load() != 1 || len(built) != 3 {
+		t.Fatalf("fixture: rebuilt %v (same entry %v), first closed %d, built %d", err, rebuilt == first, built[0].closed.Load(), len(built))
+	}
+	api := fake.NewClientBuilder().WithScheme(classScheme(t)).WithObjects(baseClass()).Build()
+	if err := c.Recheck(ctx, api, "standard", first); !errors.Is(err, ErrClassChanged) {
+		t.Fatalf("check of the retired first launcher = %v, want ErrClassChanged", err)
+	}
+	if err := c.Recheck(ctx, api, "standard", rebuilt); err != nil || built[2].closed.Load() != 0 {
+		t.Fatalf("check of the rebuilt launcher = %v (closed %d), want it passing and open", err, built[2].closed.Load())
+	}
+}
+
+// heldReader serves what reply has, but holds the reply until resume closes, so a
+// test can deliver a check's API response late.
+type heldReader struct {
+	reply          client.Reader
+	copied, resume chan struct{}
+}
+
+func (h *heldReader) Get(ctx context.Context, key client.ObjectKey, obj client.Object, opts ...client.GetOption) error {
+	err := h.reply.Get(ctx, key, obj, opts...)
+	close(h.copied)
+	<-h.resume
+	return err
+}
+
+func (h *heldReader) List(ctx context.Context, list client.ObjectList, opts ...client.ListOption) error {
+	return h.reply.List(ctx, list, opts...)
+}
+
+// A check's API reply that arrives late never retires a launcher built after its
+// read began. Covered both ways a check retires: a late passing reply (the class
+// as it was, while a launcher for the edit is in use) and a late failing reply
+// (an intermediate version, while a launcher rebuilt for the current one is in
+// use).
+func TestLateReplyDoesNotRetireNewerLauncher(t *testing.T) {
+	ctx := context.Background()
+	scheme := classScheme(t)
+	edited := baseClass()
+	edited.Spec.Parameters["namespace"] = "latest"
+
+	t.Run("late passing reply", func(t *testing.T) {
+		c := New(func(*aeiv1.AgentProviderClass) (aei.Launcher, error) { return &closingLauncher{}, nil })
+		_, old, err := c.Get(ctx, baseClass())
+		if err != nil {
+			t.Fatal(err)
+		}
+		held := &heldReader{reply: fake.NewClientBuilder().WithScheme(scheme).WithObjects(baseClass()).Build(),
+			copied: make(chan struct{}), resume: make(chan struct{})}
+		late := make(chan error, 1)
+		go func() { late <- c.Recheck(ctx, held, "standard", old) }()
+		<-held.copied
+		// The class is edited, and a newer request gets a launcher for the edit.
+		current, fp, err := c.Get(ctx, edited)
+		if err != nil {
+			t.Fatal(err)
+		}
+		close(held.resume)
+		if err := <-late; err != nil {
+			t.Fatalf("late reply for the class as it was: %v", err)
+		}
+		api := fake.NewClientBuilder().WithScheme(scheme).WithObjects(edited.DeepCopy()).Build()
+		if err := c.Recheck(ctx, api, "standard", fp); err != nil {
+			t.Fatalf("check of the newer request after the late reply: %v", err)
+		}
+		c.waitRetired()
+		if current.(*closingLauncher).closed.Load() != 0 {
+			t.Fatal("the late reply closed the newer launcher")
+		}
+	})
+
+	t.Run("late failing reply", func(t *testing.T) {
+		c := New(func(*aeiv1.AgentProviderClass) (aei.Launcher, error) { return &closingLauncher{}, nil })
+		_, first, err := c.Get(ctx, baseClass())
+		if err != nil {
+			t.Fatal(err)
+		}
+		// This check's read sees the intermediate edit, but its reply is held.
+		held := &heldReader{reply: fake.NewClientBuilder().WithScheme(scheme).WithObjects(edited.DeepCopy()).Build(),
+			copied: make(chan struct{}), resume: make(chan struct{})}
+		late := make(chan error, 1)
+		go func() { late <- c.Recheck(ctx, held, "standard", first) }()
+		<-held.copied
+		confirm(t, c, edited)      // the edit lands and is used
+		confirm(t, c, baseClass()) // then is reverted: a launcher rebuilt for A
+		_, rebuilt, err := c.Get(ctx, baseClass())
+		if err != nil {
+			t.Fatal(err)
+		}
+		close(held.resume)
+		if err := <-late; !errors.Is(err, ErrClassChanged) {
+			t.Fatalf("late reply showing the intermediate edit = %v, want ErrClassChanged", err)
+		}
+		if fp, ok := c.Cached("standard"); !ok || fp != rebuilt {
+			t.Fatalf("cached %v %v after the late reply; want the rebuilt launcher kept", fp, ok)
+		}
+	})
 }

@@ -68,10 +68,19 @@ func Unavailable(err error) bool {
 // Metadata (labels, annotations) is deliberately excluded: no launcher is built
 // from it, and the default-class annotation only decides which class a request
 // resolves to, which Resolve and Recheck decide afresh.
+//
+// A fingerprint returned by Cache.Get also names the cache entry, so the exact
+// launcher instance, it came from: Cache.Recheck accepts only that entry, not a
+// later launcher rebuilt for the same UID and spec after the first was retired.
 type Fingerprint struct {
 	UID  types.UID
 	Spec string
+
+	entry uint64 // the Cache entry it came from; 0 for one made by Of
 }
+
+// key is fp without its entry: what identifies the class incarnation and spec.
+func (fp Fingerprint) key() Fingerprint { return Fingerprint{UID: fp.UID, Spec: fp.Spec} }
 
 // Of returns the fingerprint of class.
 func Of(class *aeiv1.AgentProviderClass) (Fingerprint, error) {
@@ -91,7 +100,7 @@ func (fp Fingerprint) Matches(class *aeiv1.AgentProviderClass) bool {
 		return false
 	}
 	got, err := Of(class)
-	return err == nil && got == fp
+	return err == nil && got == fp.key()
 }
 
 func terminating(class *aeiv1.AgentProviderClass) bool {
@@ -194,8 +203,11 @@ func DefaultBuild(class *aeiv1.AgentProviderClass) (aei.Launcher, error) {
 // being closed no class is given it: a lookup that builds it again waits for
 // Close to return (or its context to end) and builds again. A launcher whose
 // value cannot be compared, or does not equal itself (so sharing cannot be ruled
-// out), is never closed. A check on a launcher that has been retired fails, so a
-// run admitted through it never starts on it. Runs already started through a
+// out), is never closed. A check on a launcher that has been retired fails, even
+// if a launcher has since been rebuilt for the same UID and spec, so a run
+// admitted through it never starts on it. A check retires only entries that
+// existed before its read began, so a reply that arrives late can never retire a
+// launcher built since. Runs already started through a
 // retired launcher keep their reference, so Close must not cut them off: a
 // provider that holds a resource (the agent-substrate provider's ate-api
 // connection) keeps serving the calls in flight and releases it once the last of
@@ -206,7 +218,10 @@ type Cache struct {
 
 	mu      sync.Mutex
 	entries map[Fingerprint]entry
-	seq     uint64 // insertion counter, so Cached reports the newest entry
+	// seq orders entries and checks: each entry, and each check's read, takes the
+	// next value, so a check can tell the entries it may judge (older than its
+	// read) from those built since.
+	seq uint64
 	// retiring holds the launchers being closed, each with a channel closed once
 	// Close has returned. Only keyable launchers are ever retired, so only they
 	// are keys.
@@ -241,9 +256,9 @@ func (c *Cache) Get(ctx context.Context, class *aeiv1.AgentProviderClass) (aei.L
 		return nil, Fingerprint{}, err
 	}
 	for {
-		l, closing, err := c.get(class, fp)
+		l, got, closing, err := c.get(class, fp)
 		if closing == nil {
-			return l, fp, err
+			return l, got, err
 		}
 		// The builder handed back a launcher that is being closed (a singleton
 		// another class just let go): wait for that to finish, then build again.
@@ -255,32 +270,36 @@ func (c *Cache) Get(ctx context.Context, class *aeiv1.AgentProviderClass) (aei.L
 	}
 }
 
-// get is one attempt of Get. It returns a non-nil closing channel, and caches
-// nothing, when the launcher it built is being retired.
-func (c *Cache) get(class *aeiv1.AgentProviderClass, fp Fingerprint) (_ aei.Launcher, closing <-chan struct{}, _ error) {
+// get is one attempt of Get. It returns the launcher and its fingerprint, naming
+// its entry. It returns a non-nil closing channel, and caches nothing, when the
+// launcher it built is being retired.
+func (c *Cache) get(class *aeiv1.AgentProviderClass, fp Fingerprint) (_ aei.Launcher, _ Fingerprint, closing <-chan struct{}, _ error) {
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	if e, ok := c.entries[fp]; ok {
-		return e.launcher, nil, nil
+		fp.entry = e.seq
+		return e.launcher, fp, nil, nil
 	}
 	l, err := c.build(class)
 	if err != nil {
-		return nil, nil, err
+		return nil, Fingerprint{}, nil, err
 	}
 	if done := c.retiringLocked(l); done != nil {
-		return nil, done, nil
+		return nil, Fingerprint{}, done, nil
 	}
 	c.seq++
 	c.entries[fp] = entry{name: class.Name, launcher: l, seq: c.seq}
-	return l, nil, nil
+	fp.entry = c.seq
+	return l, fp, nil, nil
 }
 
 // Recheck is the package-level Recheck, which also keeps the cache in step with
-// what the API server says:
+// what the API server says. fp must come from Get.
 //   - When the check passes, fp is the class as it is now, so every other
-//     launcher of that class name is stale and is retired. A check on a launcher
-//     that has already been retired fails with ErrClassChanged instead, so a run
-//     never starts on a closed launcher.
+//     launcher of that class name is stale and is retired. A check whose own
+//     entry has been retired fails with ErrClassChanged instead, and retires
+//     nothing: so a run never starts on a closed launcher, even one whose UID and
+//     spec a rebuilt launcher shares.
 //   - When the check fails, the request is rejected. The launcher built from fp
 //     is retired too, but only if the API server confirms that launcher's own
 //     class is stale. For a named check the read the check already made decides:
@@ -288,21 +307,27 @@ func (c *Cache) get(class *aeiv1.AgentProviderClass, fp Fingerprint) (_ aei.Laun
 //     For a check of the default class that resolved another class (the default
 //     moved) or none, the class is read again by its own name.
 //
+// Either way a check retires only entries that existed before its read began. A
+// reply that arrives late (after a newer check, or after a launcher was built for
+// a newer version of the class) says nothing about what was built since, and
+// must not retire it.
+//
 // A check can fail while the launcher's class is unchanged (the API server could
 // not be read, or the default moved to another class). Then only the request is
 // rejected; runs already holding the launcher are still valid, and it stays. A
 // failed check also removes an entry a lookup inserted after EvictOnDeletion had
 // already handled its class's deletion, which no later event would remove.
 func (c *Cache) Recheck(ctx context.Context, r client.Reader, name string, fp Fingerprint) error {
+	began := c.next()
 	fresh, err := Resolve(ctx, r, name)
 	if err == nil && fp.Matches(fresh) {
-		if !c.retireOthers(fresh.Name, fp) {
+		if !c.pass(fresh.Name, fp, began) {
 			return fmt.Errorf("%w: its launcher was retired", ErrClassChanged)
 		}
 		return nil
 	}
 	if c.staleAfter(ctx, r, name, fp, fresh, err) {
-		c.remove(func(efp Fingerprint, _ entry) bool { return efp == fp })
+		c.remove(func(k Fingerprint, e entry) bool { return k == fp.key() && e.seq < began })
 	}
 	if err != nil {
 		if ctx.Err() != nil {
@@ -313,17 +338,34 @@ func (c *Cache) Recheck(ctx context.Context, r client.Reader, name string, fp Fi
 	return ErrClassChanged
 }
 
-// retireOthers retires every entry for the class name other than fp, which the
-// API server has just confirmed current, and reports whether fp is still cached.
-func (c *Cache) retireOthers(name string, fp Fingerprint) bool {
-	cached := false
-	c.remove(func(efp Fingerprint, e entry) bool {
-		if efp == fp {
-			cached = true
+// next takes the next value of the cache's sequence.
+func (c *Cache) next() uint64 {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	c.seq++
+	return c.seq
+}
+
+// pass records a check, begun at began, that found fp current. It reports false,
+// retiring nothing, if fp's own entry is no longer cached. Otherwise it retires
+// every other entry for the class name that existed before the check's read.
+func (c *Cache) pass(name string, fp Fingerprint, began uint64) bool {
+	c.mu.Lock()
+	if e, ok := c.entries[fp.key()]; !ok || e.seq != fp.entry {
+		c.mu.Unlock()
+		return false
+	}
+	var removed []aei.Launcher
+	for k, e := range c.entries {
+		if e.name == name && k != fp.key() && e.seq < began {
+			delete(c.entries, k)
+			removed = append(removed, e.launcher)
 		}
-		return e.name == name && efp != fp
-	})
-	return cached
+	}
+	retiring := c.beginRetireLocked(removed...)
+	c.mu.Unlock()
+	c.finishRetire(retiring)
+	return true
 }
 
 // staleAfter reports whether a failed check (its resolved class fresh, or its
@@ -331,7 +373,7 @@ func (c *Cache) retireOthers(name string, fp Fingerprint) bool {
 // A read that fails confirms nothing.
 func (c *Cache) staleAfter(ctx context.Context, r client.Reader, name string, fp Fingerprint, fresh *aeiv1.AgentProviderClass, err error) bool {
 	c.mu.Lock()
-	e, ok := c.entries[fp]
+	e, ok := c.entries[fp.key()]
 	c.mu.Unlock()
 	if !ok {
 		return false
@@ -392,6 +434,7 @@ func (c *Cache) Cached(name string) (Fingerprint, bool) {
 			newest, seq = fp, e.seq
 		}
 	}
+	newest.entry = seq
 	return newest, seq > 0
 }
 
