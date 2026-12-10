@@ -340,10 +340,13 @@ that declares nothing cannot satisfy `perRun` or `statePersistence: none`. The
 declaration is read once for each launcher the controller builds and kept with
 that launcher in the shared launcher cache, so a class that is edited, recreated
 or rebound to another provider is admitted against its new launcher's
-declaration. A declaration not read within a short bound is not a mismatch: the
-run is not dispatched, and is retried (the `AgentRun` is requeued; the data plane
-answers a retryable `503`), and the retry uses the declaration once the provider
-gives it. An
+declaration. A declaration not read within a short bound of the provider being
+asked is not a mismatch: the run is not dispatched, and is retried (the
+`AgentRun` is requeued; the data plane answers a retryable `503`). Admissions
+after that bound do not wait again, and the retry uses the declaration once the
+provider gives it. A mismatch found with the provider is final only if the class
+is still the one it was found against; if the class changed meanwhile, the run is
+retried against the class as it is now. An
 omitted requirement states none. Both ingresses (the `AgentRun` reconciler and the
 data-plane dispatch) check this before anything is dispatched; a rejected
 `AgentRun` fails with reason `RuntimeLifecycleNotSatisfied`,

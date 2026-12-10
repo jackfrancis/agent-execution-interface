@@ -209,21 +209,30 @@ func TestDeclarationBelongsToItsLauncher(t *testing.T) {
 }
 
 // TestStuckLookupIsTemporaryAndBounded: a provider whose Lifecycle never returns
-// makes the requirement temporarily uncheckable, never satisfied. Each admission
-// waits at most LookupTimeout, no admission starts another call, and other
+// makes the requirement temporarily uncheckable, never satisfied. The first
+// admission waits LookupTimeout; later ones, past the call's cutoff, return at
+// once rather than waiting again. No admission starts another call, and other
 // launchers are unaffected.
 func TestStuckLookupIsTemporaryAndBounded(t *testing.T) {
 	shortLookups(t, 50*time.Millisecond)
 	stuck := newGated(aei.Lifecycle{})
 	defer close(stuck.gate)
 	d := NewDeclaration(stuck)
+	start := time.Now()
+	if err := CheckLifecycle(context.Background(), class(), d, wantPerRun); !temporary(err) {
+		t.Fatalf("first lookup: CheckLifecycle = %v, want a temporary error", err)
+	}
+	if took := time.Since(start); took < LookupTimeout || took > LookupTimeout+time.Second {
+		t.Fatalf("first lookup waited %s, want about %s", took, LookupTimeout)
+	}
+	shortLookups(t, time.Minute) // a later admission must not wait anew, whatever the timeout
 	for i := 0; i < 3; i++ {
 		start := time.Now()
 		if err := CheckLifecycle(context.Background(), class(), d, wantPerRun); !temporary(err) {
 			t.Fatalf("lookup %d: CheckLifecycle = %v, want a temporary error", i, err)
 		}
-		if took := time.Since(start); took > LookupTimeout+time.Second {
-			t.Fatalf("lookup %d waited %s, want at most about %s", i, took, LookupTimeout)
+		if took := time.Since(start); took > 100*time.Millisecond {
+			t.Fatalf("lookup %d waited %s on a call already past its cutoff", i, took)
 		}
 	}
 	if got := stuck.calls.Load(); got != 1 {

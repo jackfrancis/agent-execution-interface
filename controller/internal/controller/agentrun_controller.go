@@ -109,8 +109,8 @@ func (r *AgentRunReconciler) Reconcile(ctx context.Context, req ctrl.Request) (c
 		return ctrl.Result{}, err
 	}
 	// Admit the runtime lifecycle before dispatch, against what this built
-	// launcher declares (never another launcher of the class): a run that requires a runtime of its own must not land in a
-	// standing, shared actor.
+	// launcher declares (never another launcher of the class): a run that requires
+	// a runtime of its own must not land in a standing, shared actor.
 	// A lifecycle that cannot be read yet is not a mismatch: leave the run
 	// undispatched and unfailed, and let the error requeue it with backoff.
 	if err := admission.CheckLifecycle(ctx, class, built.Lifecycle, run.Spec.Requirements); err != nil {
@@ -121,6 +121,15 @@ func (r *AgentRunReconciler) Reconcile(ctx context.Context, req ctrl.Request) (c
 				return ctrl.Result{}, err
 			}
 			reason = ae.Reason
+		}
+		// A mismatch is final only for the class it was found against. The
+		// lookup can outlast an edit or rebind of the class, so confirm the class
+		// is still that one before failing the run; if not, requeue, and the next
+		// reconcile admits the run against the class as it is now.
+		if reason != admission.ReasonInvalidRequirements {
+			if rerr := recheck(ctx); rerr != nil {
+				return ctrl.Result{}, rerr
+			}
 		}
 		return ctrl.Result{}, r.fail(ctx, &run, reason, err)
 	}

@@ -272,6 +272,19 @@ func (h *Handler) dispatch(w http.ResponseWriter, r *http.Request) {
 				code = http.StatusBadRequest
 			}
 		}
+		// A mismatch is final only for the class it was found against, and the
+		// lookup can outlast an edit or rebind of the class: if the class is no
+		// longer that one, refuse as for any class change, so the caller retries
+		// against the class as it is now.
+		if code == http.StatusUnprocessableEntity {
+			if rerr := h.launchers.Recheck(r.Context(), h.classReader(), app.Spec.ProviderClassName, built.Fingerprint); rerr != nil {
+				if timedOut(w, r) {
+					return
+				}
+				http.Error(w, launchercache.ErrClassChanged.Error(), http.StatusServiceUnavailable)
+				return
+			}
+		}
 		http.Error(w, err.Error(), code)
 		return
 	}

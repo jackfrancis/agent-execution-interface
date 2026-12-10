@@ -6,6 +6,7 @@ package admission
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"sync"
 	"time"
@@ -31,12 +32,12 @@ const (
 	CapabilitySnapshot    = "SNAPSHOT"
 )
 
-// LookupTimeout bounds how long one admission waits for a provider's Lifecycle.
-// The call runs on the reconcile worker or the dispatch request, ahead of the
-// control plane's own bounds, so a provider that blocks there must not hold either
-// for long. A wait that ends before the provider answers leaves the lifecycle
-// unknown for now: admission reports that as temporary, so the run is neither
-// dispatched nor failed, and the lookup keeps running for the retry to use.
+// LookupTimeout bounds how long admissions wait for a provider's Lifecycle,
+// counted from when the call starts. The wait runs on the reconcile worker or the
+// dispatch request, ahead of the control plane's own bounds, so a provider that
+// blocks there must not hold either for long. Until the provider answers, the
+// lifecycle is unknown: admission reports that as temporary, so the run is neither
+// dispatched nor failed, and the call keeps running for a retry to use.
 var LookupTimeout = 2 * time.Second
 
 // Declaration is the declared lifecycle of one built launcher. It calls the
@@ -46,15 +47,18 @@ var LookupTimeout = 2 * time.Second
 // launcher, so a class that is edited, recreated or rebound gets a fresh
 // Declaration for its new launcher, and an answer is only ever applied to the
 // launcher that gave it. Admissions that need the answer while the call runs wait
-// for it, each for at most LookupTimeout, so a provider that answers slowly is
-// still admitted on a retry, and one that never answers costs one goroutine.
+// for it, but only until LookupTimeout after the call started: past that cutoff
+// they return at once, so a provider that never answers holds no worker beyond
+// its first LookupTimeout and costs one goroutine, and one that answers late is
+// admitted on the first retry after it does.
 type Declaration struct {
 	launcher aei.Launcher
 
-	mu   sync.Mutex
-	done chan struct{} // nil until the call starts; closed once lc and err are set
-	lc   aei.Lifecycle
-	err  error // set when the call panicked
+	mu     sync.Mutex
+	done   chan struct{} // nil until the call starts; closed once lc and err are set
+	cutoff time.Time     // when admissions stop waiting for the call
+	lc     aei.Lifecycle
+	err    error // set when the call panicked
 }
 
 // NewDeclaration returns the Declaration of launcher. Nothing is called until an
@@ -64,9 +68,9 @@ func NewDeclaration(launcher aei.Launcher) *Declaration {
 }
 
 // get returns the launcher's declared lifecycle. declared is false when the
-// launcher declares none (a nil Declaration declares none). temporary reports a
-// wait that ended (LookupTimeout, or ctx) before the provider answered: it may yet
-// answer. A panic in the provider is returned as a permanent error.
+// launcher declares none (a nil Declaration declares none). temporary reports
+// that the provider has not answered by the call's cutoff, or before ctx ended: it
+// may yet answer. A panic in the provider is returned as a permanent error.
 func (d *Declaration) get(ctx context.Context) (lc aei.Lifecycle, declared, temporary bool, err error) {
 	if d == nil {
 		return aei.Lifecycle{}, false, false, nil
@@ -78,7 +82,7 @@ func (d *Declaration) get(ctx context.Context) (lc aei.Lifecycle, declared, temp
 	d.mu.Lock()
 	if d.done == nil {
 		done := make(chan struct{})
-		d.done = done
+		d.done, d.cutoff = done, time.Now().Add(LookupTimeout)
 		go func() {
 			defer func() {
 				if v := recover(); v != nil {
@@ -89,7 +93,7 @@ func (d *Declaration) get(ctx context.Context) (lc aei.Lifecycle, declared, temp
 			d.lc = ld.Lifecycle()
 		}()
 	}
-	done := d.done
+	done, cutoff := d.done, d.cutoff
 	d.mu.Unlock()
 
 	select {
@@ -97,7 +101,12 @@ func (d *Declaration) get(ctx context.Context) (lc aei.Lifecycle, declared, temp
 		return d.lc, true, false, d.err
 	default:
 	}
-	timer := time.NewTimer(LookupTimeout)
+	notYet := errors.New("lifecycle lookup has not finished in time")
+	wait := time.Until(cutoff)
+	if wait <= 0 {
+		return aei.Lifecycle{}, true, true, notYet
+	}
+	timer := time.NewTimer(wait)
 	defer timer.Stop()
 	select {
 	case <-done:
@@ -108,7 +117,7 @@ func (d *Declaration) get(ctx context.Context) (lc aei.Lifecycle, declared, temp
 			return d.lc, true, false, d.err
 		default:
 		}
-		return aei.Lifecycle{}, true, true, fmt.Errorf("lifecycle lookup did not finish within %s", LookupTimeout)
+		return aei.Lifecycle{}, true, true, notYet
 	case <-ctx.Done():
 		return aei.Lifecycle{}, true, true, fmt.Errorf("lifecycle lookup: %w", ctx.Err())
 	}

@@ -5,6 +5,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -30,7 +31,12 @@ type slowDurable struct {
 	gate chan struct{}
 }
 
+// slowDurableCalls counts slowDurable Lifecycle calls, so a test can tell when a
+// lookup is in flight.
+var slowDurableCalls atomic.Int32
+
 func (s slowDurable) Lifecycle() aei.Lifecycle {
+	slowDurableCalls.Add(1)
 	<-s.gate
 	return aei.Lifecycle{Durable: true, Multiplexed: true, PersistsState: true}
 }
@@ -127,6 +133,30 @@ func (f *rebindFixture) dispatchPerRun() int {
 // returns it as stored afterwards.
 func (f *rebindFixture) reconcilePerRun() aeiv1.AgentRun {
 	f.t.Helper()
+	key := f.createPerRun()
+	if err := f.reconcile(key); err != nil {
+		f.t.Fatalf("reconcile %s: %v", key.Name, err)
+	}
+	return f.get(key)
+}
+
+func (f *rebindFixture) reconcile(key types.NamespacedName) error {
+	_, err := f.r.Reconcile(context.Background(), ctrl.Request{NamespacedName: key})
+	return err
+}
+
+func (f *rebindFixture) get(key types.NamespacedName) aeiv1.AgentRun {
+	f.t.Helper()
+	var got aeiv1.AgentRun
+	if err := f.c.Get(context.Background(), key, &got); err != nil {
+		f.t.Fatal(err)
+	}
+	return got
+}
+
+// createPerRun creates a perRun AgentRun on the class and returns its key.
+func (f *rebindFixture) createPerRun() types.NamespacedName {
+	f.t.Helper()
 	f.runs++
 	run := &aeiv1.AgentRun{
 		ObjectMeta: metav1.ObjectMeta{
@@ -141,15 +171,7 @@ func (f *rebindFixture) reconcilePerRun() aeiv1.AgentRun {
 	if err := f.c.Create(context.Background(), run); err != nil {
 		f.t.Fatal(err)
 	}
-	key := client.ObjectKeyFromObject(run)
-	if _, err := f.r.Reconcile(context.Background(), ctrl.Request{NamespacedName: key}); err != nil {
-		f.t.Fatalf("reconcile %s: %v", run.Name, err)
-	}
-	var got aeiv1.AgentRun
-	if err := f.c.Get(context.Background(), key, &got); err != nil {
-		f.t.Fatal(err)
-	}
-	return got
+	return client.ObjectKeyFromObject(run)
 }
 
 func dispatchedRun(run aeiv1.AgentRun) bool {
@@ -191,27 +213,79 @@ func TestLifecycleFollowsClassRebindAcrossIngresses(t *testing.T) {
 	}
 }
 
+// slowLookupInFlight resets the slow durable provider for a test and returns a
+// function that waits until n of its lookups are in flight.
+func slowLookupInFlight(t *testing.T) func(n int32) {
+	t.Helper()
+	old := admission.LookupTimeout
+	admission.LookupTimeout = 10 * time.Second
+	t.Cleanup(func() { admission.LookupTimeout = old })
+	slowDurableGate = make(chan struct{})
+	slowDurableCalls.Store(0)
+	return func(n int32) {
+		deadline := time.Now().Add(5 * time.Second)
+		for slowDurableCalls.Load() < n {
+			if time.Now().After(deadline) {
+				t.Fatal("the durable launcher's lookup never started")
+			}
+			time.Sleep(time.Millisecond)
+		}
+	}
+}
+
 // TestRebindDuringLifecycleLookup: a dispatch waiting on the durable launcher's
 // lifecycle while the class is rebound to a per-run provider neither lends its
-// pending answer to the new launcher nor takes the new launcher's answer: the
-// AgentRun admitted against the per-run launcher is dispatched, and the dispatch
-// against the durable launcher is not.
+// pending answer to the new launcher nor takes the new launcher's answer. The
+// AgentRun admitted against the per-run launcher is dispatched. The dispatch
+// against the durable launcher is refused as a class change (a retryable 503),
+// not as a mismatch, because the class it would be rejected for is gone.
 func TestRebindDuringLifecycleLookup(t *testing.T) {
-	defer func(d time.Duration) { admission.LookupTimeout = d }(admission.LookupTimeout)
-	admission.LookupTimeout = 10 * time.Second
-	slowDurableGate = make(chan struct{})
-
+	inFlight := slowLookupInFlight(t)
 	f := newRebindFixture(t, "envtest-slow-durable")
 	codes := make(chan int, 1)
 	go func() { codes <- f.dispatchPerRun() }()
-	time.Sleep(200 * time.Millisecond) // the dispatch is waiting on the durable launcher's lookup
+	inFlight(1)
 
 	f.rebind("envtest-perrun")
 	if run := f.reconcilePerRun(); !dispatchedRun(run) {
 		t.Fatalf("run on the per-run launcher was held up or rejected by the durable launcher's lookup: %+v", run.Status)
 	}
 	close(slowDurableGate)
-	if code := <-codes; code == http.StatusAccepted {
-		t.Fatal("dispatch admitted on the durable launcher after the class was rebound to a per-run one")
+	if code := <-codes; code != http.StatusServiceUnavailable {
+		t.Fatalf("dispatch against the rebound class's old launcher = %d, want 503", code)
+	}
+	// The class unchanged, a mismatch is final.
+	f.rebind("envtest-durable")
+	if code := f.dispatchPerRun(); code != http.StatusUnprocessableEntity {
+		t.Fatalf("dispatch on an unchanged durable class = %d, want 422", code)
+	}
+}
+
+// TestRebindDuringLifecycleLookupRequeuesRun: an AgentRun whose admission waits on
+// the durable launcher's lifecycle while the class is rebound to a per-run
+// provider is not failed for a mismatch with a class that no longer exists: the
+// reconcile returns an error to requeue it, and the retry dispatches it against
+// the per-run launcher.
+func TestRebindDuringLifecycleLookupRequeuesRun(t *testing.T) {
+	inFlight := slowLookupInFlight(t)
+	f := newRebindFixture(t, "envtest-slow-durable")
+	key := f.createPerRun()
+	errs := make(chan error, 1)
+	go func() { errs <- f.reconcile(key) }()
+	inFlight(1)
+
+	f.rebind("envtest-perrun")
+	close(slowDurableGate)
+	if err := <-errs; err == nil {
+		t.Fatal("reconcile returned no error; the run would not be retried against the rebound class")
+	}
+	if run := f.get(key); run.Status.Phase != "" || len(run.Status.Conditions) != 0 {
+		t.Fatalf("run recorded a result for the old class: phase %q, conditions %+v; want untouched", run.Status.Phase, run.Status.Conditions)
+	}
+	if err := f.reconcile(key); err != nil {
+		t.Fatalf("retry: %v", err)
+	}
+	if run := f.get(key); !dispatchedRun(run) {
+		t.Fatalf("retry did not dispatch on the per-run launcher: %+v", run.Status)
 	}
 }
