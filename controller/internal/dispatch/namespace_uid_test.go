@@ -117,9 +117,9 @@ func (f fixedAuth) Authenticate(context.Context, string) (Caller, error) {
 // reviewed is a TokenReview caller whose ServiceAccount has UID uid-sa.
 var reviewed = fixedAuth{ServiceAccountUID: "uid-sa"}
 
-// dispatchWith posts one dispatch, resolving apps and classes through cached and
+// dispatchPinned posts one dispatch, resolving apps and classes through cached and
 // reading live through live (nil: no reader). It returns the status and body.
-func dispatchWith(t *testing.T, auth Authenticator, cached client.Client, live client.Reader) (int, string) {
+func dispatchPinned(t *testing.T, auth Authenticator, cached client.Client, live client.Reader) (int, string) {
 	t.Helper()
 	plane := control.New(control.Config{Secret: []byte("k")})
 	h := NewHandler(plane, auth, cached)
@@ -166,7 +166,7 @@ func TestDispatchPinsOrigin(t *testing.T) {
 	cached := fake.NewClientBuilder().WithScheme(scheme).WithObjects(pyferApp("bound", "pyfer"), uidClass("bound", "test-origin")).Build()
 
 	t.Run("carries the live UID", func(t *testing.T) {
-		if code, body := dispatchWith(t, reviewed, cached, liveWith(ns, sa("uid-sa"), pyferApp("bound", "pyfer"))); code != http.StatusAccepted {
+		if code, body := dispatchPinned(t, reviewed, cached, liveWith(ns, sa("uid-sa"), pyferApp("bound", "pyfer"))); code != http.StatusAccepted {
 			t.Fatalf("status = %d %q, want 202", code, body)
 		}
 		if spec := <-boundLauncher.specs; spec.AppNamespace != "team" || spec.AppNamespaceUID != "uid-team" {
@@ -204,7 +204,7 @@ func TestDispatchPinsOrigin(t *testing.T) {
 		{"no reader", reviewed, cached, nil, http.StatusInternalServerError, "namespace"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			if code, body := dispatchWith(t, tc.auth, tc.cached, tc.live); code != tc.want || !strings.Contains(body, tc.body) {
+			if code, body := dispatchPinned(t, tc.auth, tc.cached, tc.live); code != tc.want || !strings.Contains(body, tc.body) {
 				t.Errorf("status = %d %q, want %d %q", code, body, tc.want, tc.body)
 			}
 			noRun(t, boundLauncher.specs, isolationLauncher.specs)
@@ -219,7 +219,7 @@ func TestDispatchSkipsOriginReads(t *testing.T) {
 	scheme := uidScheme(t)
 	cached := fake.NewClientBuilder().WithScheme(scheme).WithObjects(pyferApp("unbound", "pyfer"), uidClass("unbound", "test-isolation")).Build()
 	live := &countingReader{}
-	if code, body := dispatchWith(t, fixedAuth{}, cached, live); code != http.StatusAccepted {
+	if code, body := dispatchPinned(t, fixedAuth{}, cached, live); code != http.StatusAccepted {
 		t.Fatalf("status = %d %q, want 202", code, body)
 	}
 	if spec := <-isolationLauncher.specs; spec.AppNamespaceUID != "" {
