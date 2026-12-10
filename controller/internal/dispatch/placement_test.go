@@ -2,6 +2,7 @@ package dispatch
 
 import (
 	"context"
+	"encoding/json"
 	"net/http"
 	"net/http/httptest"
 	"strings"
@@ -20,11 +21,9 @@ import (
 	"github.com/jackfrancis/agent-execution-interface/providers/k8sjob"
 )
 
-// placementKube is the cluster "test-k8s-job" creates its Jobs in.
-var placementKube = k8sfake.NewSimpleClientset(
-	&corev1.Namespace{ObjectMeta: metav1.ObjectMeta{Name: "team", UID: types.UID("uid-team")}},
-	&corev1.Namespace{ObjectMeta: metav1.ObjectMeta{Name: "shared"}},
-)
+// placementKube is the cluster "test-k8s-job" creates its Jobs in; each test
+// using it sets a fresh one first, so no Job outlives its test.
+var placementKube *k8sfake.Clientset
 
 // "test-k8s-job" is the real k8s-job provider over placementKube instead of an
 // in-cluster client, with k8s-job's own origin binder.
@@ -46,6 +45,7 @@ func TestDispatchPlacesRunsAsTheClassIsNow(t *testing.T) {
 	ctx := context.Background()
 	scheme := uidScheme(t)
 	ns := &corev1.Namespace{ObjectMeta: metav1.ObjectMeta{Name: "team", UID: types.UID("uid-team")}}
+	placementKube = k8sfake.NewSimpleClientset(ns.DeepCopy(), &corev1.Namespace{ObjectMeta: metav1.ObjectMeta{Name: "shared"}})
 	sa := &corev1.ServiceAccount{ObjectMeta: metav1.ObjectMeta{Name: "pyfer", Namespace: "team", UID: types.UID("uid-sa")}}
 	class := uidClass("placed", "test-k8s-job")
 	class.Spec.Parameters = map[string]string{"namespace": "shared"}
@@ -59,14 +59,19 @@ func TestDispatchPlacesRunsAsTheClassIsNow(t *testing.T) {
 	h.RegisterRoutes(mux)
 	srv := httptest.NewServer(mux)
 	t.Cleanup(srv.Close)
-	// dispatchJob dispatches one run and returns the Job it created.
-	seen := map[string]bool{}
+	// dispatchJob dispatches one run and returns the Job created for that run.
 	dispatchJob := func() batchv1.Job {
 		t.Helper()
 		resp := do(t, http.MethodPost, srv.URL+"/aei/v1alpha1/dispatch", "pyfer", dispatchRequest{App: "pyfer", TaskRef: "item://1", TimeoutSeconds: 30})
-		resp.Body.Close()
+		defer resp.Body.Close()
+		var accepted struct {
+			RunID string `json:"runId"`
+		}
 		if resp.StatusCode != http.StatusAccepted {
 			t.Fatalf("dispatch: status %d, want 202", resp.StatusCode)
+		}
+		if err := json.NewDecoder(resp.Body).Decode(&accepted); err != nil || accepted.RunID == "" {
+			t.Fatalf("dispatch: run id %q, %v", accepted.RunID, err)
 		}
 		for deadline := time.Now().Add(5 * time.Second); time.Now().Before(deadline); time.Sleep(10 * time.Millisecond) {
 			jobs, err := placementKube.BatchV1().Jobs("").List(ctx, metav1.ListOptions{})
@@ -74,13 +79,12 @@ func TestDispatchPlacesRunsAsTheClassIsNow(t *testing.T) {
 				t.Fatal(err)
 			}
 			for _, j := range jobs.Items {
-				if key := j.Namespace + "/" + j.Name; !seen[key] {
-					seen[key] = true
+				if jobRunID(j) == accepted.RunID {
 					return j
 				}
 			}
 		}
-		t.Fatal("no Job was created")
+		t.Fatalf("no Job was created for run %s", accepted.RunID)
 		return batchv1.Job{}
 	}
 
@@ -112,4 +116,16 @@ func TestDispatchPlacesRunsAsTheClassIsNow(t *testing.T) {
 	if placed.Labels["agents.x-k8s.io/runtime-owner"] != "app" {
 		t.Errorf("runtime namespace %q labels = %v, want an app owner", job.Namespace, placed.Labels)
 	}
+}
+
+// jobRunID is the run id a Job's runtime container is given.
+func jobRunID(j batchv1.Job) string {
+	for _, c := range j.Spec.Template.Spec.Containers {
+		for _, e := range c.Env {
+			if e.Name == aei.EnvRunID {
+				return e.Value
+			}
+		}
+	}
+	return ""
 }

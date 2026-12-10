@@ -149,23 +149,31 @@ make public-key KUBECONFIG=/path/to/kubeconfig
     Until it has, a dispatch for an app it still has cached on a literal-namespace
     class skips the live checks above. So add the first per-app class with dispatch
     paused:
-    1. Stop the apps dispatching (scale their callers to zero, say).
-    2. Create the per-app class, stage its runtime namespaces (the upgrade steps
+    1. Stop the apps dispatching new runs.
+    2. Drain what was already accepted. The reference controller keeps queued runs
+       and run status in memory, and a restart forgets them, even runs whose
+       callers already got a 202. Let each caller poll
+       `GET /aei/v1alpha1/runs/{id}` for every run it was given until the run is
+       finished and its result collected. Only then scale the callers to zero.
+    3. Create the per-app class, stage its runtime namespaces (the upgrade steps
        below), and point the apps at the class.
-    3. Restart the controller and wait for it:
+    4. Restart the controller and wait for it:
        `kubectl -n aei-system rollout restart deploy/aei-controller && kubectl -n aei-system rollout status deploy/aei-controller`.
        It opens the dispatch port only after its cache has synced, so it has the
        class and the apps' new classes.
-    4. Resume dispatching.
+    5. Resume dispatching.
 
     Once the controller has a per-app class, it checks every dispatch live, so later
     per-app classes and app moves need no pause.
   - Anyone who can label or annotate namespaces can mark one for any owner, so keep
     that right with cluster admins before selecting on these labels in a
-    NetworkPolicy.
-  - Find an app's runtime namespace with
+    NetworkPolicy. The labels name the app, not the template: an app placed by two
+    classes with different templates has two runtime namespaces with the same
+    labels. To select one placement only, select its exact name
+    (`kubernetes.io/metadata.name`).
+  - Find an app's runtime namespaces (one per template) with
     `kubectl get ns -l agents.x-k8s.io/runtime-origin-namespace=gofer,agents.x-k8s.io/runtime-origin-app=gofer`,
-    or print its name before any run:
+    or print one's name before any run:
     `go -C providers run ./cmd/aei-runtime-namespace -template '{app}-runtime' -namespace gofer -app gofer`
     (an empty `-app` is the pool). The same command prints the manifest AEI would
     create, and checks an existing namespace's marks (below).
@@ -194,8 +202,11 @@ make public-key KUBECONFIG=/path/to/kubeconfig
     3. In each, recreate what the old one had: your egress NetworkPolicies, a
        ServiceAccount the class names, its RBAC or workload identity, pull secrets.
     4. Wherever something selects an old namespace (a NetworkPolicy letting an
-       app's runtime in, say), ADD the new namespace or its owner labels beside it.
-       Keep the old selector: runs still going in the old namespace need it.
+       app's runtime in, say), ADD the new namespace beside it, by its exact name:
+       `kubernetes.io/metadata.name: <new>`. Not by the owner labels: every
+       placement template of the same app gives a namespace with the same origin
+       labels, so a selector on them admits all of them, not just this one. Keep
+       the old selector: runs still going in the old namespace need it.
     5. Re-apply `controller/config/rbac/role.yaml`, then upgrade the controller.
     6. Once an old namespace's last run finishes, remove its selectors from step 4,
        then delete it.
