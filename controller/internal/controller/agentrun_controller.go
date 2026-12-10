@@ -76,6 +76,11 @@ func (r *AgentRunReconciler) Reconcile(ctx context.Context, req ctrl.Request) (c
 		}
 	}()
 
+	// A requirement value the API does not define fails the run on its own spec,
+	// before the class is read or a launcher built for it.
+	if err := admission.ValidateRequirements(run.Spec.Requirements); err != nil {
+		return ctrl.Result{}, r.fail(ctx, &run, admission.ReasonInvalidRequirements, err)
+	}
 	class, err := r.resolveClass(ctx, run.Spec.ProviderClassName)
 	if err != nil {
 		if !launchercache.Unavailable(err) {

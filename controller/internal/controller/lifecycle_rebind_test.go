@@ -123,7 +123,14 @@ func (f *rebindFixture) rebind(provider string) {
 // dispatchPerRun posts a perRun dispatch and returns its status code.
 func (f *rebindFixture) dispatchPerRun() int {
 	f.t.Helper()
-	body := `{"app":"pyfer","taskRef":"item://1","timeoutSeconds":30,"requirements":{"runtimeLifecycle":"perRun"}}`
+	return f.dispatchRequirements(`{"runtimeLifecycle":"perRun"}`)
+}
+
+// dispatchRequirements posts a dispatch whose requirements object is the JSON
+// requirements, and returns its status code.
+func (f *rebindFixture) dispatchRequirements(requirements string) int {
+	f.t.Helper()
+	body := `{"app":"pyfer","taskRef":"item://1","timeoutSeconds":30,"requirements":` + requirements + `}`
 	req, _ := http.NewRequest(http.MethodPost, f.srv.URL+"/aei/v1alpha1/dispatch", strings.NewReader(body))
 	req.Header.Set("Authorization", "Bearer pyfer")
 	resp, err := http.DefaultClient.Do(req)
@@ -162,6 +169,14 @@ func (f *rebindFixture) get(key types.NamespacedName) aeiv1.AgentRun {
 // createPerRun creates a perRun AgentRun on the class and returns its key.
 func (f *rebindFixture) createPerRun() types.NamespacedName {
 	f.t.Helper()
+	return f.createRun(aeiv1.Requirements{RuntimeLifecycle: "perRun"})
+}
+
+// createRun creates an AgentRun on the class with req and returns its key. The
+// fake API server does not apply the CRD schema, so req may hold values the
+// schema would refuse.
+func (f *rebindFixture) createRun(req aeiv1.Requirements) types.NamespacedName {
+	f.t.Helper()
 	f.runs++
 	run := &aeiv1.AgentRun{
 		ObjectMeta: metav1.ObjectMeta{
@@ -170,7 +185,7 @@ func (f *rebindFixture) createPerRun() types.NamespacedName {
 		},
 		Spec: aeiv1.AgentRunSpec{
 			ProviderClassName: f.class, TimeoutSeconds: 30,
-			Requirements: aeiv1.Requirements{RuntimeLifecycle: "perRun"},
+			Requirements: req,
 		},
 	}
 	if err := f.c.Create(context.Background(), run); err != nil {
@@ -443,4 +458,46 @@ func TestTimedOutLookupRetiresDeletedClassLauncher(t *testing.T) {
 			t.Fatalf("run acted on: phase %q, conditions %+v; want untouched", run.Status.Phase, run.Status.Conditions)
 		}
 	})
+}
+
+// TestInvalidRequirementsTouchNoLauncher: a requirement value the API does not
+// define is refused for good (400; the AgentRun failed InvalidRequirements)
+// before the class is read or a launcher built, even alongside a valid one and on
+// a class whose launcher could not be checked, so nothing is left cached and the
+// caller is not told to retry.
+func TestInvalidRequirementsTouchNoLauncher(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		wire string
+		req  aeiv1.Requirements
+	}{
+		{"unknown runtimeLifecycle", `{"runtimeLifecycle":"durable"}`, aeiv1.Requirements{RuntimeLifecycle: "durable"}},
+		{"perRun with unknown statePersistence", `{"runtimeLifecycle":"perRun","statePersistence":"snapshot"}`,
+			aeiv1.Requirements{RuntimeLifecycle: "perRun", StatePersistence: "snapshot"}},
+	} {
+		t.Run(tc.name+"/dispatch", func(t *testing.T) {
+			f := newStaleClassFixture(t)
+			if code := f.dispatchRequirements(tc.wire); code != http.StatusBadRequest {
+				t.Fatalf("dispatch = %d, want 400", code)
+			}
+			if _, ok := f.launchers.Cached(f.class); ok {
+				t.Fatal("a launcher was built for a request that can never be admitted")
+			}
+		})
+		t.Run(tc.name+"/AgentRun", func(t *testing.T) {
+			f := newStaleClassFixture(t)
+			key := f.createRun(tc.req)
+			if err := f.reconcile(key); err != nil {
+				t.Fatalf("reconcile: %v", err)
+			}
+			run := f.get(key)
+			cond := apimeta.FindStatusCondition(run.Status.Conditions, "Finished")
+			if run.Status.Phase != aeiv1.PhaseFailed || cond == nil || cond.Reason != admission.ReasonInvalidRequirements {
+				t.Fatalf("run %+v; want Failed with InvalidRequirements", run.Status)
+			}
+			if _, ok := f.launchers.Cached(f.class); ok {
+				t.Fatal("a launcher was built for a run that can never be admitted")
+			}
+		})
+	}
 }

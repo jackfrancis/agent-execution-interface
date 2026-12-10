@@ -197,6 +197,27 @@ func EffectiveLifecycle(ctx context.Context, class *aeiv1.AgentProviderClass, de
 	return lc, true, false, nil
 }
 
+// ValidateRequirements rejects a runtimeLifecycle or statePersistence value the
+// API does not define (an empty value states no requirement), with an Error of
+// reason InvalidRequirements. It depends on nothing but req, so a caller can run
+// it before resolving the class or building its launcher; CheckLifecycle runs it
+// too.
+func ValidateRequirements(req aeiv1.Requirements) error {
+	switch req.RuntimeLifecycle {
+	case "", aeiv1.RuntimeLifecycleAny, aeiv1.RuntimeLifecyclePerRun:
+	default:
+		return &Error{Reason: ReasonInvalidRequirements, msg: fmt.Sprintf("unknown requirements.runtimeLifecycle %q (want %q or %q)",
+			req.RuntimeLifecycle, aeiv1.RuntimeLifecyclePerRun, aeiv1.RuntimeLifecycleAny)}
+	}
+	switch req.StatePersistence {
+	case "", aeiv1.StatePersistenceNone:
+	default:
+		return &Error{Reason: ReasonInvalidRequirements, msg: fmt.Sprintf("unknown requirements.statePersistence %q (want %q)",
+			req.StatePersistence, aeiv1.StatePersistenceNone)}
+	}
+	return nil
+}
+
 // Constrained reports whether req states a lifecycle requirement that may consult
 // the provider: perRun, or statePersistence none.
 func Constrained(req aeiv1.Requirements) bool {
@@ -215,17 +236,8 @@ func Constrained(req aeiv1.Requirements) bool {
 // Requirements.Isolation is not read here: it is admitted by
 // AgentProviderClass.CheckIsolation.
 func CheckLifecycle(ctx context.Context, class *aeiv1.AgentProviderClass, decl *Declaration, req aeiv1.Requirements) error {
-	switch req.RuntimeLifecycle {
-	case "", aeiv1.RuntimeLifecycleAny, aeiv1.RuntimeLifecyclePerRun:
-	default:
-		return &Error{Reason: ReasonInvalidRequirements, msg: fmt.Sprintf("unknown requirements.runtimeLifecycle %q (want %q or %q)",
-			req.RuntimeLifecycle, aeiv1.RuntimeLifecyclePerRun, aeiv1.RuntimeLifecycleAny)}
-	}
-	switch req.StatePersistence {
-	case "", aeiv1.StatePersistenceNone:
-	default:
-		return &Error{Reason: ReasonInvalidRequirements, msg: fmt.Sprintf("unknown requirements.statePersistence %q (want %q)",
-			req.StatePersistence, aeiv1.StatePersistenceNone)}
+	if err := ValidateRequirements(req); err != nil {
+		return err
 	}
 	wantPerRun := req.RuntimeLifecycle == aeiv1.RuntimeLifecyclePerRun
 	wantNoState := req.StatePersistence == aeiv1.StatePersistenceNone

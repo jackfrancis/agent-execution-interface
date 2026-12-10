@@ -151,7 +151,10 @@ type dispatchRequirements struct {
 }
 
 // requirements returns the admitted fields as a Requirements, or an error naming
-// a field that is present but empty.
+// a field that is present but empty or has a value the API does not define. It
+// is checked as the request is decoded, before the class is resolved or its
+// launcher built, so a request that can never be admitted is a 400 that touches
+// nothing.
 func (d dispatchRequirements) requirements() (aeiv1.Requirements, error) {
 	var out aeiv1.Requirements
 	for _, f := range []struct {
@@ -169,6 +172,9 @@ func (d dispatchRequirements) requirements() (aeiv1.Requirements, error) {
 			return aeiv1.Requirements{}, fmt.Errorf("requirements.%s must not be empty; omit it to state no requirement", f.name)
 		}
 		*f.out = *f.in
+	}
+	if err := admission.ValidateRequirements(out); err != nil {
+		return aeiv1.Requirements{}, err
 	}
 	return out, nil
 }
