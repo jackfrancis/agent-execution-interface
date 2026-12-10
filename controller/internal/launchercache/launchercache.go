@@ -327,9 +327,9 @@ func (c *Cache) get(class *aeiv1.AgentProviderClass, fp Fingerprint) (_ Built, c
 		return Built{}, done, nil
 	}
 	c.seq++
-	e := entry{name: class.Name, launcher: l, lifecycle: admission.NewDeclaration(l), seq: c.seq}
-	c.entries[fp] = e
 	fp.entry = c.seq
+	e := entry{name: class.Name, launcher: l, lifecycle: admission.NewDeclaration(l, c.holdFor(fp, l)), seq: c.seq}
+	c.entries[fp.key()] = e
 	return Built{Launcher: l, Fingerprint: fp, Lifecycle: e.lifecycle}, nil, nil
 }
 
@@ -478,6 +478,26 @@ func (c *Cache) holdLocked(l aei.Launcher) func() {
 		c.mu.Unlock()
 		c.finishRetire(retiring)
 	})
+}
+
+// holdFor returns the hold the lifecycle Declaration of fp's entry, built with
+// launcher l, takes around its provider call: a lease like a run's, so l is not
+// closed while Lifecycle runs, even if the entry is retired meanwhile. It is
+// refused once l is retired and nothing holds it (it is being closed, or has
+// been). A launcher that is not keyable is never closed, so it is always granted
+// and holds nothing.
+func (c *Cache) holdFor(fp Fingerprint, l aei.Launcher) admission.Hold {
+	return func() (func(), bool) {
+		if !keyable(l) {
+			return func() {}, true
+		}
+		c.mu.Lock()
+		defer c.mu.Unlock()
+		if e, ok := c.entries[fp.key()]; (ok && e.seq == fp.entry) || c.holds[l] > 0 {
+			return c.holdLocked(l), true
+		}
+		return nil, false
+	}
 }
 
 // staleAfter reports whether a failed check (its resolved class fresh, or its

@@ -105,36 +105,41 @@ func (r *AgentRunReconciler) Reconcile(ctx context.Context, req ctrl.Request) (c
 		}
 		return ctrl.Result{}, r.reject(ctx, &run, class, "ProviderBuildFailed", err)
 	}
-	// Resolve the class again, from the API server, before dispatching: one
-	// deleted, recreated, edited or terminating since the checks above must not run
-	// with the settings it had then. Requeue, so the next reconcile admits the run
-	// against the class as it is now. The same check runs again when the run
-	// leaves the plane's queue to start; a change in between fails the run. That
-	// check also holds the launcher open until the run's last provider call.
-	if err := r.launcherCache().Recheck(ctx, r.classReader(), run.Spec.ProviderClassName, built.Fingerprint); err != nil {
-		return ctrl.Result{}, err
-	}
 	// Admit the runtime lifecycle before dispatch, against what this built
 	// launcher declares (never another launcher of the class): a run that requires
 	// a runtime of its own must not land in a standing, shared actor.
 	// A lifecycle that cannot be read yet is not a mismatch: leave the run
 	// undispatched and unfailed, and let the error requeue it with backoff.
-	if err := admission.CheckLifecycle(ctx, class, built.Lifecycle, run.Spec.Requirements); err != nil {
-		reason := admission.ReasonInvalidRequirements
+	lifecycleErr := admission.CheckLifecycle(ctx, class, built.Lifecycle, run.Spec.Requirements)
+	lifecycleReason := ""
+	if lifecycleErr != nil {
+		lifecycleReason = admission.ReasonInvalidRequirements
 		var ae *admission.Error
-		if errors.As(err, &ae) {
+		if errors.As(lifecycleErr, &ae) {
 			if ae.Temporary {
-				return ctrl.Result{}, err
+				return ctrl.Result{}, lifecycleErr
 			}
-			reason = ae.Reason
+			lifecycleReason = ae.Reason
 		}
-		if reason == admission.ReasonInvalidRequirements {
-			return ctrl.Result{}, r.fail(ctx, &run, reason, err) // the run's own spec; no class involved
+		if lifecycleReason == admission.ReasonInvalidRequirements {
+			return ctrl.Result{}, r.fail(ctx, &run, lifecycleReason, lifecycleErr) // the run's own spec; no class involved
 		}
-		// A mismatch is final only for the class it was found against, and the
-		// lookup can outlast an edit or rebind of the class: reject confirms the
-		// class is unchanged first, and otherwise requeues the run.
-		return ctrl.Result{}, r.reject(ctx, &run, class, reason, err)
+	}
+	// Resolve the class again, from the API server, before acting on the checks
+	// above: one deleted, recreated, edited or terminating since must not run with
+	// the settings it had then, nor fail the run for them. This runs after the
+	// lifecycle lookup, which can take a while, and checks the exact launcher that
+	// answered it, so neither an admission nor a rejection is acted on once that
+	// launcher is retired (even by an edit rolled back to the same spec). Requeue,
+	// so the next reconcile admits the run against the class as it is now. The
+	// same check runs again when the run leaves the plane's queue to start; a
+	// change in between fails the run. That check also holds the launcher open
+	// until the run's last provider call.
+	if err := r.launcherCache().Recheck(ctx, r.classReader(), run.Spec.ProviderClassName, built.Fingerprint); err != nil {
+		return ctrl.Result{}, err
+	}
+	if lifecycleErr != nil {
+		return ctrl.Result{}, r.fail(ctx, &run, lifecycleReason, lifecycleErr)
 	}
 	startLease := func(ctx context.Context) (func(), error) {
 		return r.launcherCache().Lease(ctx, r.classReader(), run.Spec.ProviderClassName, built.Fingerprint)

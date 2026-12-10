@@ -51,8 +51,14 @@ var LookupTimeout = 2 * time.Second
 // they return at once, so a provider that never answers holds no worker beyond
 // its first LookupTimeout and costs one goroutine, and one that answers late is
 // admitted on the first retry after it does.
+//
+// The call can outlive every admission waiting on it, so it holds the launcher
+// open itself: it takes a hold before calling Lifecycle and releases it once
+// Lifecycle returns (or panics), and a launcher already being closed is not
+// called at all.
 type Declaration struct {
 	launcher aei.Launcher
+	hold     Hold
 
 	mu     sync.Mutex
 	done   chan struct{} // nil until the call starts; closed once lc and err are set
@@ -61,10 +67,16 @@ type Declaration struct {
 	err    error // set when the call panicked
 }
 
-// NewDeclaration returns the Declaration of launcher. Nothing is called until an
+// Hold keeps a launcher from being closed until release is called. ok is false
+// when the launcher is already retired and unheld (being closed, or closed), so
+// it must not be called.
+type Hold func() (release func(), ok bool)
+
+// NewDeclaration returns the Declaration of launcher, which takes hold (nil:
+// nothing to hold) around its Lifecycle call. Nothing is called until an
 // admission needs it.
-func NewDeclaration(launcher aei.Launcher) *Declaration {
-	return &Declaration{launcher: launcher}
+func NewDeclaration(launcher aei.Launcher, hold Hold) *Declaration {
+	return &Declaration{launcher: launcher, hold: hold}
 }
 
 // get returns the launcher's declared lifecycle. declared is false when the
@@ -81,6 +93,16 @@ func (d *Declaration) get(ctx context.Context) (lc aei.Lifecycle, declared, temp
 	}
 	d.mu.Lock()
 	if d.done == nil {
+		release := func() {}
+		if d.hold != nil {
+			var ok bool
+			if release, ok = d.hold(); !ok {
+				d.mu.Unlock()
+				// Retired: the caller's own recheck of this launcher fails too, and
+				// its retry is admitted against the launcher that replaced it.
+				return aei.Lifecycle{}, true, true, errors.New("lifecycle lookup: the launcher has been retired")
+			}
+		}
 		done := make(chan struct{})
 		d.done, d.cutoff = done, time.Now().Add(LookupTimeout)
 		go func() {
@@ -88,6 +110,7 @@ func (d *Declaration) get(ctx context.Context) (lc aei.Lifecycle, declared, temp
 				if v := recover(); v != nil {
 					d.err = fmt.Errorf("lifecycle lookup panicked: %v", v)
 				}
+				release()
 				close(done) // publishes lc and err to every reader of done
 			}()
 			d.lc = ld.Lifecycle()

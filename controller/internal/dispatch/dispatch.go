@@ -285,10 +285,16 @@ func (h *Handler) dispatch(w http.ResponseWriter, r *http.Request) {
 				return
 			}
 		}
-		// A mismatch is final only for the class it was found against, and the
-		// lookup can outlast an edit or rebind of the class: if the class is no
-		// longer that one, refuse as for any class change.
-		if h.denialStale(w, r, app.Spec.ProviderClassName, class) {
+		// A mismatch is final only for the launcher that answered it, and the
+		// lookup can outlast an edit or rebind of the class: if that exact
+		// launcher is no longer current (even after an edit rolled back to the
+		// same spec), refuse as for any class change. The check also retires the
+		// launcher if its class is confirmed stale.
+		if err := h.launchers.Recheck(r.Context(), h.classReader(), app.Spec.ProviderClassName, built.Fingerprint); err != nil {
+			if timedOut(w, r) {
+				return
+			}
+			http.Error(w, launchercache.ErrClassChanged.Error(), http.StatusServiceUnavailable)
 			return
 		}
 		http.Error(w, err.Error(), http.StatusUnprocessableEntity)
@@ -435,10 +441,10 @@ func (h *Handler) launcherForClass(ctx context.Context, class *aeiv1.AgentProvid
 }
 
 // denialStale confirms, against the API server, the class a request is about to
-// be denied over (403 for identity, 422 for isolation or a run requirement). The
-// class came from the informer cache, which can briefly hold an obsolete copy (a
-// grant already added, an isolation setting already fixed), and an authorized
-// caller must not be told no over it. If the class has changed, or cannot be read, it answers the
+// be denied over (403 for identity, 422 for isolation). The class came from the
+// informer cache, which can briefly hold an obsolete copy (a grant already added,
+// an isolation setting already fixed), and an authorized caller must not be told
+// no over it. If the class has changed, or cannot be read, it answers the
 // documented retryable 503 and returns true; if the API server has the same class,
 // it returns false and the denial stands.
 func (h *Handler) denialStale(w http.ResponseWriter, r *http.Request, name string, class *aeiv1.AgentProviderClass) bool {

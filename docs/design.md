@@ -344,9 +344,12 @@ declaration. A declaration not read within a short bound of the provider being
 asked is not a mismatch: the run is not dispatched, and is retried (the
 `AgentRun` is requeued; the data plane answers a retryable `503`). Admissions
 after that bound do not wait again, and the retry uses the declaration once the
-provider gives it. A mismatch found with the provider is final only if the class
-is still the one it was found against; if the class changed meanwhile, the run is
-retried against the class as it is now. An
+provider gives it. The provider's answer, admit or reject, is acted on only if
+the launcher that gave it is still the class's current launcher (checked against
+the API server after the lookup); if the class was edited, rebound, rolled back
+or deleted meanwhile, the run is retried against the class as it is now. The
+lookup holds its launcher open until `Lifecycle()` returns, so the launcher is
+not closed under the provider call even once retired. An
 omitted requirement states none. Both ingresses (the `AgentRun` reconciler and the
 data-plane dispatch) check this before anything is dispatched; a rejected
 `AgentRun` fails with reason `RuntimeLifecycleNotSatisfied`,

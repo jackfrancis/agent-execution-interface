@@ -127,8 +127,8 @@ dispatched. A requirement the class's own capabilities rule out (`DURABLE` or
 `MULTIPLEXED` against `perRun`, `SNAPSHOT` against `statePersistence: none`) is
 refused with `422` without consulting the provider. When the provider's lifecycle
 cannot be read in time, the answer is a retryable `503` with `Retry-After`, and
-nothing was started. A mismatch found while the class was being edited or rebound
-is answered with the same `503` as any other class change, not `422`. Dispatch is **non-blocking** — the run outlives the request; its
+nothing was started. A mismatch found while the class was being edited, rebound
+or deleted is answered with the same `503` as any other class change, not `422`. Dispatch is **non-blocking** — the run outlives the request; its
 outcome lands off-API (below).
 
 Dispatch is also **bounded**. The control plane runs at most
