@@ -327,7 +327,11 @@ func (c *Cache) get(class *aeiv1.AgentProviderClass, fp Fingerprint) (_ aei.Laun
 //     moved) or none, the class is read again by its own name.
 //
 // Either way a check retires only entries that existed before its read began,
-// and a failed check only one that no check begun since has confirmed. A reply
+// and only ones that no check begun since has confirmed. A passing reply that
+// finds another launcher of the class confirmed by a check begun after its own
+// read conflicts with that newer confirmation, which may have read a newer
+// version: it retires nothing and fails its own request with ErrClassChanged
+// (the class changed while it was checked; the caller retries). A reply
 // that arrives late (after a newer check, or after a launcher was built for a
 // newer version of the class) says nothing about what was built or confirmed
 // since, and must not retire it: the class can be edited and rolled back while an
@@ -358,9 +362,12 @@ func (c *Cache) check(ctx context.Context, r client.Reader, name string, fp Fing
 	began := c.next()
 	fresh, err := Resolve(ctx, r, name)
 	if err == nil && fp.Matches(fresh) {
-		release, ok := c.pass(fresh.Name, fp, began, hold)
-		if !ok {
+		release, res := c.pass(fresh.Name, fp, began, hold)
+		switch res {
+		case ownRetired:
 			return nil, fmt.Errorf("%w: its launcher was retired", ErrClassChanged)
+		case conflicted:
+			return nil, fmt.Errorf("%w: it changed while it was checked", ErrClassChanged)
 		}
 		return release, nil
 	}
@@ -376,6 +383,15 @@ func (c *Cache) check(ctx context.Context, r client.Reader, name string, fp Fing
 	return nil, ErrClassChanged
 }
 
+// passResult is what pass made of a passing reply.
+type passResult int
+
+const (
+	passed     passResult = iota
+	ownRetired            // fp's own entry is no longer cached
+	conflicted            // another entry was confirmed by a newer check
+)
+
 // next takes the next value of the cache's sequence.
 func (c *Cache) next() uint64 {
 	c.mu.Lock()
@@ -384,17 +400,25 @@ func (c *Cache) next() uint64 {
 	return c.seq
 }
 
-// pass records a check, begun at began, that found fp current. It reports false,
-// retiring nothing, if fp's own entry is no longer cached. Otherwise it marks
-// fp's entry confirmed, retires every other entry for the class name that
-// existed before the check's read, and, when hold is set, takes a lease on fp's
+// pass records a check, begun at began, that found fp current. It changes
+// nothing if fp's own entry is no longer cached (ownRetired), or if another entry
+// for the class name was confirmed by a check begun after this one's read
+// (conflicted): that check may have read a newer version. Otherwise it marks
+// fp's entry confirmed, retires every other entry for the class name that is
+// settled before the check's read, and, when hold is set, takes a lease on fp's
 // launcher and returns its release.
-func (c *Cache) pass(name string, fp Fingerprint, began uint64, hold bool) (func(), bool) {
+func (c *Cache) pass(name string, fp Fingerprint, began uint64, hold bool) (func(), passResult) {
 	c.mu.Lock()
 	own, ok := c.entries[fp.key()]
 	if !ok || own.seq != fp.entry {
 		c.mu.Unlock()
-		return nil, false
+		return nil, ownRetired
+	}
+	for k, e := range c.entries {
+		if e.name == name && k != fp.key() && e.checked >= began {
+			c.mu.Unlock()
+			return nil, conflicted
+		}
 	}
 	c.seq++
 	own.checked = c.seq
@@ -405,7 +429,7 @@ func (c *Cache) pass(name string, fp Fingerprint, began uint64, hold bool) (func
 	}
 	var removed []aei.Launcher
 	for k, e := range c.entries {
-		if e.name == name && k != fp.key() && e.seq < began {
+		if e.name == name && k != fp.key() && e.settledBefore(began) {
 			delete(c.entries, k)
 			removed = append(removed, e.launcher)
 		}
@@ -413,7 +437,7 @@ func (c *Cache) pass(name string, fp Fingerprint, began uint64, hold bool) (func
 	retiring := c.beginRetireLocked(removed...)
 	c.mu.Unlock()
 	c.finishRetire(retiring)
-	return release, true
+	return release, passed
 }
 
 // holdLocked takes a lease on l and returns its release. A launcher that is not

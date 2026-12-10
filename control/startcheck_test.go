@@ -309,3 +309,54 @@ func TestLateStartLeaseIsReleased(t *testing.T) {
 		t.Fatalf("launched %d after a late start lease; want 0", l.launched)
 	}
 }
+
+// slowCapability is a provider whose PullsCredential, which takes no context,
+// returns when gate closes.
+type slowCapability struct {
+	countingLauncher
+	entered, gate    chan struct{}
+	released         func() bool // whether the run's lease was released
+	hostCalled       atomic.Bool
+	hostAfterRelease atomic.Bool
+}
+
+func (s *slowCapability) PullsCredential() bool { close(s.entered); <-s.gate; return true }
+func (s *slowCapability) TicketActorHost(aei.RunSpec) string {
+	s.hostCalled.Store(true)
+	s.hostAfterRelease.Store(s.released())
+	return "actor"
+}
+
+// A credential capability call that outlives the create timeout keeps the run's
+// start lease until it returns: the run fails at the timeout and gives back its
+// create slot, but the lease (the launcher) is released only after the provider
+// call, and the calls it makes after, have returned.
+func TestStartLeaseOutlivesCapabilityCall(t *testing.T) {
+	p := New(Config{Secret: []byte("k"), Logger: quietLog, MaxConcurrentCreates: 1, CreateTimeout: 50 * time.Millisecond})
+	lease := newLeaseProbe()
+	l := &slowCapability{entered: make(chan struct{}), gate: make(chan struct{}), released: lease.isReleased}
+	id, err := p.Submit(context.Background(), l, aei.RunSpec{ID: "run-capability", Deadline: 10 * time.Second},
+		WithStartLease(func(context.Context) (func(), error) { return lease.release, nil }))
+	if err != nil {
+		t.Fatal(err)
+	}
+	<-l.entered
+	waitFailed(t, p, id)
+	// The create slot is free for another run while the capability call goes on.
+	other := &countingLauncher{}
+	if res, err := p.RunWithOptions(context.Background(), other, aei.RunSpec{ID: "other", Deadline: 5 * time.Second}, WithProviderClass("other")); err != nil || res.Err != nil {
+		t.Fatalf("another run with the slot freed = %v, %v", res.Err, err)
+	}
+	time.Sleep(50 * time.Millisecond)
+	if lease.isReleased() {
+		t.Fatal("start lease released while PullsCredential was still running")
+	}
+	close(l.gate)
+	lease.waitReleased(t)
+	if !l.hostCalled.Load() || l.hostAfterRelease.Load() {
+		t.Fatalf("TicketActorHost called=%v, after the lease was released=%v; want called, before", l.hostCalled.Load(), l.hostAfterRelease.Load())
+	}
+	if l.launched != 0 {
+		t.Fatalf("a run that timed out was launched %d times", l.launched)
+	}
+}

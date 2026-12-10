@@ -607,8 +607,10 @@ func WithStartCheck(check func(ctx context.Context) error) SubmitOption {
 // WithStartLease is WithStartCheck for a check that, when it passes, holds
 // something the run's provider calls need (the cached launcher, which must not be
 // closed under them) and returns a release for it. The plane calls release once
-// it has made its last call to the provider for the run: after Launch or Await
-// returns, or as soon as the run fails before reaching the provider. A check
+// every call it made to the provider for the run has returned: after Launch or
+// Await returns, or as soon as the run fails before reaching the provider, but
+// never before a credential capability call (PullsCredential, TicketActorHost)
+// that outlived the create timeout has returned. A check
 // whose result arrives after the create budget ended is released at once, since
 // the run will not use it. A failed check should return a nil release; one it
 // returns anyway is called at once. It replaces any start check set before it.
@@ -927,8 +929,10 @@ func (p *Plane) race(ctx context.Context, launcher aei.Launcher, spec aei.RunSpe
 		// and at most twice MaxConcurrentCreates checks per provider are
 		// outstanding: a check that hangs costs this run its slot at the create
 		// timeout, never another provider's runs, and its late result is dropped.
-		// A lease the check takes (WithStartLease) is released when this goroutine
-		// ends, after the run's last provider call, or at once if it came too late.
+		// A lease the check takes (WithStartLease) is released once this goroutine
+		// and every provider call it started have returned (refs), or at once if
+		// it came too late.
+		var refs leaseRefs
 		if startCheck != nil {
 			permits, donePermits := p.providerPermits("StartCheck", provKey)
 			var (
@@ -957,7 +961,8 @@ func (p *Plane) race(ctx context.Context, launcher aei.Launcher, spec aei.RunSpe
 				if err != nil {
 					rel() // passed just as the budget ended: the run will not use it
 				} else {
-					defer rel()
+					refs.start(rel)
+					defer refs.leave()
 				}
 			}
 			if err == nil && checkErr != nil {
@@ -977,7 +982,7 @@ func (p *Plane) race(ctx context.Context, launcher aei.Launcher, spec aei.RunSpe
 		// Minting runs under the deadline too: a slow credential issuer cannot
 		// hold the run open, and a run whose deadline passed while its credential
 		// was minted is never handed to the provider.
-		cred, err := p.mintWithin(createCtx, launcher, spec, provKey)
+		cred, err := p.mintWithin(createCtx, launcher, spec, provKey, refs.hold)
 		if ctx.Err() != nil {
 			err = context.Cause(ctx)
 		} else if err != nil {
@@ -1066,6 +1071,50 @@ func (p *Plane) race(ctx context.Context, launcher aei.Launcher, spec aei.RunSpe
 		default:
 			return aei.Result{Err: cause}, getHandle(), cause // Dispatch never accepted the run
 		}
+	}
+}
+
+// leaseRefs counts the references to a run's start lease (WithStartLease): the
+// run's own goroutine, and each provider call it started that can outlive it (a
+// credential capability call past the create timeout). The lease is released
+// when the last of them lets go. The zero value holds no lease, and hold on it
+// takes nothing.
+type leaseRefs struct {
+	mu      sync.Mutex
+	n       int
+	release func()
+}
+
+// start makes release the lease, with one reference, the caller's, which it gives
+// back with leave.
+func (l *leaseRefs) start(release func()) {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	l.n, l.release = 1, release
+}
+
+// hold takes another reference for a call that may outlive the caller, and
+// returns the func that gives it back. The caller must still hold its own.
+func (l *leaseRefs) hold() func() {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	if l.release == nil {
+		return func() {}
+	}
+	l.n++
+	return sync.OnceFunc(l.leave)
+}
+
+// leave gives back one reference, releasing the lease if it was the last.
+func (l *leaseRefs) leave() {
+	l.mu.Lock()
+	var release func()
+	if l.n--; l.n == 0 {
+		release, l.release = l.release, nil
+	}
+	l.mu.Unlock()
+	if release != nil {
+		release()
 	}
 }
 
@@ -1214,11 +1263,18 @@ func resultOf(st RunState) aei.Result {
 //
 // The claims, including their expiry, are computed inside each step once it holds
 // its permit, so waiting for capacity does not shorten the credential's life.
-func (p *Plane) mintWithin(ctx context.Context, launcher aei.Launcher, spec aei.RunSpec, provKey any) (aei.Credential, error) {
+func (p *Plane) mintWithin(ctx context.Context, launcher aei.Launcher, spec aei.RunSpec, provKey any, hold func() func()) (aei.Credential, error) {
 	pulls := false
 	var actorHost string
 	if pl, ok := launcher.(aei.PullCredentialLauncher); ok {
 		permits, done := p.providerPermits("PullsCredential", provKey)
+		// These provider calls can outlive ctx on bounded's goroutine; they hold
+		// the run's start lease (hold) until they return, so the launcher is not
+		// closed under them.
+		if hold != nil {
+			unhold, givePermit := hold(), done
+			done = func() { givePermit(); unhold() }
+		}
 		if err := p.bounded(ctx, permits, done, spec.ID, "PullsCredential", func() {
 			pulls = pl.PullsCredential()
 			if pulls {

@@ -347,7 +347,7 @@ func TestActorBoundTicketAttestsRunAndActor(t *testing.T) {
 func TestActorBoundTicketNeedsTarget(t *testing.T) {
 	p := New(Config{Secret: []byte("k")})
 	launcher := &boundPullAsync{fakeAsync: &fakeAsync{dispatched: make(chan aei.Credential, 1)}}
-	if _, err := p.mintWithin(context.Background(), launcher, aei.RunSpec{ID: "run-bound"}, "bound"); err == nil {
+	if _, err := p.mintWithin(context.Background(), launcher, aei.RunSpec{ID: "run-bound"}, "bound", nil); err == nil {
 		t.Fatal("actor-bound launcher issued a ticket with no target")
 	}
 }

@@ -1292,3 +1292,87 @@ func TestLeaseDefersClose(t *testing.T) {
 		}
 	})
 }
+
+// gatedReader pauses each Get before it reads, until resume closes, so the read
+// sees whatever the API server holds by then.
+type gatedReader struct {
+	reply           client.Reader
+	reached, resume chan struct{}
+}
+
+func (g *gatedReader) Get(ctx context.Context, key client.ObjectKey, obj client.Object, opts ...client.GetOption) error {
+	close(g.reached)
+	<-g.resume
+	return g.reply.Get(ctx, key, obj, opts...)
+}
+
+func (g *gatedReader) List(ctx context.Context, list client.ObjectList, opts ...client.ListOption) error {
+	return g.reply.List(ctx, list, opts...)
+}
+
+// A passing reply never retires a launcher that a check begun after its read
+// has confirmed. During an A → B → A rollback, a check whose reply read B
+// arrives after another check confirmed the restored A: the B reply conflicts
+// with that newer confirmation, so it fails its own request and retires nothing.
+// The A launcher stays open for the run admitted on it, and the next check of A
+// retires the B launcher.
+func TestLatePassSparesEntryConfirmedSince(t *testing.T) {
+	ctx := context.Background()
+	scheme := classScheme(t)
+	api := fake.NewClientBuilder().WithScheme(scheme).WithObjects(baseClass()).Build()
+	roll := func(ns string) *aeiv1.AgentProviderClass {
+		t.Helper()
+		cl, err := Resolve(ctx, api, "standard")
+		if err != nil {
+			t.Fatal(err)
+		}
+		cl.Spec.Parameters["namespace"] = ns
+		if err := api.Update(ctx, cl); err != nil {
+			t.Fatal(err)
+		}
+		return cl
+	}
+	c := New(func(*aeiv1.AgentProviderClass) (aei.Launcher, error) { return &closingLauncher{}, nil })
+	la, fpA, err := c.Get(ctx, baseClass())
+	if err != nil {
+		t.Fatal(err)
+	}
+	// A's check begins; its read reaches the API server only after the rollback.
+	slowA := &gatedReader{reply: api, reached: make(chan struct{}), resume: make(chan struct{})}
+	aDone := make(chan error, 1)
+	go func() { aDone <- c.Recheck(ctx, slowA, "standard", fpA) }()
+	<-slowA.reached
+	// The class is edited to B; a B request's check reads B, and its reply is held.
+	lb, fpB, err := c.Get(ctx, roll("intermediate"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	heldB := &heldReader{reply: api, copied: make(chan struct{}), resume: make(chan struct{})}
+	bDone := make(chan error, 1)
+	go func() { bDone <- c.Recheck(ctx, heldB, "standard", fpB) }()
+	<-heldB.copied
+	// Rolled back to A: A's check reads the restored class and admits its run.
+	roll(baseClass().Spec.Parameters["namespace"])
+	close(slowA.resume)
+	if err := <-aDone; err != nil {
+		t.Fatalf("restored A: %v", err)
+	}
+	close(heldB.resume)
+	if err := <-bDone; !errors.Is(err, ErrClassChanged) {
+		t.Fatalf("late B reply after A was confirmed = %v, want ErrClassChanged", err)
+	}
+	c.waitRetired()
+	if la.(*closingLauncher).closed.Load() != 0 {
+		t.Fatal("the late B reply closed the confirmed A launcher")
+	}
+	release, err := c.Lease(ctx, api, "standard", fpA)
+	if err != nil {
+		t.Fatalf("start check of the admitted A run: %v", err)
+	}
+	release()
+	c.waitRetired()
+	if la.(*closingLauncher).closed.Load() != 0 || lb.(*closingLauncher).closed.Load() != 1 {
+		t.Fatalf("after A's start check: A closed %d, B closed %d; want 0 and 1",
+			la.(*closingLauncher).closed.Load(), lb.(*closingLauncher).closed.Load())
+	}
+}
