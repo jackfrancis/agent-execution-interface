@@ -84,8 +84,9 @@ make public-key KUBECONFIG=/path/to/kubeconfig
   `make register-app` adds only the app it registers, and `make allow-tenant
   CLASS=<class> TENANT_NS=<namespace> [TENANT_APP=<app>]` adds any other (it only
   ever adds, so it is safe to re-run). Re-installing a class (`make samples`,
-  `providers`, `*-enable`) patches only the fields its sample sets, so tenants and
-  grants are kept. See
+  `providers`, `*-enable`) patches only the fields its sample sets, and never the
+  class's placement, tenants or identity grants (a sample's placement is a default
+  for a new class only), so the administrator's policy is kept. See
   [docs/dispatch-plane.md](docs/dispatch-plane.md#class-use-and-placement).
 - `k8s-job` needs no extra substrate. The `isolated` class (`PROVIDERS=agent-sandbox`,
   after `make install-agent-sandbox`) puts an isolation RuntimeClass on every run's

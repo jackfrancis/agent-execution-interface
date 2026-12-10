@@ -76,7 +76,9 @@ spec:
   # ActorTemplate). AEI cannot verify that placement, so it refuses tenant runs on
   # this class unless the class accepts that explicitly. It still checks the
   # placement parameters as written (templateNamespace may not be a protected
-  # namespace). Remove this to refuse durable tenant runs.
+  # namespace). This is a default for a new class only: re-installing never
+  # patches placement, so removing allowUnverified from the live class to refuse
+  # durable tenant runs sticks.
   placement:
     allowUnverified: true
   # No tenants here: a class with none refuses every run until an administrator

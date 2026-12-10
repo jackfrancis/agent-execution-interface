@@ -113,8 +113,9 @@ AUTHORITY     = KUBECTL="$(KUBECTL)" hack/authority/authority.sh
 # with no tenants refuses every run): ALLOW_TENANT <class> <namespace> [<app>].
 ALLOW_TENANT  = KUBECTL="$(KUBECTL)" hack/allowtenant/allow.sh
 # Installs a provider class from a manifest without taking it over: creates it, or
-# merge-patches only the fields the manifest sets, so tenants and grants an admin
-# added are kept: CLASS_APPLY <class> <manifest|->.
+# merge-patches only the fields the manifest sets, never its placement, tenants or
+# identity grants (a manifest's are defaults for a new class), so the admin's
+# policy is kept: CLASS_APPLY <class> <manifest|->.
 CLASS_APPLY   = KUBECTL="$(KUBECTL)" hack/classapply/apply.sh
 # The k8s-job sample's runtime namespace. It is created only if missing and then
 # managed only while it carries the samples' label, so an existing namespace of the

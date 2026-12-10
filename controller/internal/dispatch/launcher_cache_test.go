@@ -534,10 +534,11 @@ func TestDispatchAcceptedRunRechecksClassAtStart(t *testing.T) {
 	}
 }
 
-// A request is denied (403 for identity, 422 for isolation) only over a class the
-// API server confirms. When the informer cache still holds a copy that denies an
-// authorized request (a grant already added, an isolation setting already
-// fixed), or the API server cannot be read, the caller gets the retryable 503
+// A request is denied (403 for class use, identity or placement, 422 for
+// isolation) only over a class the API server confirms. When the informer cache
+// still holds a copy that denies an authorized request (a tenant or grant already
+// added, a placement or isolation setting already fixed), or the API server cannot
+// be read, the caller gets the retryable 503
 // and nothing starts; once the API server has the same denying class, the denial
 // stands.
 func TestDispatchConfirmsCachedDenial(t *testing.T) {
@@ -547,6 +548,8 @@ func TestDispatchConfirmsCachedDenial(t *testing.T) {
 		edit func(*aeiv1.AgentProviderClass)
 	}{
 		{"identity not granted", http.StatusForbidden, func(c *aeiv1.AgentProviderClass) { c.Spec.IdentityGrants = nil }},
+		{"tenant not listed", http.StatusForbidden, func(c *aeiv1.AgentProviderClass) { c.Spec.Tenants = nil }},
+		{"placement protected", http.StatusForbidden, func(c *aeiv1.AgentProviderClass) { c.Spec.Parameters["namespace"] = "kube-system" }},
 		{"isolation not offered", http.StatusUnprocessableEntity, func(c *aeiv1.AgentProviderClass) {
 			c.Spec.DefaultIsolationClass, c.Spec.Capabilities = "gvisor", []string{"ISOLATION:kata"}
 		}},

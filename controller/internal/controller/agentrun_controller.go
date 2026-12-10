@@ -89,7 +89,7 @@ func (r *AgentRunReconciler) Reconcile(ctx context.Context, req ctrl.Request) (c
 	// the class applies, whatever identity the run requests (none included).
 	if err := classpolicy.AuthorizeUse(class, run.Namespace, ""); err != nil {
 		ctrl.LoggerFrom(ctx).Info("provider class use refused", "reason", err.Error())
-		return ctrl.Result{}, r.fail(ctx, &run, "ClassNotPermitted", classpolicy.Tenant(err))
+		return ctrl.Result{}, r.reject(ctx, &run, class, "ClassNotPermitted", classpolicy.Tenant(err))
 	}
 	spec := toRunSpec(&run, class)
 	// Admit isolation before anything is dispatched: a run that cannot get the
@@ -113,7 +113,7 @@ func (r *AgentRunReconciler) Reconcile(ctx context.Context, req ctrl.Request) (c
 	}
 	if err := classpolicy.CheckPlacement(class, launcher, spec); err != nil {
 		ctrl.LoggerFrom(ctx).Error(err, "provider class placement refused", "namespace", run.Namespace)
-		return ctrl.Result{}, r.fail(ctx, &run, "PlacementNotPermitted", classpolicy.Tenant(err))
+		return ctrl.Result{}, r.reject(ctx, &run, class, "PlacementNotPermitted", classpolicy.Tenant(err))
 	}
 	// Resolve the class again, from the API server, before dispatching: one
 	// deleted, recreated, edited or terminating since the checks above must not run
@@ -217,10 +217,11 @@ func (r *AgentRunReconciler) launcherCache() *launchercache.Cache {
 
 // reject fails the run for a decision made against class, once the API server
 // confirms class is still current. class came from the informer cache, which can
-// briefly hold an obsolete copy (a provider name or grant already corrected), and
-// a run must not be failed for good over what only that copy says. If the class
-// has changed, or the API server cannot be read, the error is returned instead,
-// and the run is admitted again on its requeue against the class as it is then.
+// briefly hold an obsolete copy (a provider name, tenant, grant or placement
+// already corrected), and a run must not be failed for good over what only that
+// copy says. If the class has changed, or the API server cannot be read, the error
+// is returned instead, and the run is admitted again on its requeue against the
+// class as it is then.
 func (r *AgentRunReconciler) reject(ctx context.Context, run *aeiv1.AgentRun, class *aeiv1.AgentProviderClass, reason string, cause error) error {
 	fp, err := launchercache.Of(class)
 	if err == nil {

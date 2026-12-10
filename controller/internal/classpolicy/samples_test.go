@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"io"
+	"maps"
 	"os"
 	"path/filepath"
 	"slices"
@@ -114,13 +115,22 @@ func TestK8sJobSampleNamespaceIsTheSamplesOwn(t *testing.T) {
 }
 
 // TestReinstallKeepsAdministratorFields: make installs an existing class by
-// merge-patching it with the sample (hack/classapply), the RFC 7386 semantics the
-// API server applies for a CRD. Whatever an administrator added survives,
-// including tenants written by their own `kubectl apply` (and so present in its
-// last-applied configuration), while the sample's own fields are restored.
+// merge-patching it with the sample less its policy fields (hack/classapply), the
+// RFC 7386 semantics the API server applies for a CRD. Whatever an administrator
+// added survives, including tenants written by their own `kubectl apply` (and so
+// present in its last-applied configuration), and so does their placement: a
+// sample's placement opt-in (the durable sample's allowUnverified) applies to a
+// new class only, never over an administrator who removed it. The sample's own
+// fields are restored.
 func TestReinstallKeepsAdministratorFields(t *testing.T) {
 	for _, f := range sampleClassFiles(t) {
 		c, raw := sampleClass(t, f)
+		spec := maps.Clone(raw["spec"].(map[string]any))
+		for _, policy := range []string{"placement", "tenants", "identityGrants"} {
+			delete(spec, policy) // as classapply's local patch does
+		}
+		raw = maps.Clone(raw)
+		raw["spec"] = spec
 		patch, err := json.Marshal(raw)
 		if err != nil {
 			t.Fatal(err)
@@ -128,7 +138,8 @@ func TestReinstallKeepsAdministratorFields(t *testing.T) {
 		admin := c.DeepCopy()
 		admin.Spec.Tenants = []aeiv1.ClassTenant{{Namespace: "qa", App: "sample"}}
 		admin.Spec.IdentityGrants = []aeiv1.IdentityGrant{{Namespace: "qa", App: "sample", Audiences: []string{"qa-agent"}}}
-		admin.Spec.Placement.ProtectedNamespaces = []string{"aei-system"}
+		// The administrator's placement replaces the sample's: no allowUnverified.
+		admin.Spec.Placement = aeiv1.ClassPlacement{ProtectedNamespaces: []string{"aei-system"}}
 		if admin.Spec.Parameters == nil {
 			admin.Spec.Parameters = map[string]string{}
 		}
@@ -150,7 +161,8 @@ func TestReinstallKeepsAdministratorFields(t *testing.T) {
 			t.Fatal(err)
 		}
 		if len(got.Spec.Tenants) != 1 || got.Spec.Tenants[0].Namespace != "qa" || len(got.Spec.IdentityGrants) != 1 ||
-			!slices.Equal(got.Spec.Placement.ProtectedNamespaces, []string{"aei-system"}) || got.Spec.Parameters["adminOnly"] != "kept" {
+			!slices.Equal(got.Spec.Placement.ProtectedNamespaces, []string{"aei-system"}) || got.Spec.Placement.AllowUnverified ||
+			got.Spec.Parameters["adminOnly"] != "kept" {
 			t.Errorf("%s: reinstall dropped administrator fields: %+v", f, got.Spec)
 		}
 		if !slices.Equal(got.Spec.Capabilities, c.Spec.Capabilities) || got.Spec.Provider != c.Spec.Provider {

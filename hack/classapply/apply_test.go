@@ -3,6 +3,7 @@
 package classapply
 
 import (
+	"encoding/json"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -12,11 +13,16 @@ import (
 
 // fakeKubectl records each call's arguments, one per line. "exists" in FAKE_DIR
 // makes the class exist; "create.out" (with "create.code") scripts the create's
-// answer. A create or patch saves its stdin to "created" or "patched".
+// answer. A create or patch saves its stdin to "created" or "patched". A local
+// patch (which never reaches an API server) is run by the real kubectl when
+// REAL_KUBECTL names one, and otherwise echoes its input with a marker line.
 const fakeKubectl = `#!/usr/bin/env bash
 d=$FAKE_DIR
 printf '%s\n' "$*" >> "$d/calls"
 case "$*" in
+  "patch --local -f - --type=merge -o json -p "*)
+    if [ -n "${REAL_KUBECTL:-}" ]; then KUBECONFIG=/dev/null exec "$REAL_KUBECTL" "$@"; fi
+    cat; echo "# local patch";;
   "get agentproviderclass --ignore-not-found -o name -- "*) [ -f "$d/exists" ] && echo agentproviderclass.agents.x-k8s.io/x; exit 0;;
   "create -f -") cat > "$d/created"; [ -f "$d/create.out" ] && cat "$d/create.out"; exit "$(cat "$d/create.code" 2>/dev/null || echo 0)";;
   "patch agentproviderclass --type=merge --patch-file=/dev/stdin -- "*) cat > "$d/patched";;
@@ -38,6 +44,12 @@ func (r run) file(name string) (string, bool) {
 
 func apply(t *testing.T, setup func(dir string), args ...string) run {
 	t.Helper()
+	return applyWith(t, manifest, nil, setup, args...)
+}
+
+// applyWith runs apply.sh with stdin as its standard input and env added.
+func applyWith(t *testing.T, stdin string, env []string, setup func(dir string), args ...string) run {
+	t.Helper()
 	dir := t.TempDir()
 	kubectl := filepath.Join(dir, "kubectl")
 	if err := os.WriteFile(kubectl, []byte(fakeKubectl), 0o755); err != nil {
@@ -47,8 +59,8 @@ func apply(t *testing.T, setup func(dir string), args ...string) run {
 		setup(dir)
 	}
 	cmd := exec.Command("./apply.sh", args...)
-	cmd.Env = append(os.Environ(), "KUBECTL="+kubectl, "FAKE_DIR="+dir)
-	cmd.Stdin = strings.NewReader(manifest)
+	cmd.Env = append(append(os.Environ(), "KUBECTL="+kubectl, "FAKE_DIR="+dir), env...)
+	cmd.Stdin = strings.NewReader(stdin)
 	out, err := cmd.CombinedOutput()
 	calls, _ := os.ReadFile(filepath.Join(dir, "calls"))
 	return run{dir: dir, out: string(out), calls: string(calls), err: err}
@@ -73,19 +85,74 @@ func TestCreatesMissingClass(t *testing.T) {
 	}
 }
 
-// TestPatchesExistingClass: an existing class is merge-patched with the manifest,
-// which leaves every field the manifest omits (tenants, grants) as it is. It is
+// TestPatchesExistingClass: an existing class is merge-patched with the manifest
+// less its policy fields, which leaves every field the patch omits as it is. It is
 // never created over, or applied.
 func TestPatchesExistingClass(t *testing.T) {
 	r := apply(t, touch("exists"), "k8s-job", "-")
 	if r.err != nil {
 		t.Fatalf("%v\n%s", r.err, r.out)
 	}
-	if got, ok := r.file("patched"); !ok || strings.TrimSpace(got) != strings.TrimSpace(manifest) {
-		t.Fatalf("patched = %q, want the manifest", got)
+	if got, ok := r.file("patched"); !ok || strings.TrimSpace(got) != strings.TrimSpace(manifest)+"\n# local patch" {
+		t.Fatalf("patched = %q, want the manifest as the local patch left it", got)
+	}
+	if !strings.Contains(r.calls, `-p {"spec":{"placement":null,"tenants":null,"identityGrants":null}}`) {
+		t.Fatalf("the manifest's policy fields were not dropped from the patch:\n%s", r.calls)
 	}
 	if !strings.Contains(r.calls, "-- k8s-job") || strings.Contains(r.calls, "create") || strings.Contains(r.calls, "apply") {
 		t.Fatalf("calls:\n%s", r.calls)
+	}
+}
+
+// TestReinstallLeavesPolicyAlone runs the local patch with a real kubectl: a
+// re-install patches the class's own fields but never its placement, tenants or
+// identity grants, so a placement opt-in the administrator removed (or a tenant
+// they listed) is kept, while a new class still gets the manifest's defaults.
+func TestReinstallLeavesPolicyAlone(t *testing.T) {
+	real, err := exec.LookPath("kubectl")
+	if err != nil {
+		t.Skip("kubectl not installed")
+	}
+	const withPolicy = `apiVersion: agents.x-k8s.io/v1alpha1
+kind: AgentProviderClass
+metadata:
+  name: durable
+spec:
+  provider: agent-substrate
+  parameters:
+    templateNamespace: aei-durable
+  placement:
+    allowUnverified: true
+  tenants:
+    - namespace: qa
+  identityGrants:
+    - namespace: qa
+      audiences: [qa-agent]
+`
+	env := []string{"REAL_KUBECTL=" + real}
+	r := applyWith(t, withPolicy, env, touch("exists"), "durable", "-")
+	if r.err != nil {
+		t.Fatalf("%v\n%s", r.err, r.out)
+	}
+	var patch struct {
+		Spec map[string]any `json:"spec"`
+	}
+	got, _ := r.file("patched")
+	if err := json.Unmarshal([]byte(got), &patch); err != nil {
+		t.Fatalf("patch %q: %v", got, err)
+	}
+	for _, f := range []string{"placement", "tenants", "identityGrants"} {
+		if _, ok := patch.Spec[f]; ok {
+			t.Errorf("re-install patch sets spec.%s: %s", f, got)
+		}
+	}
+	if patch.Spec["provider"] != "agent-substrate" || patch.Spec["parameters"] == nil {
+		t.Errorf("re-install patch lost the class's own fields: %s", got)
+	}
+
+	r = applyWith(t, withPolicy, env, nil, "durable", "-")
+	if created, _ := r.file("created"); r.err != nil || !strings.Contains(created, "allowUnverified: true") {
+		t.Fatalf("a new class did not get the manifest's placement: err=%v\n%s", r.err, created)
 	}
 }
 

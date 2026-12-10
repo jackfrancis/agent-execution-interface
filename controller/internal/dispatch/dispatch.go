@@ -194,6 +194,9 @@ func (h *Handler) dispatch(w http.ResponseWriter, r *http.Request) {
 	// The class's tenants must include this app before anything else about the
 	// class applies, whatever identity the run requests (none included).
 	if err := classpolicy.AuthorizeUse(class, caller.Namespace, req.App); err != nil {
+		if h.denialStale(w, r, app.Spec.ProviderClassName, class) {
+			return
+		}
 		ctrl.LoggerFrom(r.Context()).WithName("dispatch").Info("provider class use refused", "reason", err.Error())
 		http.Error(w, classpolicy.Tenant(err).Error(), http.StatusForbidden)
 		return
@@ -247,6 +250,9 @@ func (h *Handler) dispatch(w http.ResponseWriter, r *http.Request) {
 	// Refuse a protected namespace or a named ServiceAccount the class has not
 	// explicitly opted into, as resolved for this app (an "{app}" template).
 	if err := classpolicy.CheckPlacement(class, launcher, spec); err != nil {
+		if h.denialStale(w, r, app.Spec.ProviderClassName, class) {
+			return
+		}
 		ctrl.LoggerFrom(r.Context()).WithName("dispatch").Error(err, "provider class placement refused", "namespace", caller.Namespace, "app", req.App)
 		http.Error(w, classpolicy.Tenant(err).Error(), http.StatusForbidden)
 		return
@@ -380,9 +386,9 @@ func (h *Handler) launcherForClass(ctx context.Context, class *aeiv1.AgentProvid
 }
 
 // denialStale confirms, against the API server, the class a request is about to
-// be denied over (403 for identity, 422 for isolation). The class came from the
-// informer cache, which can briefly hold an obsolete copy (a grant already added,
-// an isolation setting already fixed), and an authorized caller must not be told
+// be denied over (403 for class use, identity or placement, 422 for isolation). The class came from the
+// informer cache, which can briefly hold an obsolete copy (a tenant or grant
+// already added, a placement or isolation setting already fixed), and an authorized caller must not be told
 // no over it. If the class has changed, or cannot be read, it answers the
 // documented retryable 503 and returns true; if the API server has the same class,
 // it returns false and the denial stands.

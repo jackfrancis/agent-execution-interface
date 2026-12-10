@@ -804,12 +804,15 @@ func staleRejections() []struct {
 			c.Spec.DefaultIsolationClass, c.Spec.Capabilities = "gvisor", []string{"ISOLATION:kata"}
 		}},
 		{"identity not granted", "IdentityNotAuthorized", func(c *aeiv1.AgentProviderClass) { c.Spec.IdentityGrants = nil }},
+		{"tenant not listed", "ClassNotPermitted", func(c *aeiv1.AgentProviderClass) { c.Spec.Tenants = nil }},
+		{"placement protected", "PlacementNotPermitted", func(c *aeiv1.AgentProviderClass) { c.Spec.Parameters["namespace"] = "kube-system" }},
 	}
 }
 
 // A run is failed for good only over a class the API server confirms. When the
 // informer cache still holds a copy that rejects the run (a provider name, an
-// isolation setting or a grant the administrator has already corrected), the run
+// isolation setting, a grant, a tenant or a placement the administrator has
+// already corrected), the run
 // is requeued, not failed; once the API server has the same rejecting class, the
 // run fails with that reason.
 func TestAgentRunConfirmsCachedRejection(t *testing.T) {

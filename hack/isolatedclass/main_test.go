@@ -160,7 +160,8 @@ func TestRenderRejectsBadInput(t *testing.T) {
 
 // fakeKubectl serves apply.sh's calls from FAKE_DIR: "live" (and "live.code") for
 // the class read, "applied" saves the manifest a create or patch was given, and
-// "patched" marks a patch. There is no "apply": it would erase admin-added fields.
+// "patched" marks a patch. The local patch that drops policy fields passes its
+// input through. There is no "apply": it would erase admin-added fields.
 const fakeKubectl = `#!/usr/bin/env bash
 d=$FAKE_DIR
 args="$*"
@@ -171,6 +172,7 @@ case "$args" in
     exit "$(cat "$d/live.code" 2>/dev/null || echo 0)";;
   *"get agentproviderclass --ignore-not-found -o name -- isolated") [ -f "$d/live" ] && echo agentproviderclass.agents.x-k8s.io/isolated; exit 0;;
   *"create -f -"*) cat > "$d/applied";;
+  *"patch --local -f - --type=merge -o json -p "*) cat;; # drops policy fields; the isolated sample sets none
   *"patch agentproviderclass --type=merge --patch-file=/dev/stdin -- isolated") cat > "$d/applied"; touch "$d/patched";;
   *"get agentproviderclass isolated"*jsonpath*) if [ -f "$d/iso" ]; then cat "$d/iso"; else printf gvisor; fi;;
   *"get runtimeclass"*) exit 0;;

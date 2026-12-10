@@ -9,8 +9,9 @@
 # namespace before it installs this class).
 #
 # `make samples` creates this class, or, when it exists, merge-patches it with only
-# the fields set here (hack/classapply), so tenants, identity grants and anything
-# else an administrator adds to it are kept.
+# the fields set here, less any placement, tenants or identity grants
+# (hack/classapply), so the administrator's policy and anything else they add to
+# it are kept.
 apiVersion: agents.x-k8s.io/v1alpha1
 kind: AgentProviderClass
 metadata:

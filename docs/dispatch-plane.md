@@ -110,8 +110,10 @@ know its own namespace: the stock Deployment sets `POD_NAMESPACE` from the pod's
 `metadata.namespace`, and a controller in a cluster that can find neither it nor its
 ServiceAccount's namespace file refuses to start. `make samples`, `make providers`
 and the `*-enable` targets install a class by creating it, or merge-patching only
-the fields the sample sets, so tenants and grants are kept on re-install however
-they were written.
+the fields the sample sets. A re-install never patches `placement`, `tenants` or
+`identityGrants`: a sample's (the durable sample's `allowUnverified`) is a default
+for a new class only, so the administrator's policy is kept however it was
+written, including an opt-in they removed.
 
 **Administrator grant.** The tenant-owned `AgentApp.identity` is only an app-local
 ceiling. The cluster-scoped `AgentProviderClass` must also contain an
