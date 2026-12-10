@@ -182,7 +182,8 @@ func DefaultBuild(class *aeiv1.AgentProviderClass) (aei.Launcher, error) {
 // A launcher is retired when its entry goes: superseded by an edit or recreate
 // (Get), its class deleted (Evict), or its class found changed when it was about
 // to be used (Recheck). Retiring drops it from the cache and, if it implements
-// io.Closer and no other entry holds the same launcher, closes it. A factory may
+// io.Closer and no other entry holds the same launcher, closes it, on a goroutine
+// of its own, so whatever retired it does not wait for Close. A factory may
 // hand the same launcher to several classes; it is closed only once the last
 // class holding it lets go, and while it is being closed no class is given it: a
 // lookup that builds it again waits for Close to return (or its context to end)
@@ -202,6 +203,7 @@ type Cache struct {
 	// Close has returned. Only comparable launchers are ever retired, so only they
 	// are keys.
 	retiring map[aei.Launcher]chan struct{}
+	closers  sync.WaitGroup // Close calls in progress
 }
 
 type entry struct {
@@ -275,19 +277,46 @@ func (c *Cache) get(class *aeiv1.AgentProviderClass, fp Fingerprint) (_ aei.Laun
 	return l, nil, nil
 }
 
-// Recheck is the package-level Recheck, which also retires the launcher built
-// from fp when the check fails, so a launcher for a class the API server no
-// longer has as it was (deleted, recreated, edited or terminating) is not kept.
-// That includes an entry a lookup inserted after EvictOnDeletion had already
-// handled its class's deletion, which no later event would remove. A check that
-// fails only because the API server could not be read costs a rebuild on the
-// next lookup, nothing more.
+// Recheck is the package-level Recheck. When the check fails, it also retires
+// the launcher built from fp, but only if the API server confirms that the class
+// that launcher was built from is itself stale: deleted, recreated, edited or
+// terminating. That removes an entry a lookup inserted after EvictOnDeletion had
+// already handled its class's deletion, which no later event would remove.
+//
+// A check can fail while the launcher's class is unchanged: the API server could
+// not be read, or the request named the default class and the default moved to
+// another class. The request is still rejected, but the launcher stays, because
+// runs already holding it (queued runs that name the class) are still valid.
 func (c *Cache) Recheck(ctx context.Context, r client.Reader, name string, fp Fingerprint) error {
 	err := Recheck(ctx, r, name, fp)
-	if err != nil {
+	if err != nil && c.confirmedStale(ctx, r, fp) {
 		c.remove(func(e entry) bool { return e.fp == fp })
 	}
 	return err
+}
+
+// confirmedStale reports whether r confirms that the class the entry built from
+// fp came from is no longer that incarnation with that spec, or is terminating.
+// The class is read by the entry's own name, whatever name the failed check
+// resolved. A read that fails confirms nothing.
+func (c *Cache) confirmedStale(ctx context.Context, r client.Reader, fp Fingerprint) bool {
+	c.mu.Lock()
+	var name string
+	for n, e := range c.entries {
+		if e.fp == fp { // fp includes the UID, so at most one entry matches
+			name = n
+		}
+	}
+	c.mu.Unlock()
+	if name == "" {
+		return false
+	}
+	var cl aeiv1.AgentProviderClass
+	err := r.Get(ctx, types.NamespacedName{Name: name}, &cl)
+	if apierrors.IsNotFound(err) {
+		return true
+	}
+	return err == nil && !fp.Matches(&cl)
 }
 
 // Evict retires the launcher built from the class incarnation uid, if the cache
@@ -343,18 +372,30 @@ func (c *Cache) beginRetireLocked(ls ...aei.Launcher) []aei.Launcher {
 	return out
 }
 
-// finishRetire closes the launchers beginRetireLocked returned, outside c.mu,
-// then lets lookups waiting on them go on. c.mu must not be held.
+// finishRetire closes the launchers beginRetireLocked returned on a goroutine of
+// its own, then lets lookups waiting on them go on. The lookup, eviction or check
+// that retired them does not wait, so a slow Close never holds a request, a
+// reconcile or the informer. c.mu must not be held.
 func (c *Cache) finishRetire(ls []aei.Launcher) {
-	for _, l := range ls {
-		retire(l)
-		c.mu.Lock()
-		done := c.retiring[l]
-		delete(c.retiring, l)
-		c.mu.Unlock()
-		close(done)
+	if len(ls) == 0 {
+		return
 	}
+	c.closers.Add(1)
+	go func() {
+		defer c.closers.Done()
+		for _, l := range ls {
+			retire(l)
+			c.mu.Lock()
+			done := c.retiring[l]
+			delete(c.retiring, l)
+			c.mu.Unlock()
+			close(done)
+		}
+	}()
 }
+
+// waitRetired waits until every Close started so far has returned (for tests).
+func (c *Cache) waitRetired() { c.closers.Wait() }
 
 // retiringLocked returns the channel closed when l has finished closing, or nil
 // if l is not being closed. c.mu must be held.

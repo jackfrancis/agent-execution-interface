@@ -11,12 +11,14 @@ import (
 	"testing"
 	"time"
 
+	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/runtime"
 	"k8s.io/apimachinery/pkg/types"
 	"sigs.k8s.io/controller-runtime/pkg/cache/informertest"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 	"sigs.k8s.io/controller-runtime/pkg/client/fake"
+	"sigs.k8s.io/controller-runtime/pkg/client/interceptor"
 
 	"github.com/jackfrancis/agent-execution-interface/aei"
 	aeiv1 "github.com/jackfrancis/agent-execution-interface/controller/api/v1alpha1"
@@ -305,6 +307,7 @@ func TestSupersededLauncherIsRetired(t *testing.T) {
 	if _, _, err := c.Get(context.Background(), baseClass()); err != nil { // unchanged: reused, not retired
 		t.Fatal(err)
 	}
+	c.waitRetired()
 	if built[0].closed.Load() != 0 {
 		t.Fatal("a launcher still in use was closed")
 	}
@@ -313,6 +316,7 @@ func TestSupersededLauncherIsRetired(t *testing.T) {
 	if _, _, err := c.Get(context.Background(), edited); err != nil {
 		t.Fatal(err)
 	}
+	c.waitRetired()
 	if built[0].closed.Load() != 1 || built[1].closed.Load() != 0 {
 		t.Fatalf("closes: superseded %d, current %d; want 1 and 0", built[0].closed.Load(), built[1].closed.Load())
 	}
@@ -331,6 +335,7 @@ func TestSameLauncherIsNotRetired(t *testing.T) {
 	if _, _, err := c.Get(context.Background(), edited); err != nil {
 		t.Fatal(err)
 	}
+	c.waitRetired()
 	if shared.closed.Load() != 0 {
 		t.Fatal("the launcher handed back again was closed")
 	}
@@ -358,6 +363,7 @@ func TestSharedLauncherClosedOnlyAfterLastHolder(t *testing.T) {
 	if _, _, err := c.Get(context.Background(), a); err != nil {
 		t.Fatal(err)
 	}
+	c.waitRetired()
 	if shared.closed.Load() != 0 {
 		t.Fatal("closed a launcher another class still holds")
 	}
@@ -365,6 +371,7 @@ func TestSharedLauncherClosedOnlyAfterLastHolder(t *testing.T) {
 	if _, _, err := c.Get(context.Background(), b); err != nil {
 		t.Fatal(err)
 	}
+	c.waitRetired()
 	if shared.closed.Load() != 1 {
 		t.Fatalf("shared launcher closed %d times after its last holder let go, want 1", shared.closed.Load())
 	}
@@ -397,6 +404,7 @@ func TestUncomparableLauncherValue(t *testing.T) {
 		t.Fatal(err)
 	}
 	c.Evict(edited.UID)
+	c.waitRetired()
 	if n := sliceHolderCloses.Load(); n != 0 {
 		t.Fatalf("an uncomparable launcher was closed %d times", n)
 	}
@@ -421,10 +429,12 @@ func TestEvictByUID(t *testing.T) {
 		t.Fatal(err)
 	}
 	c.Evict(old.UID) // a late deletion event for the old incarnation
+	c.waitRetired()
 	if fp, ok := c.Cached("standard"); !ok || fp.UID != "uid-2" || built[1].closed.Load() != 0 {
 		t.Fatalf("late eviction of the old incarnation touched the new one (cached %v %v, closed %d)", fp, ok, built[1].closed.Load())
 	}
 	c.Evict(recreated.UID)
+	c.waitRetired()
 	if _, ok := c.Cached("standard"); ok || built[1].closed.Load() != 1 {
 		t.Fatalf("eviction of the current incarnation: still cached %v, closed %d; want gone and closed once", ok, built[1].closed.Load())
 	}
@@ -458,12 +468,14 @@ func TestEvictOnDeletion(t *testing.T) {
 	}
 	inf.Update(baseClass(), baseClass()) // an ordinary update evicts nothing
 	inf.Delete(deleted)
+	c.waitRetired()
 	if _, ok := c.Cached("standard"); ok || built[0].closed.Load() != 1 {
 		t.Fatalf("after delete: cached %v, closed %d; want evicted and closed", ok, built[0].closed.Load())
 	}
 	gone := terminatingClass("held")
 	gone.UID = "uid-held"
 	inf.Update(held, gone)
+	c.waitRetired()
 	if _, ok := c.Cached("held"); ok || built[1].closed.Load() != 1 {
 		t.Fatalf("after deletion began: cached %v, closed %d; want evicted and closed", ok, built[1].closed.Load())
 	}
@@ -495,6 +507,7 @@ func TestEvictOnDeletionRecreateAsUpdate(t *testing.T) {
 	recreated := baseClass()
 	recreated.UID = "uid-2"
 	inf.Update(old, recreated)
+	c.waitRetired()
 	if _, ok := c.Cached("standard"); ok || built[0].closed.Load() != 1 {
 		t.Fatalf("after a recreate seen as an update: cached %v, closed %d; want the old launcher evicted and closed", ok, built[0].closed.Load())
 	}
@@ -504,6 +517,7 @@ func TestEvictOnDeletionRecreateAsUpdate(t *testing.T) {
 		t.Fatal(err)
 	}
 	inf.Update(old, recreated) // a repeat of the same transition
+	c.waitRetired()
 	if fp, ok := c.Cached("standard"); !ok || fp.UID != "uid-2" || built[1].closed.Load() != 0 {
 		t.Fatalf("the update evicted the new incarnation (cached %v %v, closed %d)", fp, ok, built[1].closed.Load())
 	}
@@ -534,12 +548,14 @@ func TestCacheRecheckRetiresRejectedEntry(t *testing.T) {
 	if err := c.Recheck(ctx, live, "standard", fp); err != nil {
 		t.Fatalf("recheck of a live class: %v", err)
 	}
+	c.waitRetired()
 	if _, ok := c.Cached("standard"); !ok || built[0].closed.Load() != 0 {
 		t.Fatal("a passing recheck retired the launcher")
 	}
 	if err := c.Recheck(ctx, gone, "standard", fp); !errors.Is(err, ErrClassChanged) {
 		t.Fatalf("recheck of a deleted class = %v, want ErrClassChanged", err)
 	}
+	c.waitRetired()
 	if _, ok := c.Cached("standard"); ok || built[0].closed.Load() != 1 {
 		t.Fatalf("after a failed recheck: cached %v, closed %d; want evicted and closed", ok, built[0].closed.Load())
 	}
@@ -552,6 +568,7 @@ func TestCacheRecheckRetiresRejectedEntry(t *testing.T) {
 		t.Fatal(err)
 	}
 	_ = c.Recheck(ctx, gone, "standard", oldFP)
+	c.waitRetired()
 	if got, ok := c.Cached("standard"); !ok || got.Spec == oldFP.Spec || built[2].closed.Load() != 0 {
 		t.Fatalf("a stale recheck retired the current launcher (cached %v, closed %d)", ok, built[2].closed.Load())
 	}
@@ -621,6 +638,7 @@ func TestRetiringLauncherIsNotHandedOut(t *testing.T) {
 			if l := <-got; l != aei.Launcher(fresh) {
 				t.Fatalf("class B got %T, want the launcher built after the close finished", l)
 			}
+			c.waitRetired()
 			if n := shared.closed.Load(); n != 1 {
 				t.Fatalf("shared launcher closed %d times, want 1", n)
 			}
@@ -702,6 +720,7 @@ func TestSelfUnequalLauncherValue(t *testing.T) {
 		t.Fatal(err)
 	}
 	c.Evict(edited.UID)
+	c.waitRetired()
 	if n := nanLauncherCloses.Load(); n != 0 {
 		t.Fatalf("a launcher that does not equal itself was closed %d times", n)
 	}
@@ -709,5 +728,113 @@ func TestSelfUnequalLauncherValue(t *testing.T) {
 	defer c.mu.Unlock()
 	if len(c.retiring) != 0 {
 		t.Fatalf("%d launchers left marked as retiring", len(c.retiring))
+	}
+}
+
+// A failed Cache.Recheck rejects its request, but retires the launcher only when
+// the API server confirms that launcher's own class is stale. When the class is
+// unchanged (the API server could not be read, or the request named the default
+// and the default moved to another class), runs already holding the launcher are
+// still valid, so it stays cached and open.
+func TestCacheRecheckRetiresOnlyConfirmedStale(t *testing.T) {
+	ctx := context.Background()
+	asDefault := func(cl *aeiv1.AgentProviderClass) *aeiv1.AgentProviderClass {
+		cl.Annotations = map[string]string{aeiv1.IsDefaultClassAnnotation: "true"}
+		return cl
+	}
+	notDefault := baseClass()
+	newDefault := asDefault(baseClass())
+	newDefault.Name, newDefault.UID = "new-default", "uid-new-default"
+	edited := asDefault(baseClass())
+	edited.Spec.Parameters["endpoint"] = "https://new.router"
+	recreated := asDefault(baseClass())
+	recreated.UID = "uid-2"
+	gone := asDefault(terminatingClass("standard"))
+	gone.UID = "uid-1"
+	unreadable := interceptor.Funcs{
+		Get: func(context.Context, client.WithWatch, client.ObjectKey, client.Object, ...client.GetOption) error {
+			return apierrors.NewServiceUnavailable("overloaded")
+		},
+		List: func(context.Context, client.WithWatch, client.ObjectList, ...client.ListOption) error {
+			return apierrors.NewServiceUnavailable("overloaded")
+		},
+	}
+	for _, tc := range []struct {
+		name    string
+		objects []client.Object
+		funcs   interceptor.Funcs
+		retired bool
+	}{
+		{"api unreadable", []client.Object{asDefault(baseClass())}, unreadable, false},
+		{"default moved to another class", []client.Object{notDefault, newDefault}, interceptor.Funcs{}, false},
+		{"edited", []client.Object{edited}, interceptor.Funcs{}, true},
+		{"recreated", []client.Object{recreated}, interceptor.Funcs{}, true},
+		{"terminating", []client.Object{gone}, interceptor.Funcs{}, true},
+		{"deleted", nil, interceptor.Funcs{}, true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			l := &closingLauncher{}
+			c := New(func(*aeiv1.AgentProviderClass) (aei.Launcher, error) { return l, nil })
+			_, fp, err := c.Get(ctx, asDefault(baseClass()))
+			if err != nil {
+				t.Fatal(err)
+			}
+			api := fake.NewClientBuilder().WithScheme(classScheme(t)).WithObjects(tc.objects...).WithInterceptorFuncs(tc.funcs).Build()
+			if err := c.Recheck(ctx, api, "", fp); !errors.Is(err, ErrClassChanged) {
+				t.Fatalf("recheck = %v, want the request rejected with ErrClassChanged", err)
+			}
+			c.waitRetired()
+			_, cached := c.Cached("standard")
+			if retired := !cached && l.closed.Load() == 1; retired != tc.retired || (cached && l.closed.Load() != 0) {
+				t.Fatalf("cached %v, closed %d; want retired %v", cached, l.closed.Load(), tc.retired)
+			}
+		})
+	}
+}
+
+// Whatever retires a launcher does not wait for its Close: the lookup that
+// replaces it returns the new launcher, and an eviction returns, while the old
+// launcher's Close is still running.
+func TestRetirementDoesNotWaitForClose(t *testing.T) {
+	for _, how := range []string{"superseded", "evicted"} {
+		t.Run(how, func(t *testing.T) {
+			old := &slowCloser{closing: make(chan struct{}), release: make(chan struct{})}
+			next := &closingLauncher{}
+			c := New(func(cl *aeiv1.AgentProviderClass) (aei.Launcher, error) {
+				if cl.Spec.Provider == "agent-sandbox" {
+					return next, nil
+				}
+				return old, nil
+			})
+			if _, _, err := c.Get(context.Background(), baseClass()); err != nil {
+				t.Fatal(err)
+			}
+			returned := make(chan aei.Launcher, 1)
+			go func() {
+				if how == "evicted" {
+					c.Evict(baseClass().UID)
+					returned <- nil
+					return
+				}
+				edited := baseClass()
+				edited.Spec.Provider = "agent-sandbox"
+				l, _, _ := c.Get(context.Background(), edited)
+				returned <- l
+			}()
+			<-old.closing
+			select {
+			case l := <-returned:
+				if how == "superseded" && l != aei.Launcher(next) {
+					t.Fatalf("replacing lookup returned %T, want the new launcher", l)
+				}
+			case <-time.After(2 * time.Second):
+				t.Fatalf("%s: the caller waited for the old launcher's Close", how)
+			}
+			close(old.release)
+			c.waitRetired()
+			if n := old.closed.Load(); n != 1 {
+				t.Fatalf("old launcher closed %d times, want 1", n)
+			}
+		})
 	}
 }
