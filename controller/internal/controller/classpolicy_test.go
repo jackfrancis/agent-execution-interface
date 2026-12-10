@@ -476,3 +476,75 @@ func TestAgentRunRechecksClassAfterPassingPlacement(t *testing.T) {
 		t.Fatalf("after the requeue: phase %q, want the run dispatched", got.Status.Phase)
 	}
 }
+
+// A placement refusal from a launcher retired while it answered (its class
+// edited and rolled back meanwhile, so the class reads the same) does not fail
+// the run: it is requeued, and the next reconcile asks a current launcher.
+func TestAgentRunIgnoresRefusalFromRetiredLauncher(t *testing.T) {
+	l := &hookingPlacer{place: aei.Placement{Namespace: "kube-system", Known: true}}
+	r, c, key := hookedReconciler(t, "kube-system", l)
+	l.hook = func() { r.Launchers.Evict("hook-class-uid") }
+	_, err := r.Reconcile(context.Background(), ctrl.Request{NamespacedName: key})
+	var got aeiv1.AgentRun
+	if gerr := c.Get(context.Background(), key, &got); gerr != nil {
+		t.Fatal(gerr)
+	}
+	if !errors.Is(err, launchercache.ErrClassChanged) || got.Status.Phase != "" {
+		t.Fatalf("reconcile %v, phase %q; want a requeue with the run untouched", err, got.Status.Phase)
+	}
+	l.hook = nil
+	if _, err := r.Reconcile(context.Background(), ctrl.Request{NamespacedName: key}); err != nil {
+		t.Fatal(err)
+	}
+	if err := c.Get(context.Background(), key, &got); err != nil {
+		t.Fatal(err)
+	}
+	if cond := apimeta.FindStatusCondition(got.Status.Conditions, "Finished"); got.Status.Phase != aeiv1.PhaseFailed || cond == nil || cond.Reason != "PlacementNotPermitted" {
+		t.Fatalf("current launcher's refusal: phase %q, condition %+v; want Failed PlacementNotPermitted", got.Status.Phase, cond)
+	}
+}
+
+// revokingWarmer revokes every tenant of the class while it reports placement.
+type revokingWarmer struct {
+	fakeWarmer
+	revoke func()
+}
+
+func (w *revokingWarmer) Placement(aei.RunSpec) aei.Placement {
+	w.revoke()
+	return aei.Placement{OffCluster: true}
+}
+
+// A tenant revoked while the provider answers the warm's placement check is not
+// warmed under the old policy: the class is checked again right before Warm.
+func TestAgentAppRechecksClassBeforeWarmAfterPlacement(t *testing.T) {
+	scheme := warmScheme(t)
+	app := &aeiv1.AgentApp{
+		ObjectMeta: metav1.ObjectMeta{Name: "gofer", Namespace: "default"},
+		Spec:       aeiv1.AgentAppSpec{ProviderClassName: "durable", Image: "reg/gofer@sha256:abc"},
+	}
+	class := &aeiv1.AgentProviderClass{
+		ObjectMeta: metav1.ObjectMeta{Name: "durable", UID: "durable-uid"},
+		Spec: aeiv1.AgentProviderClassSpec{Provider: "agent-substrate",
+			Tenants: []aeiv1.ClassTenant{{Namespace: "default", App: "gofer"}}},
+	}
+	c := fake.NewClientBuilder().WithScheme(scheme).WithObjects(app, class).Build()
+	w := &revokingWarmer{}
+	w.revoke = func() {
+		var cl aeiv1.AgentProviderClass
+		if err := c.Get(context.Background(), types.NamespacedName{Name: "durable"}, &cl); err != nil {
+			t.Error(err)
+			return
+		}
+		cl.Spec.Tenants = nil
+		if err := c.Update(context.Background(), &cl); err != nil {
+			t.Error(err)
+		}
+	}
+	r := &AgentAppReconciler{Client: c, Scheme: scheme,
+		build: func(*aeiv1.AgentProviderClass) (aei.Launcher, error) { return w, nil }}
+	_, err := r.Reconcile(context.Background(), ctrl.Request{NamespacedName: types.NamespacedName{Name: "gofer", Namespace: "default"}})
+	if !errors.Is(err, launchercache.ErrClassChanged) || w.warmed {
+		t.Fatalf("reconcile %v, warmed %v; want a retry and no Warm", err, w.warmed)
+	}
+}

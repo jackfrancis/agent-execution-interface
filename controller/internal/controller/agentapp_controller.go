@@ -96,6 +96,13 @@ func (r *AgentAppReconciler) Reconcile(ctx context.Context, req ctrl.Request) (c
 			"app", app.Namespace+"/"+app.Name, "reason", err.Error())
 		return ctrl.Result{RequeueAfter: warmRequeue}, nil
 	}
+	// The provider answered the placement check while the lease held the launcher
+	// open, but the class may have changed during that call (a tenant revoked, a
+	// placement withdrawn): check this exact launcher's class again right before
+	// provisioning, keeping the lease.
+	if err := r.launcherCache().Recheck(ctx, reader, app.Spec.ProviderClassName, built); err != nil {
+		return ctrl.Result{}, err
+	}
 	if err := warmer.Warm(ctx, spec); err != nil {
 		// Transient (e.g. the substrate platform or its RBAC is not ready yet); retry.
 		log.FromContext(ctx).Info("agent app warm deferred",

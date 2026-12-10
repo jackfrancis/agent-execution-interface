@@ -271,3 +271,20 @@ func TestDispatchJudgesClassesAsTheyAreNow(t *testing.T) {
 		t.Fatalf("after a class turned per-app: status %d, UID %q, %d live reads; want 202, uid-team, some", resp.StatusCode, spec.AppNamespaceUID, live.reads)
 	}
 }
+
+// An app that has moved to another class, while the cache still routes it to a
+// class that does not list it, gets the route check's retryable 503, not a
+// refusal over the class it no longer uses.
+func TestDispatchChecksLiveRouteBeforeClassUse(t *testing.T) {
+	scheme := uidScheme(t)
+	ns := &corev1.Namespace{ObjectMeta: metav1.ObjectMeta{Name: "team", UID: types.UID("uid-team")}}
+	sa := &corev1.ServiceAccount{ObjectMeta: metav1.ObjectMeta{Name: "pyfer", Namespace: "team", UID: types.UID("uid-sa")}}
+	old := uidClass("old", "test-origin")
+	old.Spec.Tenants = nil
+	cached := fake.NewClientBuilder().WithScheme(scheme).WithObjects(pyferApp("old", "pyfer"), old, uidClass("bound", "test-origin")).Build()
+	live := fake.NewClientBuilder().WithScheme(scheme).WithObjects(ns, sa, pyferApp("bound", "pyfer")).Build()
+	if code, body := dispatchPinned(t, reviewed, cached, live); code != http.StatusServiceUnavailable || !strings.Contains(body, "changed") {
+		t.Fatalf("status = %d %q, want 503 for the changed route", code, body)
+	}
+	noRun(t, boundLauncher.specs)
+}

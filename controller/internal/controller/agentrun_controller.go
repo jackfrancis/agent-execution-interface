@@ -157,30 +157,29 @@ func (r *AgentRunReconciler) Reconcile(ctx context.Context, req ctrl.Request) (c
 	if err != nil {
 		return ctrl.Result{}, err
 	}
-	err = func() error {
+	placementErr := func() error {
 		defer release()
 		return classpolicy.CheckPlacement(class, built.Launcher, spec)
 	}()
-	if err != nil {
-		// reject confirms the class again first: it may have been corrected while
-		// the provider answered, and the run must not fail for good over that.
-		ctrl.LoggerFrom(ctx).Error(err, "provider class placement refused", "namespace", run.Namespace)
-		return ctrl.Result{}, r.reject(ctx, &run, class, "PlacementNotPermitted", classpolicy.Tenant(err))
-	}
 	// Resolve the class again, from the API server, before acting on the checks
 	// above: one deleted, recreated, edited or terminating since must not run with
 	// the settings it had then, nor fail the run for them. This runs after the
 	// lifecycle lookup and the placement callback, either of which can take a
 	// while, and checks the exact launcher that answered them, so neither an
 	// admission nor a rejection is acted on once that launcher is retired (even by
-	// an edit rolled back to the same spec), and a class edited during the
-	// placement callback is admitted again rather than marked Running. Requeue,
+	// an edit rolled back to the same spec): a class edited during the placement
+	// callback is admitted again, rather than marked Running or failed for good
+	// over that callback's answer. Requeue,
 	// so the next reconcile admits the run against the class as it is now. The
 	// same check runs again when the run leaves the plane's queue to start; a
 	// change in between fails the run. That check also holds the launcher open
 	// until the run's last provider call.
 	if err := r.launcherCache().Recheck(ctx, r.classReader(), run.Spec.ProviderClassName, built.Fingerprint); err != nil {
 		return ctrl.Result{}, err
+	}
+	if placementErr != nil {
+		ctrl.LoggerFrom(ctx).Error(placementErr, "provider class placement refused", "namespace", run.Namespace)
+		return ctrl.Result{}, r.fail(ctx, &run, "PlacementNotPermitted", classpolicy.Tenant(placementErr))
 	}
 	if lifecycleErr != nil {
 		return ctrl.Result{}, r.fail(ctx, &run, lifecycleReason, lifecycleErr)

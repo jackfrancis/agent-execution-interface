@@ -371,3 +371,21 @@ func TestDispatchRechecksClassAfterPassingPlacement(t *testing.T) {
 		t.Fatalf("dispatch against the edited class = %d, want 202", code)
 	}
 }
+
+// A placement refusal from a launcher retired while it answered (its class
+// edited and rolled back meanwhile, so the class reads the same) is not acted on:
+// the caller gets the retryable 503, and the next request asks a current one.
+func TestDispatchIgnoresRefusalFromRetiredLauncher(t *testing.T) {
+	class := recordClass("uid-1")
+	class.Spec.Parameters["namespace"] = "kube-system"
+	l := &hookPlacer{place: aei.Placement{Namespace: "kube-system", Known: true}}
+	h, _, cache := hookServer(t, class, l)
+	l.hook = func() { cache.Evict("uid-1") }
+	if code := dispatchRecorded(h); code != http.StatusServiceUnavailable {
+		t.Fatalf("refusal from a retired launcher: dispatch = %d, want 503", code)
+	}
+	l.hook = nil
+	if code := dispatchRecorded(h); code != http.StatusForbidden {
+		t.Fatalf("refusal from a current launcher: dispatch = %d, want 403", code)
+	}
+}

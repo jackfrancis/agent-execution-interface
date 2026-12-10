@@ -391,17 +391,6 @@ func (h *Handler) dispatch(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, "provider class unavailable", http.StatusBadGateway)
 		return
 	}
-	// The class's tenants must include this app before anything else about the
-	// class applies, whatever identity the run requests (none included).
-	if err := classpolicy.AuthorizeUse(class, caller.Namespace, req.App); err != nil {
-		if h.denialStale(w, r, app.Spec.ProviderClassName, class) {
-			return
-		}
-		ctrl.LoggerFrom(r.Context()).WithName("dispatch").Info("provider class use refused", "reason", err.Error())
-		http.Error(w, classpolicy.Tenant(err).Error(), http.StatusForbidden)
-		return
-	}
-
 	// A provider that binds the run to its origin namespace provisions for the UID
 	// the run carries. Pin it, check the caller is that namespace's, and admit the
 	// run against the AgentApp read live after it, not the cached one above: after
@@ -432,6 +421,19 @@ func (h *Handler) dispatch(w http.ResponseWriter, r *http.Request) {
 		app, namespaceUID = live, uid
 	}
 
+	// The class's tenants must include this app before anything else about the
+	// class applies, whatever identity the run requests (none included). This runs
+	// after the live route check above, so an app that has already moved to
+	// another class gets that check's retryable answer, not a refusal over the
+	// class its cached copy still names; and before the provider is used at all.
+	if err := classpolicy.AuthorizeUse(class, caller.Namespace, req.App); err != nil {
+		if h.denialStale(w, r, app.Spec.ProviderClassName, class) {
+			return
+		}
+		ctrl.LoggerFrom(r.Context()).WithName("dispatch").Info("provider class use refused", "reason", err.Error())
+		http.Error(w, classpolicy.Tenant(err).Error(), http.StatusForbidden)
+		return
+	}
 	requestedIdentity := aei.IdentityRequest{
 		Subject: req.Identity.Subject, Scopes: scopes, Audience: app.Spec.Identity.Audience,
 	}
@@ -554,27 +556,24 @@ func (h *Handler) dispatch(w http.ResponseWriter, r *http.Request) {
 	}
 	// Refuse a protected namespace or a named ServiceAccount the class has not
 	// explicitly opted into, as resolved for this app (an "{app}" template).
-	err = func() error {
+	placementErr := func() error {
 		defer release()
 		return classpolicy.CheckPlacement(class, built.Launcher, spec)
 	}()
-	if err != nil {
-		// The class may have been corrected while the provider answered: confirm
-		// it again before refusing.
-		if h.denialStale(w, r, app.Spec.ProviderClassName, class) {
-			return
-		}
-		ctrl.LoggerFrom(r.Context()).WithName("dispatch").Error(err, "provider class placement refused", "namespace", caller.Namespace, "app", req.App)
-		http.Error(w, classpolicy.Tenant(err).Error(), http.StatusForbidden)
-		return
-	}
-	// And again once the provider has answered: a class edited during that call
-	// gets the retryable 503, not a run accepted under the settings it replaced.
+	// Check again once the provider has answered, whatever it answered, and for
+	// the exact launcher that answered: a class edited during that call (or
+	// edited and rolled back, which retires that launcher) gets the retryable
+	// 503, never a refusal or an accepted run under the settings it replaced.
 	if err := recheck(r.Context()); err != nil {
 		if timedOut(w, r) {
 			return
 		}
 		http.Error(w, launchercache.ErrClassChanged.Error(), http.StatusServiceUnavailable)
+		return
+	}
+	if placementErr != nil {
+		ctrl.LoggerFrom(r.Context()).WithName("dispatch").Error(placementErr, "provider class placement refused", "namespace", caller.Namespace, "app", req.App)
+		http.Error(w, classpolicy.Tenant(placementErr).Error(), http.StatusForbidden)
 		return
 	}
 	// The 202 and its run id must reach the caller, or the caller's retry launches
