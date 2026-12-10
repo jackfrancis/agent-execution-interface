@@ -132,7 +132,8 @@ make public-key KUBECONFIG=/path/to/kubeconfig
     created again (perhaps for another tenant). It never uses `default`,
     `kube-system`, `kube-public`, `kube-node-lease`, `aei-system` or its own
     namespace. The refusal prints the `kubectl` command that adopts the namespace for
-    the run's owner, for an admin who has checked it.
+    the run's owner, for an admin who has checked what it holds, and drained any
+    previous owner's runs (see the upgrade steps below).
   - Once any class places runs per app (judged from each class as it is now),
     dispatch reads, straight from the API server and not the cache, the caller's
     namespace UID, then the caller's ServiceAccount, which must still have the UID
@@ -198,7 +199,11 @@ make public-key KUBECONFIG=/path/to/kubeconfig
        chosen in step 1, instead of overwriting them:
        `kubectl get ns <new> -o yaml | go -C providers run ./cmd/aei-runtime-namespace "${ARGS[@]}" -verify`.
        Adopt a namespace that fails the check only deliberately, with the command
-       AEI's refusal prints.
+       AEI's refusal prints, and only once its previous owner is done with it:
+       pause that owner's dispatches and wait until every run it was accepted has
+       finished (as in the first per-app class steps above). An accepted run passes
+       the ownership check when it starts, so one still queued could create its
+       workload after the marks change hands.
     3. In each, recreate what the old one had: your egress NetworkPolicies, a
        ServiceAccount the class names, its RBAC or workload identity, pull secrets.
     4. Wherever something selects an old namespace (a NetworkPolicy letting an
@@ -208,8 +213,14 @@ make public-key KUBECONFIG=/path/to/kubeconfig
        labels, so a selector on them admits all of them, not just this one. Keep
        the old selector: runs still going in the old namespace need it.
     5. Re-apply `controller/config/rbac/role.yaml`, then upgrade the controller.
-    6. Once an old namespace's last run finishes, remove its selectors from step 4,
-       then delete it.
+    6. Once an old namespace's last run finishes, remove its selectors from step 4.
+       Delete the old namespace only after checking it was used by AEI's runtimes
+       alone: the old controller placed runs in any namespace of that name,
+       including one an admin created, so it may hold other workloads, Secrets or
+       config. List what is left (`kubectl api-resources --verbs=list --namespaced -o name | xargs -n1 kubectl get -n <old> --ignore-not-found --show-kind`).
+       Move or keep anything that isn't a finished runtime's. If the namespace
+       predates AEI or is still used by something else, keep it and only remove
+       what AEI added.
 - A runtime namespace AEI creates enforces `restricted`, denies all
   ingress, and by default leaves its egress to AEI (label
   `agents.x-k8s.io/runtime-egress=aei`). There AEI keeps an egress NetworkPolicy,

@@ -523,9 +523,10 @@ func verifyOrigin(ctx context.Context, kube kubernetes.Interface, owner Owner) e
 }
 
 // errNotOwned is the error for an existing namespace that is not owner's (problem
-// says why). It says how an admin who has checked the namespace adopts it.
+// says why). It says how an admin who has checked the namespace, and drained any
+// earlier owner's runs, adopts it.
 func errNotOwned(ns, problem string, owner Owner) error {
-	return fmt.Errorf("runtime namespace %q already exists with %s, so AEI will not place runs of %s there: delete it, or, only if it holds nothing another tenant put there, adopt it (%s)",
+	return fmt.Errorf("runtime namespace %q already exists with %s, so AEI will not place runs of %s there. Delete it only if nothing in it is still needed; adopt it only if it holds nothing another tenant put there and no earlier owner's runs are still queued or running (%s)",
 		ns, problem, owner, adoptCommand(ns, owner))
 }
 
