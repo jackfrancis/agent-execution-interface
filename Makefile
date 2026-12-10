@@ -93,9 +93,28 @@ KIND_CLUSTER  ?= $(if $(CURRENT_KIND_CLUSTER),$(CURRENT_KIND_CLUSTER),aei)
 # kubectl command at that cluster instead of kind. Only the command line counts: a
 # KUBECONFIG merely exported in your shell leaves the kind default alone, so the dev
 # loop cannot wander onto another cluster. KUBE_CONTEXT picks a context within the
-# file; empty means the file's current context.
+# file; not given, it is the file's current context, read ONCE here and exported, so
+# every command of this run and of its sub-makes (a preflight's reads and the
+# deploy's writes alike) uses that one context even if the file's current context
+# changes meanwhile.
 KUBECONFIG_GIVEN := $(filter command line,$(origin KUBECONFIG))
+ifneq ($(KUBECONFIG_GIVEN),)
+ifeq ($(origin KUBE_CONTEXT),undefined)
+KUBE_CONTEXT := $(shell kubectl --kubeconfig '$(abspath $(KUBECONFIG))' config current-context 2>/dev/null)
+ifeq ($(KUBE_CONTEXT),)
+$(error could not read the current context of KUBECONFIG=$(KUBECONFIG) (is it a kubeconfig file with a current context?). Name the context with KUBE_CONTEXT=<context>)
+endif
+export KUBE_CONTEXT
+endif
+endif
 KUBE_CONTEXT  ?= $(if $(KUBECONFIG_GIVEN),,kind-$(KIND_CLUSTER))
+# The kubeconfig path and context ride inside KUBECTL, a string the recipes and the
+# hack/ scripts split on whitespace, so one holding whitespace or quotes would
+# become several arguments (and select something else). Refuse those outright.
+SELECTOR_UNSAFE = $(or $(filter-out 0 1,$(words $(1))),$(findstring ',$(1)),$(findstring ",$(1)))
+ifneq ($(call SELECTOR_UNSAFE,$(KUBE_CONTEXT))$(if $(KUBECONFIG_GIVEN),$(call SELECTOR_UNSAFE,$(KUBECONFIG))),)
+$(error KUBECONFIG and KUBE_CONTEXT must not contain whitespace or quotes, which these targets cannot pass to kubectl intact. Rename the context (kubectl config rename-context) or move the file, then re-run)
+endif
 # Every kubectl command is pinned to that one cluster; check-cluster (a dep
 # of the install targets) validates it exists and echoes the resolved target.
 KUBECTL       ?= kubectl $(if $(KUBECONFIG_GIVEN),--kubeconfig $(abspath $(KUBECONFIG))) $(if $(KUBE_CONTEXT),--context $(KUBE_CONTEXT))
@@ -262,15 +281,31 @@ require-kind:
 		exit 1; }
 	@# A KUBECTL given from outside replaces the command that carries that context (a
 	@# CI wrapper pinned to another kubeconfig, say), so where it points cannot be
-	@# verified: refuse it rather than check one cluster and change another.
+	@# verified: refuse it rather than check one cluster and change another. Its value
+	@# is not printed: it can carry a credential.
 	@[ "$(origin KUBECTL)" = file ] || { \
-		echo "ERROR: '$(MAKECMDGOALS)' includes a kind-only step, but KUBECTL is set from the $(origin KUBECTL)"; \
-		echo "       ($(KUBECTL)), so the cluster it changes cannot be verified as kind cluster"; \
-		echo "       '$(KIND_CLUSTER)'. Nothing was checked or changed. Unset KUBECTL for kind targets."; \
+		echo "ERROR: '$(MAKECMDGOALS)' includes a kind-only step, but KUBECTL is set from the $(origin KUBECTL),"; \
+		echo "       so the cluster it changes cannot be verified as kind cluster '$(KIND_CLUSTER)'."; \
+		echo "       Nothing was checked or changed. Unset KUBECTL for kind targets."; \
 		exit 1; }
-	@# The context name alone proves nothing (another kubeconfig can hold one of the same
-	@# name), so for a cluster that exists, its API server must be the one kind reports.
-	@clusters=$$($(KIND) get clusters 2>/dev/null) || clusters=; \
+
+# require-kind-cluster is require-kind for a step that writes to an EXISTING kind
+# cluster through kubectl: the cluster must be listed, and its context must talk to
+# the API server kind reports for it. (Local teardown, kind-down, needs neither.)
+.PHONY: require-kind-cluster
+require-kind-cluster: require-kind
+	@$(call KIND_ENDPOINT_CHECK,existing)
+
+# KIND_ENDPOINT_CHECK,<mode> lists the kind clusters and fails if that fails: a failed
+# listing proves nothing about the cluster. For a listed KIND_CLUSTER it checks that
+# KUBE_CONTEXT talks to the API server kind reports for it (a context name alone
+# proves nothing: another kubeconfig can hold one of the same name), and sets
+# exists=1. An absent cluster passes only in mode "create", for the steps that
+# create it.
+KIND_ENDPOINT_CHECK = clusters=$$($(KIND) get clusters) || { \
+		echo "ERROR: could not list kind clusters, so kind cluster '$(KIND_CLUSTER)' was not verified."; \
+		echo "       Nothing was checked or changed. Is the container engine running?"; exit 1; }; \
+	exists=; \
 	if printf '%s\n' "$$clusters" | grep -qx -- '$(KIND_CLUSTER)'; then \
 		want=$$($(KIND) get kubeconfig --name '$(KIND_CLUSTER)' 2>/dev/null | sed -n 's/^ *server: *//p' | head -n 1); \
 		have=$$($(KUBECTL) config view --minify -o jsonpath='{.clusters[0].cluster.server}' 2>/dev/null); \
@@ -279,11 +314,16 @@ require-kind:
 			echo "       '$(KIND_CLUSTER)' serves '$${want:-<unknown>}'. Nothing was checked or changed."; \
 			echo "       Fix the context (kind export kubeconfig --name $(KIND_CLUSTER)), then re-run."; \
 			exit 1; }; \
+		exists=1; \
+	elif [ "$(1)" != create ]; then \
+		echo "ERROR: kind cluster '$(KIND_CLUSTER)' does not exist. Create it first: make kind-up KIND_CLUSTER=$(KIND_CLUSTER)"; \
+		exit 1; \
 	fi
 
 .PHONY: kind-up
 kind-up: require-kind ## create the kind cluster if missing (reuses an existing one); KIND_CONFIG=<file> customizes creation
-	@if $(KIND) get clusters 2>/dev/null | grep -qx $(KIND_CLUSTER); then \
+	@$(call KIND_ENDPOINT_CHECK,create); \
+	if [ -n "$$exists" ]; then \
 		echo "reusing existing kind cluster '$(KIND_CLUSTER)'"; \
 	else \
 		$(KIND) create cluster --name $(KIND_CLUSTER) $(if $(KIND_CONFIG),--config $(KIND_CONFIG)); \
@@ -350,7 +390,7 @@ push: ## build + push the manager image: IMG=<registry>/aei-manager:<tag> [PLATF
 	$(ENGINE) push $(IMG)
 
 .PHONY: load
-load: require-kind check-cluster ## load the manager image into the kind cluster
+load: require-kind-cluster check-cluster ## load the manager image into the kind cluster
 	$(MAKE) -C controller kind-load IMG=$(IMG) ENGINE=$(ENGINE) KIND=$(KIND) KIND_CLUSTER=$(KIND_CLUSTER)
 
 .PHONY: install
@@ -410,8 +450,8 @@ undeploy: ## remove the operator (leaves the cluster running)
 # pod would pick up even if the gate then stopped). A cluster that does not exist
 # yet is a fresh install, with nothing to check.
 dev-up: require-kind ## create the cluster if needed, preflight, provision/reuse the signing key, build+load+deploy AEI
-	@clusters=$$($(KIND) get clusters) || { echo "ERROR: could not list kind clusters, so dev-up did not check or change anything."; exit 1; }; \
-	if printf '%s\n' "$$clusters" | grep -qx -- '$(KIND_CLUSTER)'; then $(PREFLIGHT_GATE); fi
+	@$(call KIND_ENDPOINT_CHECK,create); \
+	if [ -n "$$exists" ]; then $(PREFLIGHT_GATE); fi
 	@$(MAKE) --no-print-directory kind-up image load KIND_CLUSTER="$(KIND_CLUSTER)"
 	@$(AUTHORITY_NS)
 	@$(AUTHORITY) provision
@@ -587,7 +627,7 @@ install-agent-sandbox: check-cluster ## install upstream agent-sandbox (core + e
 # hack/install-agent-substrate.sh. Then `make agent-substrate-enable` applies the
 # AEI-side 'durable' class.
 .PHONY: install-agent-substrate
-install-agent-substrate: require-kind check-cluster ## clone+build+install upstream agent-substrate (ate) from source (git+go+engine; AGENT_SUBSTRATE_REF=main)
+install-agent-substrate: require-kind-cluster check-cluster ## clone+build+install upstream agent-substrate (ate) from source (git+go+engine; AGENT_SUBSTRATE_REF=main)
 	AGENT_SUBSTRATE_REF="$(AGENT_SUBSTRATE_REF)" KIND_CLUSTER="$(KIND_CLUSTER)" KIND="$(KIND)" ENGINE="$(ENGINE)" hack/install-agent-substrate.sh
 
 # install-gvisor makes `defaultIsolationClass: gvisor` real on kind. AEI resolves a
@@ -597,7 +637,7 @@ install-agent-substrate: require-kind check-cluster ## clone+build+install upstr
 # running cluster (no recreation) and is idempotent. Agent Substrate's own gVisor does
 # NOT satisfy this: it is not registered as a containerd runtime handler.
 .PHONY: install-gvisor
-install-gvisor: require-kind check-cluster ## install runsc on every node + the gvisor RuntimeClass (needed by defaultIsolationClass: gvisor)
+install-gvisor: require-kind-cluster check-cluster ## install runsc on every node + the gvisor RuntimeClass (needed by defaultIsolationClass: gvisor)
 	KIND_CLUSTER="$(KIND_CLUSTER)" KIND="$(KIND)" ENGINE="$(ENGINE)" GVISOR_RELEASE="$(GVISOR_RELEASE)" hack/install-gvisor.sh
 
 .PHONY: agent-sandbox-enable
@@ -614,7 +654,7 @@ agent-sandbox-enable: ## grant the controller Sandbox RBAC + a sample class (nee
 	@echo "running controller picks up the new Sandbox permission with no restart."
 
 .PHONY: agent-substrate-enable
-agent-substrate-enable: require-kind ## make durable ready: RBAC, namespace, registry route, ateom image + a CONFIGURED durable class (needs upstream ate)
+agent-substrate-enable: require-kind-cluster ## make durable ready: RBAC, namespace, registry route, ateom image + a CONFIGURED durable class (needs upstream ate)
 	@$(KUBECTL) get svc -n ate-system atenet-router >/dev/null 2>&1 || { \
 		echo "ERROR: atenet-router not found in namespace ate-system."; \
 		echo "Install the substrate first: make install-agent-substrate KIND_CLUSTER=$(KIND_CLUSTER)"; \

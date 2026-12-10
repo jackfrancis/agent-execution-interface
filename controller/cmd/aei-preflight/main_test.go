@@ -59,9 +59,9 @@ func TestFixesTargetTheCheckedCluster(t *testing.T) {
 		o          options
 		make, kctl string
 	}{
-		{options{kubeconfig: "/k/prod config", context: "admin"},
-			"make allow-tenant KUBECONFIG='/k/prod config' KUBE_CONTEXT=admin CLASS=isolated",
-			"kubectl --kubeconfig '/k/prod config' --context admin edit agentproviderclasses.agents.x-k8s.io isolated"},
+		{options{kubeconfig: "/k/prod", context: "admin"},
+			"make allow-tenant KUBECONFIG=/k/prod KUBE_CONTEXT=admin CLASS=isolated",
+			"kubectl --kubeconfig /k/prod --context admin edit agentproviderclasses.agents.x-k8s.io isolated"},
 		{options{kindCluster: "gofer"},
 			"make allow-tenant KIND_CLUSTER=gofer CLASS=isolated",
 			"kubectl --context kind-gofer edit agentproviderclasses.agents.x-k8s.io isolated"},
@@ -224,5 +224,26 @@ func TestForeignGroupIsRejected(t *testing.T) {
 	ours := `{"apiVersion":"agents.x-k8s.io/v1alpha1","kind":"AgentApp","metadata":{"namespace":"gofer","name":"gofer"},"spec":{"providerClassName":"isolated"}}`
 	if out, code := preflight(t, list(isolatedGofer, ours)); code != 0 {
 		t.Fatalf("AEI's own group: exit = %d, want 0\n%s", code, out)
+	}
+}
+
+// TestUnsafeSelectorPrintsNoMakeCommand: make targets refuse a kubeconfig path or
+// context with whitespace or quotes (split, it would select something else), so
+// the grant fix says to rename it rather than print a make command that cannot run.
+// The direct kubectl edit, shell-quoted, still works and is printed.
+func TestUnsafeSelectorPrintsNoMakeCommand(t *testing.T) {
+	sa := `{"kind":"AgentProviderClass","metadata":{"name":"isolated"},"spec":{"provider":"agent-sandbox","parameters":{"namespace":"{app}-runtime","serviceAccount":"runner"},"tenants":[{"namespace":"gofer","app":"gofer"}]}}`
+	for _, o := range []options{
+		{managerNS: "aei-system", kubeconfig: "/k/prod", context: "prod admin"},
+		{managerNS: "aei-system", kubeconfig: "/k/prod config", context: "admin"},
+	} {
+		out, _ := preflightOn(t, o, list(isolatedNoTenants, goferApp))
+		if strings.Contains(out, "make allow-tenant KUBE") || !strings.Contains(out, "config rename-context") || !strings.Contains(out, "TENANT_APP=gofer") {
+			t.Errorf("%+v: want rename guidance and no runnable make command:\n%s", o, out)
+		}
+		out, _ = preflightOn(t, o, list(sa, goferApp))
+		if want := "kubectl --kubeconfig " + shellQuote(o.kubeconfig) + " --context " + shellQuote(o.context) + " edit agentproviderclasses.agents.x-k8s.io isolated"; !strings.Contains(out, want) {
+			t.Errorf("%+v: missing %q:\n%s", o, want, out)
+		}
 	}
 }

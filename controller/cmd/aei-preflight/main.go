@@ -72,6 +72,18 @@ func (o options) makeArgs() string {
 	return "KUBECONFIG=<the checked cluster's kubeconfig>"
 }
 
+// makeSafe reports whether the cluster selection can ride a make command line: the
+// Makefile carries it inside KUBECTL, a string split on whitespace, so it refuses a
+// kubeconfig path or context holding whitespace or quotes.
+func (o options) makeSafe() bool {
+	for _, s := range []string{o.kubeconfig, o.context, o.kindCluster} {
+		if strings.ContainsAny(s, " \t\n\r'\"") {
+			return false
+		}
+	}
+	return true
+}
+
 // kubectl is kubectl aimed at the checked cluster.
 func (o options) kubectl() string {
 	switch {
@@ -324,13 +336,18 @@ func detail(err error) string {
 func fix(class *aeiv1.AgentProviderClass, u user, err error, o options) string {
 	switch {
 	case errors.Is(err, classpolicy.ErrClassNotPermitted):
-		cmd := fmt.Sprintf("make allow-tenant %s CLASS=%s TENANT_NS=%s", o.makeArgs(), class.Name, u.namespace)
+		grant := fmt.Sprintf("CLASS=%s TENANT_NS=%s", class.Name, u.namespace)
 		who := "namespace " + u.namespace + "'s AgentRuns are"
 		if u.app != "" {
-			cmd += " TENANT_APP=" + u.app
+			grant += " TENANT_APP=" + u.app
 			who = u.namespace + "/" + u.app + " is"
 		}
-		return fmt.Sprintf("If %s meant to use this class: %s. If not, correct or remove its providerClassName instead of granting it.", who, cmd)
+		if !o.makeSafe() {
+			// A make command naming this cluster would be refused (or, split, select
+			// another), so do not print one.
+			return fmt.Sprintf("If %s meant to use this class, grant it with make allow-tenant %s; but the checked cluster's kubeconfig path or context holds whitespace or quotes, which make targets refuse. Give it a plain name first (%s config rename-context <context> <plain-name>), then name that with KUBECONFIG/KUBE_CONTEXT. If not, correct or remove its providerClassName instead of granting it.", who, grant, o.kubectl())
+		}
+		return fmt.Sprintf("If %s meant to use this class: make allow-tenant %s %s. If not, correct or remove its providerClassName instead of granting it.", who, o.makeArgs(), grant)
 	case errors.Is(err, classpolicy.ErrPlacementNotPermitted):
 		return fmt.Sprintf("Move the class's placement, or allow it in spec.placement (%s edit agentproviderclasses.agents.x-k8s.io %s).", o.kubectl(), class.Name)
 	}

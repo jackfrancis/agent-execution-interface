@@ -65,7 +65,15 @@ make public-key KUBECONFIG=/path/to/kubeconfig
 
 - `KUBECONFIG` must be passed on the make command line. One that is only exported
   in your shell is ignored, so the dev loop keeps targeting kind. The file's
-  current context is used unless `KUBE_CONTEXT=<name>` picks another.
+  current context is used unless `KUBE_CONTEXT=<name>` picks another. It is read
+  once, when make starts, and used by every command of that run (a deploy's
+  preflight and writes alike), so switching the file's context mid-run moves
+  nothing. A path or context holding whitespace or quotes is refused: rename it.
+- The kind-only targets refuse a `KUBE_CONTEXT` other than `kind-<KIND_CLUSTER>`
+  and a `KUBECTL` set from outside the Makefile. Those that change an existing kind
+  cluster through kubectl (`load`, `install-gvisor`, `agent-substrate-enable`, …)
+  also check that the context talks to the API server kind reports for it, and stop
+  if the kind clusters cannot be listed.
 - Use a new image tag per build: the controller pod re-pulls only when the image
   reference changes.
 - The controller refuses to start without a signing key, and the install ships
