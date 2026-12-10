@@ -332,7 +332,7 @@ func fix(class *aeiv1.AgentProviderClass, u user, err error, o options) string {
 		}
 		return fmt.Sprintf("If %s meant to use this class: %s. If not, correct or remove its providerClassName instead of granting it.", who, cmd)
 	case errors.Is(err, classpolicy.ErrPlacementNotPermitted):
-		return fmt.Sprintf("Move the class's placement, or allow it in spec.placement (%s edit agentproviderclass %s).", o.kubectl(), class.Name)
+		return fmt.Sprintf("Move the class's placement, or allow it in spec.placement (%s edit agentproviderclasses.agents.x-k8s.io %s).", o.kubectl(), class.Name)
 	}
 	return ""
 }

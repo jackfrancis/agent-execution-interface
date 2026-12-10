@@ -11,12 +11,16 @@ import (
 	"testing"
 )
 
-// fakeKubectl answers the CRD lookup and the inventory read from files, each with
-// its own exit status, the way kubectl can print output and still fail.
+// fakeKubectl answers the current-context lookup, the CRD lookup and the inventory
+// read from files, each with its own exit status, the way kubectl can print output
+// and still fail. It records each call's arguments, one per line, with every
+// argument bracketed so one holding spaces stays recognizable.
 const fakeKubectl = `#!/usr/bin/env bash
-printf '%s\n' "$*" >> "$FAKE_DIR/calls"
-case "$2" in
-crd) cat "$FAKE_DIR/crd.out"; exit "$(cat "$FAKE_DIR/crd.exit")" ;;
+line=; for a in "$@"; do line="$line[$a]"; done
+printf '%s\n' "$line" >> "$FAKE_DIR/calls"
+case "$*" in
+*"config current-context"*) cat "$FAKE_DIR/ctx.out"; exit "$(cat "$FAKE_DIR/ctx.exit")" ;;
+*"get crd "*) cat "$FAKE_DIR/crd.out"; exit "$(cat "$FAKE_DIR/crd.exit")" ;;
 *) cat "$FAKE_DIR/inv.out"; exit "$(cat "$FAKE_DIR/inv.exit")" ;;
 esac
 `
@@ -35,6 +39,8 @@ type cluster struct {
 	invOut   string
 	invExit  int
 	checkRet int
+	ctxOut   string
+	ctxExit  int
 	env      []string
 }
 
@@ -59,6 +65,8 @@ func preflight(t *testing.T, c cluster) result {
 	write("inv.out", c.invOut, 0o644)
 	write("inv.exit", strconv.Itoa(c.invExit), 0o644)
 	write("check.exit", strconv.Itoa(c.checkRet), 0o644)
+	write("ctx.out", c.ctxOut, 0o644)
+	write("ctx.exit", strconv.Itoa(c.ctxExit), 0o644)
 	cmd := exec.Command("./preflight.sh")
 	cmd.Env = append(os.Environ(), "KUBECTL="+filepath.Join(dir, "kubectl"), "PREFLIGHT_CMD="+filepath.Join(dir, "check"), "FAKE_DIR="+dir)
 	cmd.Env = append(cmd.Env, c.env...)
@@ -88,7 +96,7 @@ func TestNoCRDIsAFreshInstall(t *testing.T) {
 	if r.code != 0 || r.ran || !strings.Contains(r.out, "fresh install") {
 		t.Fatalf("code=%d ran=%v, want 0 without the checker\n%s", r.code, r.ran, r.out)
 	}
-	if !strings.Contains(r.calls, "--ignore-not-found -o name") {
+	if !strings.Contains(r.calls, "[--ignore-not-found][-o][name]") {
 		t.Errorf("the CRD lookup must tell absent from failed: %q", r.calls)
 	}
 }
@@ -131,7 +139,52 @@ func TestCheckerJudgesTheFullInventory(t *testing.T) {
 			}
 		}
 	}
-	if r := preflight(t, cluster{crdOut: crdFound, invOut: inv}); !strings.Contains(r.calls, "get agentproviderclasses.agents.x-k8s.io,agentapps.agents.x-k8s.io,agentruns.agents.x-k8s.io,namespaces -A -o json") {
+	if r := preflight(t, cluster{crdOut: crdFound, invOut: inv}); !strings.Contains(r.calls, "[get][agentproviderclasses.agents.x-k8s.io,agentapps.agents.x-k8s.io,agentruns.agents.x-k8s.io,namespaces][-A][-o][json]") {
 		t.Errorf("inventory read = %q", r.calls)
+	}
+}
+
+// TestKubeconfigContextIsPinned: given a kubeconfig without a context, the script
+// resolves the file's current context once, reads through it, and hands it to the
+// checker, so the fixes it prints do not follow a later switch of context.
+func TestKubeconfigContextIsPinned(t *testing.T) {
+	inv := `{"apiVersion":"v1","kind":"List","items":[]}`
+	r := preflight(t, cluster{crdOut: crdFound, invOut: inv, ctxOut: "prod admin\n",
+		env: []string{"PREFLIGHT_KUBECONFIG=/k/prod"}})
+	if r.code != 0 || !r.ran {
+		t.Fatalf("code=%d ran=%v\n%s", r.code, r.ran, r.out)
+	}
+	if !strings.Contains(r.checkArgs, "-context\nprod admin\n") {
+		t.Errorf("checker args %q lack the resolved context", r.checkArgs)
+	}
+	reads := strings.Split(strings.TrimSpace(r.calls), "\n")[1:] // after the lookup itself
+	if len(reads) != 2 {
+		t.Fatalf("reads = %q, want the CRD lookup and the inventory", reads)
+	}
+	for _, call := range reads {
+		if !strings.Contains(call, "[--context][prod admin]") {
+			t.Errorf("read %q is not pinned to the resolved context", call)
+		}
+	}
+}
+
+// TestUnresolvedContextFails: a kubeconfig whose current context cannot be told is
+// not checked, rather than checked through whatever it resolves to later.
+func TestUnresolvedContextFails(t *testing.T) {
+	for _, c := range []cluster{{ctxExit: 1}, {ctxOut: ""}} {
+		c.crdOut, c.env = crdFound, []string{"PREFLIGHT_KUBECONFIG=/k/prod"}
+		r := preflight(t, c)
+		if r.code == 0 || r.ran || !strings.Contains(r.out, "KUBE_CONTEXT") {
+			t.Fatalf("code=%d ran=%v, want a failure without the checker\n%s", r.code, r.ran, r.out)
+		}
+	}
+}
+
+// TestGivenContextIsNotResolved: an explicit context is used as given.
+func TestGivenContextIsNotResolved(t *testing.T) {
+	inv := `{"apiVersion":"v1","kind":"List","items":[]}`
+	r := preflight(t, cluster{crdOut: crdFound, invOut: inv, env: []string{"PREFLIGHT_KUBECONFIG=/k/prod", "PREFLIGHT_CONTEXT=admin"}})
+	if r.code != 0 || strings.Contains(r.calls, "current-context") || !strings.Contains(r.checkArgs, "-context\nadmin\n") {
+		t.Fatalf("code=%d calls=%q args=%q", r.code, r.calls, r.checkArgs)
 	}
 }

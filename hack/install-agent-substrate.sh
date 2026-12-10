@@ -137,7 +137,7 @@ echo "==> installing kubectl-ate CLI (go install ./cmd/kubectl-ate)"
 # Tailor the "next steps": only recommend applying the 'durable' class if it isn't
 # already installed (the class can be applied before or after the substrate).
 CTX="kind-${KIND_CLUSTER}"
-if kubectl --context "${CTX}" get agentproviderclass durable >/dev/null 2>&1; then
+if kubectl --context "${CTX}" get agentproviderclasses.agents.x-k8s.io durable >/dev/null 2>&1; then
 	class_line="  # 'durable' provider class already installed — verify its params:  make durable-class-hints"
 else
 	class_line="  make agent-substrate-enable            # apply the AEI-side 'durable' provider class"

@@ -260,6 +260,26 @@ require-kind:
 		echo "       KUBE_CONTEXT=$(KUBE_CONTEXT) points kubectl elsewhere. Nothing was checked or changed."; \
 		echo "       Drop KUBE_CONTEXT, or set it to kind-$(KIND_CLUSTER) (or pick the cluster with KIND_CLUSTER=<name>)."; \
 		exit 1; }
+	@# A KUBECTL given from outside replaces the command that carries that context (a
+	@# CI wrapper pinned to another kubeconfig, say), so where it points cannot be
+	@# verified: refuse it rather than check one cluster and change another.
+	@[ "$(origin KUBECTL)" = file ] || { \
+		echo "ERROR: '$(MAKECMDGOALS)' includes a kind-only step, but KUBECTL is set from the $(origin KUBECTL)"; \
+		echo "       ($(KUBECTL)), so the cluster it changes cannot be verified as kind cluster"; \
+		echo "       '$(KIND_CLUSTER)'. Nothing was checked or changed. Unset KUBECTL for kind targets."; \
+		exit 1; }
+	@# The context name alone proves nothing (another kubeconfig can hold one of the same
+	@# name), so for a cluster that exists, its API server must be the one kind reports.
+	@clusters=$$($(KIND) get clusters 2>/dev/null) || clusters=; \
+	if printf '%s\n' "$$clusters" | grep -qx -- '$(KIND_CLUSTER)'; then \
+		want=$$($(KIND) get kubeconfig --name '$(KIND_CLUSTER)' 2>/dev/null | sed -n 's/^ *server: *//p' | head -n 1); \
+		have=$$($(KUBECTL) config view --minify -o jsonpath='{.clusters[0].cluster.server}' 2>/dev/null); \
+		[ -n "$$want" ] && [ "$$want" = "$$have" ] || { \
+			echo "ERROR: context $(KUBE_CONTEXT) talks to '$${have:-<nothing>}', but kind cluster"; \
+			echo "       '$(KIND_CLUSTER)' serves '$${want:-<unknown>}'. Nothing was checked or changed."; \
+			echo "       Fix the context (kind export kubeconfig --name $(KIND_CLUSTER)), then re-run."; \
+			exit 1; }; \
+	fi
 
 .PHONY: kind-up
 kind-up: require-kind ## create the kind cluster if missing (reuses an existing one); KIND_CONFIG=<file> customizes creation
@@ -604,7 +624,7 @@ agent-substrate-enable: require-kind ## make durable ready: RBAC, namespace, reg
 	@# AEI materializes the actor's ActorTemplate + WorkerPool in the class's
 	@# templateNamespace (default aei-actors) but does not create that namespace itself
 	@# (it is the admin's placement namespace for durable actor pods), so ensure it here.
-	@tns=$$($(KUBECTL) get agentproviderclass durable -o jsonpath='{.spec.parameters.templateNamespace}' 2>/dev/null); \
+	@tns=$$($(KUBECTL) get agentproviderclasses.agents.x-k8s.io durable -o jsonpath='{.spec.parameters.templateNamespace}' 2>/dev/null); \
 	[ -n "$$tns" ] || tns=aei-actors; \
 	echo "  durable actor namespace: $$tns"; \
 	$(KUBECTL) create namespace "$$tns" --dry-run=client -o yaml | $(KUBECTL) apply -f - >/dev/null
@@ -621,12 +641,12 @@ agent-substrate-enable: require-kind ## make durable ready: RBAC, namespace, reg
 	@ateom=$$(SUBSTRATE_REGISTRY="$(SUBSTRATE_REGISTRY)" hack/build-ateom-image.sh || true); \
 	if [ -n "$$ateom" ]; then \
 		echo "  ateom-gvisor image: $$ateom"; \
-		$(KUBECTL) patch agentproviderclass durable --type=merge \
+		$(KUBECTL) patch agentproviderclasses.agents.x-k8s.io durable --type=merge \
 			-p "{\"spec\":{\"parameters\":{\"snapshotLocation\":\"$(SNAPSHOT_LOCATION)\",\"ateomImage\":\"$$ateom\"}}}"; \
 	else \
 		echo "  WARNING: ateom-gvisor build unavailable; configuring snapshotLocation only."; \
 		echo "           AEI will not create the WorkerPool - provide one labeled aei.dev/worker-pool=aei."; \
-		$(KUBECTL) patch agentproviderclass durable --type=merge \
+		$(KUBECTL) patch agentproviderclasses.agents.x-k8s.io durable --type=merge \
 			-p "{\"spec\":{\"parameters\":{\"snapshotLocation\":\"$(SNAPSHOT_LOCATION)\"}}}"; \
 	fi
 	@# New runs use the patched class without a restart, but the app warmer acts when an
@@ -644,15 +664,15 @@ agent-substrate-enable: require-kind ## make durable ready: RBAC, namespace, reg
 # agent-substrate-enable and the `providers` wiring so both paths surface it.
 .PHONY: durable-class-hints
 durable-class-hints: ## warn if the durable class lacks snapshotLocation/ateomImage
-	@snap=$$($(KUBECTL) get agentproviderclass durable -o jsonpath='{.spec.parameters.snapshotLocation}' 2>/dev/null); \
-	ateom=$$($(KUBECTL) get agentproviderclass durable -o jsonpath='{.spec.parameters.ateomImage}' 2>/dev/null); \
+	@snap=$$($(KUBECTL) get agentproviderclasses.agents.x-k8s.io durable -o jsonpath='{.spec.parameters.snapshotLocation}' 2>/dev/null); \
+	ateom=$$($(KUBECTL) get agentproviderclasses.agents.x-k8s.io durable -o jsonpath='{.spec.parameters.ateomImage}' 2>/dev/null); \
 	if [ -n "$$snap" ]; then \
 		echo "  durable: snapshotLocation=$$snap -> AEI auto-creates the ActorTemplate from each app's image."; \
 	else \
 		echo; \
 		echo "  durable WARNING: no snapshotLocation on the 'durable' class, so AEI will NOT auto-create the"; \
 		echo "                   ActorTemplate; a durable run then needs a pre-provisioned actor. Set it with:"; \
-		echo "    $(KUBECTL) patch agentproviderclass durable --type=merge \\"; \
+		echo "    $(KUBECTL) patch agentproviderclasses.agents.x-k8s.io durable --type=merge \\"; \
 		echo "      -p '{\"spec\":{\"parameters\":{\"snapshotLocation\":\"gs://<bucket>/aei/\"}}}'"; \
 	fi; \
 	if [ -z "$$ateom" ]; then \
@@ -762,7 +782,7 @@ test: ## run every Go module's tests (controller envtest included) and the gener
 .PHONY: status
 status: ## show the controller + AEI objects
 	-$(KUBECTL) -n aei-system get pods
-	-$(KUBECTL) get agentproviderclass
+	-$(KUBECTL) get agentproviderclasses.agents.x-k8s.io
 	-$(KUBECTL) get agentrun -A
 
 .PHONY: logs

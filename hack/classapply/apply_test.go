@@ -23,9 +23,9 @@ case "$*" in
   "patch --local -f - --type=merge -o json -p "*)
     if [ -n "${REAL_KUBECTL:-}" ]; then KUBECONFIG=/dev/null exec "$REAL_KUBECTL" "$@"; fi
     cat; echo "# local patch";;
-  "get agentproviderclass --ignore-not-found -o name -- "*) [ -f "$d/exists" ] && echo agentproviderclass.agents.x-k8s.io/x; exit 0;;
+  "get agentproviderclasses.agents.x-k8s.io --ignore-not-found -o name -- "*) [ -f "$d/exists" ] && echo agentproviderclass.agents.x-k8s.io/x; exit 0;;
   "create -f -") cat > "$d/created"; [ -f "$d/create.out" ] && cat "$d/create.out"; exit "$(cat "$d/create.code" 2>/dev/null || echo 0)";;
-  "patch agentproviderclass --type=merge --patch-file=/dev/stdin -- "*) cat > "$d/patched";;
+  "patch agentproviderclasses.agents.x-k8s.io --type=merge --patch-file=/dev/stdin -- "*) cat > "$d/patched";;
   *) echo "fake kubectl: unexpected call: $*" >&2; exit 99;;
 esac
 `

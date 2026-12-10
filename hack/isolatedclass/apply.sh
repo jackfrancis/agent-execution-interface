@@ -21,7 +21,7 @@ RENDER=${RENDER:-go run ./hack/isolatedclass}
 CLASS_APPLY=${CLASS_APPLY:-$(dirname -- "$0")/../classapply/apply.sh}
 
 # KUBECTL and RENDER are deliberately unquoted: they carry flags.
-if ! live=$($KUBECTL get agentproviderclass isolated --request-timeout=10s --ignore-not-found -o json); then
+if ! live=$($KUBECTL get agentproviderclasses.agents.x-k8s.io isolated --request-timeout=10s --ignore-not-found -o json); then
 	echo "ERROR: could not read the live 'isolated' AgentProviderClass, so it was not re-applied:" >&2
 	echo "  applying the sample without its current settings would reset them. Retry once the cluster answers." >&2
 	exit 1
@@ -35,7 +35,7 @@ printf '%s\n' "$manifest" | KUBECTL="$KUBECTL" "$CLASS_APPLY" isolated -
 # The class asks for its isolation class, which resolves to a pod RuntimeClass. If the
 # cluster has no such handler the provider fails every dispatch (by design: it will
 # not run unisolated under an isolated class), so say so up front.
-iso=$($KUBECTL get agentproviderclass isolated --request-timeout=10s -o jsonpath='{.spec.defaultIsolationClass}')
+iso=$($KUBECTL get agentproviderclasses.agents.x-k8s.io isolated --request-timeout=10s -o jsonpath='{.spec.defaultIsolationClass}')
 # The name comes from the cluster: check it is a RuntimeClass name (a DNS subdomain)
 # and end kubectl's options before it, so it cannot be read as a flag.
 name='^[a-z0-9]([-a-z0-9]*[a-z0-9])?(\.[a-z0-9]([-a-z0-9]*[a-z0-9])?)*$'

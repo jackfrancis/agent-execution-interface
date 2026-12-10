@@ -143,3 +143,17 @@ func TestAllowFailsWhenTheCRDPrunesTenants(t *testing.T) {
 		t.Fatalf("output should point at make install and claim no grant:\n%s", r.out)
 	}
 }
+
+// TestAllowUsesAEIsGroup: every read and patch names AEI's API group, so another
+// group's agentproviderclass resource can never be the one granted or read back.
+func TestAllowUsesAEIsGroup(t *testing.T) {
+	r := allow(t, "42\n", "isolated", "gofer", "gofer")
+	if r.err != nil {
+		t.Fatalf("allow: %v\n%s", r.err, r.out)
+	}
+	for _, call := range strings.Split(strings.TrimSpace(r.calls), "\n") {
+		if !strings.HasPrefix(call, "get agentproviderclasses.agents.x-k8s.io ") && !strings.HasPrefix(call, "patch agentproviderclasses.agents.x-k8s.io ") {
+			t.Errorf("call %q does not name agentproviderclasses.agents.x-k8s.io", call)
+		}
+	}
+}

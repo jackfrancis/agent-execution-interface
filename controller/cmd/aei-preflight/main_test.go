@@ -61,17 +61,17 @@ func TestFixesTargetTheCheckedCluster(t *testing.T) {
 	}{
 		{options{kubeconfig: "/k/prod config", context: "admin"},
 			"make allow-tenant KUBECONFIG='/k/prod config' KUBE_CONTEXT=admin CLASS=isolated",
-			"kubectl --kubeconfig '/k/prod config' --context admin edit agentproviderclass isolated"},
+			"kubectl --kubeconfig '/k/prod config' --context admin edit agentproviderclasses.agents.x-k8s.io isolated"},
 		{options{kindCluster: "gofer"},
 			"make allow-tenant KIND_CLUSTER=gofer CLASS=isolated",
-			"kubectl --context kind-gofer edit agentproviderclass isolated"},
+			"kubectl --context kind-gofer edit agentproviderclasses.agents.x-k8s.io isolated"},
 		// A context of the default kubeconfig that is not a kind cluster's own.
 		{options{context: "staging"},
 			"make allow-tenant KUBE_CONTEXT=staging CLASS=isolated",
-			"kubectl --context staging edit agentproviderclass isolated"},
+			"kubectl --context staging edit agentproviderclasses.agents.x-k8s.io isolated"},
 		{options{},
 			"make allow-tenant KUBECONFIG=<the checked cluster's kubeconfig> CLASS=isolated",
-			"kubectl --kubeconfig <the checked cluster's kubeconfig> edit agentproviderclass isolated"},
+			"kubectl --kubeconfig <the checked cluster's kubeconfig> edit agentproviderclasses.agents.x-k8s.io isolated"},
 	} {
 		tc.o.managerNS = "aei-system"
 		if out, _ := preflightOn(t, tc.o, list(isolatedNoTenants, goferApp)); !strings.Contains(out, tc.make) {

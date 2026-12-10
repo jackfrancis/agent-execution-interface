@@ -351,7 +351,10 @@ versioned actor template and the same infrastructure settings. Version the
 template by adding a suffix and keep its routing tokens: `{app}` becomes
 `{app}-v2`, and `{app}-{session}` becomes `{app}-{session}-v2`, so sessions keep
 actors of their own. Like any class, the new one lists the app in its `tenants`,
-and as an agent-substrate class it sets `placement.allowUnverified: true`. Update the app's image digest and `providerClassName` together after
+and as an agent-substrate class it sets `placement.allowUnverified: true`. An app
+whose runs request an identity (this app's `hello-agent` audience) also needs its
+approved `identityGrants` entry copied from the old class, or every dispatch to
+the new class is refused with 403. Update the app's image digest and `providerClassName` together after
 draining or pausing new dispatch; warm and verify the newly named actor and
 snapshot before retiring the old actor. Its new name gives it a separate
 snapshot path and avoids deleting a still-running actor. To reuse the same actor

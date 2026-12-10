@@ -13,14 +13,30 @@
 # way the Makefile builds it), PREFLIGHT_CMD (the checker; default `go -C controller
 # run ./cmd/aei-preflight`), PREFLIGHT_MANAGER_NAMESPACE (default aei-system), and
 # the cluster the fixes it prints must target: PREFLIGHT_KUBECONFIG and
-# PREFLIGHT_CONTEXT, PREFLIGHT_CONTEXT alone (a context of the default kubeconfig),
-# or PREFLIGHT_KIND_CLUSTER.
+# PREFLIGHT_CONTEXT (its current context, resolved here, when empty),
+# PREFLIGHT_CONTEXT alone (a context of the default kubeconfig), or
+# PREFLIGHT_KIND_CLUSTER.
 set -euo pipefail
-KUBECTL=${KUBECTL:-kubectl}
+# kubectl and its flags, split once into an array, so a context added below stays
+# one argument whatever it holds.
+read -r -a kubectl <<<"${KUBECTL:-kubectl}"
 CHECK=${PREFLIGHT_CMD:-go -C controller run ./cmd/aei-preflight}
 crd=agentproviderclasses.agents.x-k8s.io
+context=${PREFLIGHT_CONTEXT:-}
 
-if ! found=$($KUBECTL get crd "$crd" --ignore-not-found -o name); then
+# A kubeconfig given without a context means its current context, which can change
+# after this runs. Resolve it once, read through it, and name it in the fixes, so a
+# fix copied later acts on the cluster that was checked.
+if [ -n "${PREFLIGHT_KUBECONFIG:-}" ] && [ -z "$context" ]; then
+	if ! context=$("${kubectl[@]}" config current-context) || [ -z "$context" ]; then
+		echo "preflight: could not tell the current context of $PREFLIGHT_KUBECONFIG, so the cluster was NOT" >&2
+		echo "  checked. Name one with KUBE_CONTEXT=<context> and re-run." >&2
+		exit 1
+	fi
+	kubectl+=(--context "$context")
+fi
+
+if ! found=$("${kubectl[@]}" get crd "$crd" --ignore-not-found -o name); then
 	echo "preflight: could not read CRD $crd, so the cluster was NOT checked." >&2
 	echo "  Fix access to the cluster (preflight needs get on customresourcedefinitions) and re-run." >&2
 	exit 1
@@ -34,7 +50,7 @@ inventory=$(mktemp)
 trap 'rm -f "$inventory"' EXIT
 # Group-qualified, so another API group's agentapps or agentruns cannot stand in.
 resources=agentproviderclasses.agents.x-k8s.io,agentapps.agents.x-k8s.io,agentruns.agents.x-k8s.io,namespaces
-if ! $KUBECTL get "$resources" -A -o json >"$inventory"; then
+if ! "${kubectl[@]}" get "$resources" -A -o json >"$inventory"; then
 	echo "preflight: could not read every provider class, AgentApp, AgentRun and namespace, so the" >&2
 	echo "  cluster was NOT checked: what it could not read may be what the new controller refuses." >&2
 	echo "  Preflight needs list on all four, cluster-wide. Fix that and re-run." >&2
@@ -44,5 +60,5 @@ fi
 # CHECK is a command line (default: go and its arguments), split on purpose.
 # shellcheck disable=SC2086
 $CHECK -manager-namespace "${PREFLIGHT_MANAGER_NAMESPACE:-aei-system}" \
-	-kubeconfig "${PREFLIGHT_KUBECONFIG:-}" -context "${PREFLIGHT_CONTEXT:-}" \
+	-kubeconfig "${PREFLIGHT_KUBECONFIG:-}" -context "$context" \
 	-kind-cluster "${PREFLIGHT_KIND_CLUSTER:-}" <"$inventory"

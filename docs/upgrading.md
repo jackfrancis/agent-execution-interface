@@ -93,7 +93,13 @@ one afterwards. So, while dispatch is paused, rebuild the runtime on the new SDK
 and switch each durable AgentApp to the new digest and to a new class with a
 versioned actor template together, as [hello-world.md](hello-world.md), "Changing
 an app image digest", describes. The new class needs its own tenant entry for the
-app and `placement.allowUnverified: true` (step 2).
+app and `placement.allowUnverified: true` (step 2). If the app's runs request an
+identity (an audience, scopes or a delegated subject, as the hello app's
+`hello-agent` audience does), it also needs the app's approved `identityGrants`
+entry, copied from the old class: grants are per class, and without one every
+dispatch to the new class is refused with 403 even though the preflight passes.
+Copy only what was approved for that namespace/app; see
+[dispatch-plane.md](dispatch-plane.md), "identityGrants".
 
 Version the class's existing actor template by adding a suffix, and keep every
 routing token it has: `{app}` becomes `{app}-v2`, and `{app}-{session}` becomes
