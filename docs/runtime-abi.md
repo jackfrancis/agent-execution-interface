@@ -180,7 +180,9 @@ dispatch and the control plane refuse a longer one before minting anything.
   to a different broker is refused before the ticket is sent. Likewise, when
   the environment names `AEI_CONTROL_URL`, metadata that resolves to a
   different completion endpoint is refused before redeeming, so the run
-  credential is never sent there. A set is shared
+  credential is never sent there. An environment that names a broker but no
+  `AEI_CONTROL_URL` does not redeem tickets at all, since the completion
+  endpoint would then come from metadata alone. A set is shared
   across runs only when the ticket was redeemed at that trusted broker and the
   broker attested exactly the run's `AEI_SESSION`. Otherwise the run's working set lives in a
   store of its own: it may be reused within the run, never across runs, and it

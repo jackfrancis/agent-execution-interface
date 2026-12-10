@@ -198,7 +198,8 @@ type modelTiming struct {
 // run. When the environment names a broker (AEI_BROKER_URL, else AEI_CONTROL_URL)
 // or a control URL (AEI_CONTROL_URL), task metadata that resolves to a different
 // broker or completion endpoint is refused before any request is sent, so neither
-// the ticket nor the run credential can be redirected. A session's working set is
+// the ticket nor the run credential can be redirected. An environment that names
+// a broker must also name AEI_CONTROL_URL for Load to redeem a ticket. A session's working set is
 // shared with other runs in the process only when the ticket was redeemed at that
 // trusted broker; with no broker in the environment, it stays run-private.
 func Load(ctx context.Context, getenv func(string) string, metadata map[string]string) (*Runtime, error) {
@@ -286,6 +287,12 @@ func load(ctx context.Context, getenv func(string) string, metadata map[string]s
 	case cred != "":
 		rt.cred = cred
 	case ticket != "":
+		// A trusted broker mints a real credential, which Complete then sends to
+		// the control URL. With no trusted control URL that destination would be
+		// chosen by task metadata alone, so refuse before the ticket is consumed.
+		if trustedBroker != "" && trustedControl == "" {
+			return nil, fmt.Errorf("aeiruntime: the trusted environment names a broker but no %s; refusing to redeem a ticket for a completion endpoint chosen by task metadata", EnvControlURL)
+		}
 		c, err := rt.redeem(ctx, ticket)
 		if err != nil {
 			return nil, fmt.Errorf("aeiruntime: redeem ticket: %w", err)

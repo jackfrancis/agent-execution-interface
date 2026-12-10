@@ -295,18 +295,28 @@ Namespace-free `{session}` actors need one more step. Their pre-upgrade names
 were the caller's expanded labels, which could take any form, including one
 that already ends in a hash-like suffix. A legacy actor whose label equals a
 new owner-scoped name would therefore be reused, snapshot included, and the
-spelling of a name cannot tell a legacy actor from a new one. **Before
-upgrading, choose one of these** for each class that uses `{session}` and
-serves namespace-free runs:
+spelling of a name cannot tell a legacy actor from a new one. For each class
+that uses `{session}` and serves namespace-free runs:
 
-- **From a trusted inventory.** Record the actors and their snapshots that
-  exist in the class's atespace before the upgrade. Take this record from the
-  ate-api or your provisioning records, not from actor names. Retire every
-  per-session actor in it, delete its snapshots, and do not recreate those
-  names afterward.
-- **Without an inventory.** Point the class at fresh locations that held no
-  pre-upgrade actor: a new `atespace`, a new `templateNamespace`, and a new
-  `snapshotLocation`. Retire the old locations once their runs finish.
+1. **Pause and drain.** Stop dispatching namespace-free runs to the class and
+   wait for in-flight runs to finish writing their snapshots. Keep legacy
+   dispatch and provisioning off until the upgraded controller is serving the
+   class, so no new legacy actor appears after the next step.
+2. **Clear the old actors** in one of these ways:
+   - **From a trusted inventory.** Record the actors and their snapshots that
+     exist in the class's atespace. Take this record from the ate-api or your
+     provisioning records, not from actor names. Retire every per-session actor
+     in it, delete its snapshots, and do not recreate those names afterward.
+   - **Without an inventory, managed provisioning.** Point the class at fresh
+     locations that held no pre-upgrade actor: a new `atespace`, a new
+     `templateNamespace` and a new `snapshotLocation`.
+   - **Without an inventory, `actorHost` override.** Those settings do not
+     move a class with `actorHost`: the router uses the override as given and
+     the provider provisions nothing. Give `actorHost` a fresh routing
+     destination that no pre-upgrade actor serves, and provision its templates
+     and snapshots out of band in clean locations.
+3. **Upgrade, then resume** dispatch to the class. Retire the old locations
+   once nothing routes to them.
 
 A namespace-free run with a session but no owner (no app or subject) is
 refused under a `{session}` class.
