@@ -236,11 +236,15 @@ func (h *Handler) dispatch(w http.ResponseWriter, r *http.Request) {
 	// run: one deleted, recreated, edited or terminating since the checks above (a
 	// revoked grant, another namespace, endpoint or provider) must not be
 	// dispatched with the settings it had when admitted. The same check runs again
-	// when the run leaves the plane's queue to start (WithStartCheck), so a run
+	// when the run leaves the plane's queue to start (WithStartLease), so a run
 	// accepted before a change but not yet started never starts with the old
-	// settings either.
+	// settings either; that check also holds the launcher open until the run's
+	// last provider call.
 	recheck := func(ctx context.Context) error {
 		return h.launchers.Recheck(ctx, h.classReader(), app.Spec.ProviderClassName, built)
+	}
+	startLease := func(ctx context.Context) (func(), error) {
+		return h.launchers.Lease(ctx, h.classReader(), app.Spec.ProviderClassName, built)
 	}
 	if err := recheck(r.Context()); err != nil {
 		if timedOut(w, r) {
@@ -255,7 +259,7 @@ func (h *Handler) dispatch(w http.ResponseWriter, r *http.Request) {
 	if timedOut(w, r) {
 		return
 	}
-	runID, err := h.plane.Submit(r.Context(), launcher, spec, control.WithProvider(class.Spec.Provider), control.WithProviderClass(class.Name), control.WithStartCheck(recheck))
+	runID, err := h.plane.Submit(r.Context(), launcher, spec, control.WithProvider(class.Spec.Provider), control.WithProviderClass(class.Name), control.WithStartLease(startLease))
 	if errors.Is(err, control.ErrOverloaded) {
 		// At the dispatch bound: refuse at once so the caller can back off and
 		// retry, rather than queueing without limit. Nothing was recorded.

@@ -164,7 +164,9 @@ begun, the run is stopped. Before acceptance the request gets `503` and nothing
 was started; retry it. After acceptance the run ends `Failed` with `run not
 started: provider class changed …`; no credential was minted and the provider was
 not called. A workload that has already started is not affected by later class
-edits. A `403` (identity) or `422` (isolation) over the class is likewise
+edits: once its start check passes, the provider client it was admitted with
+stays open until the run's last call to the provider has returned, even if the
+class is edited meanwhile. A `403` (identity) or `422` (isolation) over the class is likewise
 confirmed against the API server first: if the controller's cached copy was out
 of date, or the API server cannot be read, the request gets the same retryable
 `503` instead.

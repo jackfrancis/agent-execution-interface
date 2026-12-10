@@ -566,7 +566,7 @@ type SubmitOption func(*submitOptions)
 type submitOptions struct {
 	provider   string
 	class      string
-	startCheck func(context.Context) error
+	startCheck func(context.Context) (release func(), err error)
 }
 
 // WithProvider names the provider the caller resolved for the run (e.g. the
@@ -601,6 +601,18 @@ func WithProviderClass(name string) SubmitOption {
 // admitted against (for example its provider class) still holds when the
 // workload is about to start, not only when the run was accepted.
 func WithStartCheck(check func(ctx context.Context) error) SubmitOption {
+	return WithStartLease(func(ctx context.Context) (func(), error) { return nil, check(ctx) })
+}
+
+// WithStartLease is WithStartCheck for a check that, when it passes, holds
+// something the run's provider calls need (the cached launcher, which must not be
+// closed under them) and returns a release for it. The plane calls release once
+// it has made its last call to the provider for the run: after Launch or Await
+// returns, or as soon as the run fails before reaching the provider. A check
+// whose result arrives after the create budget ended is released at once, since
+// the run will not use it. A failed check should return a nil release; one it
+// returns anyway is called at once. It replaces any start check set before it.
+func WithStartLease(check func(ctx context.Context) (release func(), err error)) SubmitOption {
 	return func(o *submitOptions) { o.startCheck = check }
 }
 
@@ -820,7 +832,7 @@ func (p *Plane) winner(runID string) (RunState, bool) {
 // run instead of being dropped. clock, when non-nil, is stamped when the run gets
 // its create slot and when an async Dispatch returns (queue wait and dispatch
 // latency metrics).
-func (p *Plane) race(ctx context.Context, launcher aei.Launcher, spec aei.RunSpec, done chan aei.Result, created func(), provKey any, clock *runClock, startCheck func(context.Context) error) (aei.Result, aei.Handle, error) {
+func (p *Plane) race(ctx context.Context, launcher aei.Launcher, spec aei.RunSpec, done chan aei.Result, created func(), provKey any, clock *runClock, startCheck func(context.Context) (func(), error)) (aei.Result, aei.Handle, error) {
 	type outcome struct {
 		res         aei.Result
 		dispatchErr error
@@ -915,10 +927,39 @@ func (p *Plane) race(ctx context.Context, launcher aei.Launcher, spec aei.RunSpe
 		// and at most twice MaxConcurrentCreates checks per provider are
 		// outstanding: a check that hangs costs this run its slot at the create
 		// timeout, never another provider's runs, and its late result is dropped.
+		// A lease the check takes (WithStartLease) is released when this goroutine
+		// ends, after the run's last provider call, or at once if it came too late.
 		if startCheck != nil {
 			permits, donePermits := p.providerPermits("StartCheck", provKey)
-			var checkErr error
-			err := p.bounded(createCtx, permits, donePermits, spec.ID, "start check", func() { checkErr = startCheck(createCtx) })
+			var (
+				mu        sync.Mutex
+				abandoned bool
+				checkErr  error
+				lease     func()
+			)
+			err := p.bounded(createCtx, permits, donePermits, spec.ID, "start check", func() {
+				rel, cerr := startCheck(createCtx)
+				mu.Lock()
+				late := abandoned
+				if !late {
+					lease, checkErr = rel, cerr
+				}
+				mu.Unlock()
+				if late && rel != nil {
+					rel()
+				}
+			})
+			mu.Lock()
+			abandoned = err != nil
+			rel := lease
+			mu.Unlock()
+			if rel != nil {
+				if err != nil {
+					rel() // passed just as the budget ended: the run will not use it
+				} else {
+					defer rel()
+				}
+			}
 			if err == nil && checkErr != nil {
 				err = fmt.Errorf("control: run not started: %w", checkErr)
 			}

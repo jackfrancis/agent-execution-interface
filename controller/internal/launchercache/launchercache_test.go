@@ -1135,3 +1135,160 @@ func TestLateReplyDoesNotRetireNewerLauncher(t *testing.T) {
 		}
 	})
 }
+
+// A failed check never retires an entry that a check begun after its read has
+// confirmed. The class is edited and rolled back while an older check's read is
+// in flight; a newer request confirms the still-cached launcher for the restored
+// class; the older reply, which saw the edit, then rejects only its own request.
+func TestFailedCheckSparesEntryConfirmedSince(t *testing.T) {
+	ctx := context.Background()
+	scheme := classScheme(t)
+	edited := baseClass()
+	edited.Spec.Parameters["namespace"] = "brief-edit"
+	c := New(func(*aeiv1.AgentProviderClass) (aei.Launcher, error) { return &closingLauncher{}, nil })
+	l, fp, err := c.Get(ctx, baseClass())
+	if err != nil {
+		t.Fatal(err)
+	}
+	api := fake.NewClientBuilder().WithScheme(scheme).WithObjects(baseClass()).Build()
+	if err := c.Recheck(ctx, api, "standard", fp); err != nil {
+		t.Fatal(err)
+	}
+	// The older check reads the brief edit; its reply is held.
+	held := &heldReader{reply: fake.NewClientBuilder().WithScheme(scheme).WithObjects(edited.DeepCopy()).Build(),
+		copied: make(chan struct{}), resume: make(chan struct{})}
+	late := make(chan error, 1)
+	go func() { late <- c.Recheck(ctx, held, "standard", fp) }()
+	<-held.copied
+	// The edit is rolled back. A newer request gets the same cached launcher and
+	// its check confirms it.
+	l2, fp2, err := c.Get(ctx, baseClass())
+	if err != nil || l2 != l || fp2 != fp {
+		t.Fatalf("lookup after the rollback = %v, %v; want the cached launcher", fp2, err)
+	}
+	if err := c.Recheck(ctx, api, "standard", fp2); err != nil {
+		t.Fatal(err)
+	}
+	close(held.resume)
+	if err := <-late; !errors.Is(err, ErrClassChanged) {
+		t.Fatalf("older check that saw the edit = %v, want ErrClassChanged", err)
+	}
+	c.waitRetired()
+	if err := c.Recheck(ctx, api, "standard", fp2); err != nil || l.(*closingLauncher).closed.Load() != 0 {
+		t.Fatalf("newer request's start check = %v, close calls %d; want it to pass on an open launcher", err, l.(*closingLauncher).closed.Load())
+	}
+
+	// Without a newer confirmation, the same late reply does retire the entry.
+	c2 := New(func(*aeiv1.AgentProviderClass) (aei.Launcher, error) { return &closingLauncher{}, nil })
+	stale, sfp, err := c2.Get(ctx, baseClass())
+	if err != nil {
+		t.Fatal(err)
+	}
+	editedAPI := fake.NewClientBuilder().WithScheme(scheme).WithObjects(edited.DeepCopy()).Build()
+	if err := c2.Recheck(ctx, editedAPI, "standard", sfp); !errors.Is(err, ErrClassChanged) {
+		t.Fatalf("check against the edit = %v, want ErrClassChanged", err)
+	}
+	c2.waitRetired()
+	if _, ok := c2.Cached("standard"); ok || stale.(*closingLauncher).closed.Load() != 1 {
+		t.Fatal("an unconfirmed entry the API server shows stale was not retired")
+	}
+}
+
+// A lease holds a launcher open: retiring it (a check that confirms an edit, or
+// the class's deletion) drops the entry at once, but the launcher is closed only
+// when its last lease is released, and never while an entry still holds it.
+func TestLeaseDefersClose(t *testing.T) {
+	ctx := context.Background()
+	scheme := classScheme(t)
+	edited := baseClass()
+	edited.Spec.Parameters["namespace"] = "edited"
+	newCache := func() *Cache {
+		return New(func(*aeiv1.AgentProviderClass) (aei.Launcher, error) { return &closingLauncher{}, nil })
+	}
+	api := fake.NewClientBuilder().WithScheme(scheme).WithObjects(baseClass()).Build()
+	lease := func(t *testing.T, c *Cache) (*closingLauncher, Fingerprint, func()) {
+		t.Helper()
+		l, fp, err := c.Get(ctx, baseClass())
+		if err != nil {
+			t.Fatal(err)
+		}
+		release, err := c.Lease(ctx, api, "standard", fp)
+		if err != nil || release == nil {
+			t.Fatalf("Lease = %v (release %v)", err, release != nil)
+		}
+		return l.(*closingLauncher), fp, release
+	}
+	closes := func(c *Cache, l *closingLauncher) int32 { c.waitRetired(); return l.closed.Load() }
+
+	t.Run("retired by an edit", func(t *testing.T) {
+		c := newCache()
+		l, fp, release := lease(t, c)
+		confirm(t, c, edited)
+		if n := closes(c, l); n != 0 {
+			t.Fatalf("leased launcher closed %d times when retired", n)
+		}
+		if err := c.Recheck(ctx, api, "standard", fp); !errors.Is(err, ErrClassChanged) {
+			t.Fatalf("check of the retired entry = %v; a lease must not keep it cached", err)
+		}
+		release()
+		release()
+		if n := closes(c, l); n != 1 {
+			t.Fatalf("close calls after release = %d, want 1", n)
+		}
+	})
+	t.Run("evicted", func(t *testing.T) {
+		c := newCache()
+		l, _, release := lease(t, c)
+		c.Evict(baseClass().UID)
+		if n := closes(c, l); n != 0 {
+			t.Fatalf("leased launcher closed %d times on eviction", n)
+		}
+		release()
+		if n := closes(c, l); n != 1 {
+			t.Fatalf("close calls after release = %d, want 1", n)
+		}
+	})
+	t.Run("two leases", func(t *testing.T) {
+		c := newCache()
+		l, fp, first := lease(t, c)
+		second, err := c.Lease(ctx, api, "standard", fp)
+		if err != nil {
+			t.Fatal(err)
+		}
+		confirm(t, c, edited)
+		first()
+		if n := closes(c, l); n != 0 {
+			t.Fatalf("closed %d times with a lease still held", n)
+		}
+		second()
+		if n := closes(c, l); n != 1 {
+			t.Fatalf("close calls after the last release = %d, want 1", n)
+		}
+	})
+	t.Run("still cached", func(t *testing.T) {
+		c := newCache()
+		l, fp, release := lease(t, c)
+		release()
+		if n := closes(c, l); n != 0 {
+			t.Fatalf("a cached launcher was closed %d times when its lease was released", n)
+		}
+		if got, ok := c.Cached("standard"); !ok || got != fp {
+			t.Fatal("releasing a lease dropped the entry")
+		}
+	})
+	t.Run("failed lease holds nothing", func(t *testing.T) {
+		c := newCache()
+		got, fp, err := c.Get(ctx, baseClass())
+		if err != nil {
+			t.Fatal(err)
+		}
+		editedAPI := fake.NewClientBuilder().WithScheme(scheme).WithObjects(edited.DeepCopy()).Build()
+		release, err := c.Lease(ctx, editedAPI, "standard", fp)
+		if !errors.Is(err, ErrClassChanged) || release != nil {
+			t.Fatalf("Lease against an edit = %v (release %v), want ErrClassChanged and none", err, release != nil)
+		}
+		if n := closes(c, got.(*closingLauncher)); n != 1 {
+			t.Fatalf("close calls = %d; a failed lease must not hold the stale launcher open", n)
+		}
+	})
+}

@@ -71,14 +71,17 @@ func (r *AgentAppReconciler) Reconcile(ctx context.Context, req ctrl.Request) (c
 	// Resolve the class again, from the API server, before warming: one deleted,
 	// recreated, edited or terminating since it was resolved must not provision
 	// with the settings it had then. This runs for per-run providers too, so a
-	// launcher just cached for a class that has gone is retired again.
+	// launcher just cached for a class that has gone is retired again. The check
+	// holds the launcher open until Warm returns, so it is not closed under it.
 	reader := client.Reader(r.Client)
 	if r.APIReader != nil {
 		reader = r.APIReader
 	}
-	if err := r.launcherCache().Recheck(ctx, reader, app.Spec.ProviderClassName, built); err != nil {
+	release, err := r.launcherCache().Lease(ctx, reader, app.Spec.ProviderClassName, built)
+	if err != nil {
 		return ctrl.Result{}, err
 	}
+	defer release()
 	warmer, ok := launcher.(aei.Warmer)
 	if !ok {
 		return ctrl.Result{}, nil // a per-run provider: nothing to pre-provision

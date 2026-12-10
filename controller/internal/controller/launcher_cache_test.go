@@ -1006,3 +1006,138 @@ func TestAgentRunCancelWhileLauncherRetires(t *testing.T) {
 		t.Fatalf("a canceled lookup failed the run: %+v", run.Status.Conditions)
 	}
 }
+
+// leasedLauncher records whether the plane called Launch after it was closed.
+type leasedLauncher struct {
+	closed, launched, usedAfterClose atomic.Bool
+}
+
+func (l *leasedLauncher) Close() error { l.closed.Store(true); return nil }
+func (l *leasedLauncher) Launch(_ context.Context, s aei.RunSpec, _ aei.Credential) (aei.Handle, error) {
+	if l.closed.Load() {
+		l.usedAfterClose.Store(true)
+	}
+	l.launched.Store(true)
+	return aei.Handle{Provider: "leased", Ref: s.ID}, nil
+}
+
+// heldMint is a credential authority whose Mint waits for release.
+type heldMint struct{ entered, release chan struct{} }
+
+func (m *heldMint) Mint(control.Claims) (string, error) {
+	close(m.entered)
+	<-m.release
+	return "token", nil
+}
+func (*heldMint) Verify(string) (control.Claims, bool) { return control.Claims{}, false }
+
+// An AgentRun whose launcher is retired after its start check passed (the class
+// edited while its credential is minted) still launches on an open launcher; the
+// launcher is closed once the run has let go of it.
+func TestAgentRunKeepsLauncherOpenThroughLaunch(t *testing.T) {
+	h := newRunHarness(t, interceptor.Funcs{})
+	built := make(chan *leasedLauncher, 4)
+	cache := launchercache.New(func(*aeiv1.AgentProviderClass) (aei.Launcher, error) {
+		l := &leasedLauncher{}
+		built <- l
+		return l, nil
+	})
+	mint := &heldMint{make(chan struct{}), make(chan struct{})}
+	unblock := sync.OnceFunc(func() { close(mint.release) })
+	defer unblock()
+	h.r.Launchers = cache
+	h.r.Plane = control.New(control.Config{Authority: mint})
+
+	ctx := context.Background()
+	if _, err := h.r.Reconcile(ctx, h.newRun()); err != nil {
+		t.Fatalf("reconcile: %v", err)
+	}
+	l := <-built
+	fp, _ := cache.Cached(h.class)
+	select {
+	case <-mint.entered: // the start check has passed
+	case <-time.After(5 * time.Second):
+		t.Fatal("the run's credential was never minted")
+	}
+	var class aeiv1.AgentProviderClass
+	if err := h.c.Get(ctx, types.NamespacedName{Name: h.class}, &class); err != nil {
+		t.Fatal(err)
+	}
+	class.Spec.Parameters["serviceAccount"] = "edited"
+	if err := h.c.Update(ctx, &class); err != nil {
+		t.Fatal(err)
+	}
+	_, efp, err := cache.Get(ctx, &class)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := cache.Recheck(ctx, h.c, h.class, efp); err != nil {
+		t.Fatal(err)
+	}
+	if got, _ := cache.Cached(h.class); got == fp {
+		t.Fatal("the edit did not retire the run's launcher")
+	}
+	time.Sleep(50 * time.Millisecond) // give an eager Close the chance to run
+	unblock()
+
+	deadline := time.Now().Add(5 * time.Second)
+	for !l.launched.Load() || !l.closed.Load() {
+		if time.Now().After(deadline) {
+			t.Fatalf("launched=%v closed=%v; want the run launched, then its launcher closed", l.launched.Load(), l.closed.Load())
+		}
+		time.Sleep(5 * time.Millisecond)
+	}
+	if l.usedAfterClose.Load() {
+		t.Fatal("the plane called Launch on a launcher the cache had already closed")
+	}
+}
+
+// heldWarmer is a warming provider whose Warm returns when gate closes.
+type heldWarmer struct {
+	leasedLauncher
+	entered, gate chan struct{}
+}
+
+func (w *heldWarmer) Warm(context.Context, aei.RunSpec) error {
+	close(w.entered)
+	<-w.gate
+	if w.closed.Load() {
+		w.usedAfterClose.Store(true)
+	}
+	return nil
+}
+
+// The warmer holds its launcher open until Warm returns: a class edit confirmed
+// meanwhile retires the launcher, which is closed only after the warm is done.
+func TestAgentAppKeepsLauncherOpenThroughWarm(t *testing.T) {
+	_, r, req := warmHarness(t, interceptor.Funcs{})
+	w := &heldWarmer{entered: make(chan struct{}), gate: make(chan struct{})}
+	r.Launchers = launchercache.New(func(*aeiv1.AgentProviderClass) (aei.Launcher, error) { return w, nil })
+	ctx := context.Background()
+	done := make(chan error, 1)
+	go func() { _, err := r.Reconcile(ctx, req); done <- err }()
+	select {
+	case <-w.entered:
+	case <-time.After(5 * time.Second):
+		t.Fatal("Warm was never called")
+	}
+	r.Launchers.Evict("uid-1") // the class is deleted while the warm is in progress
+	time.Sleep(50 * time.Millisecond)
+	if w.closed.Load() {
+		t.Fatal("the launcher was closed while Warm was still running")
+	}
+	close(w.gate)
+	if err := <-done; err != nil {
+		t.Fatalf("reconcile: %v", err)
+	}
+	deadline := time.Now().Add(5 * time.Second)
+	for !w.closed.Load() {
+		if time.Now().After(deadline) {
+			t.Fatal("the retired launcher was never closed after Warm returned")
+		}
+		time.Sleep(5 * time.Millisecond)
+	}
+	if w.usedAfterClose.Load() {
+		t.Fatal("Warm ran on a closed launcher")
+	}
+}

@@ -108,12 +108,13 @@ func (r *AgentRunReconciler) Reconcile(ctx context.Context, req ctrl.Request) (c
 	// deleted, recreated, edited or terminating since the checks above must not run
 	// with the settings it had then. Requeue, so the next reconcile admits the run
 	// against the class as it is now. The same check runs again when the run
-	// leaves the plane's queue to start; a change in between fails the run.
-	recheck := func(ctx context.Context) error {
-		return r.launcherCache().Recheck(ctx, r.classReader(), run.Spec.ProviderClassName, built)
-	}
-	if err := recheck(ctx); err != nil {
+	// leaves the plane's queue to start; a change in between fails the run. That
+	// check also holds the launcher open until the run's last provider call.
+	if err := r.launcherCache().Recheck(ctx, r.classReader(), run.Spec.ProviderClassName, built); err != nil {
 		return ctrl.Result{}, err
+	}
+	startLease := func(ctx context.Context) (func(), error) {
+		return r.launcherCache().Lease(ctx, r.classReader(), run.Spec.ProviderClassName, built)
 	}
 
 	run.Status.Phase = aeiv1.PhaseRunning
@@ -126,7 +127,7 @@ func (r *AgentRunReconciler) Reconcile(ctx context.Context, req ctrl.Request) (c
 		return ctrl.Result{}, err
 	}
 
-	go r.runAndReport(req.NamespacedName, launcher, spec, class.Name, recheck)
+	go r.runAndReport(req.NamespacedName, launcher, spec, class.Name, startLease)
 	dispatched = true
 	return ctrl.Result{}, nil
 }
@@ -135,10 +136,11 @@ func (r *AgentRunReconciler) Reconcile(ctx context.Context, req ctrl.Request) (c
 // it races the callback, the watch, and the deadline) and records the terminal
 // outcome on the AgentRun's status, retrying on write conflicts. className is the
 // launcher's provider class, its stable identity for the plane's per-provider
-// credential-check bound. startCheck runs when the run leaves the plane's queue,
-// before its credential is minted; an error fails the run without starting it.
-func (r *AgentRunReconciler) runAndReport(nn types.NamespacedName, launcher aei.Launcher, spec aei.RunSpec, className string, startCheck func(context.Context) error) {
-	res, _ := r.Plane.RunWithOptions(context.Background(), launcher, spec, control.WithProviderClass(className), control.WithStartCheck(startCheck))
+// credential-check bound. startLease runs when the run leaves the plane's queue,
+// before its credential is minted; an error fails the run without starting it,
+// and the lease it takes is released after the run's last provider call.
+func (r *AgentRunReconciler) runAndReport(nn types.NamespacedName, launcher aei.Launcher, spec aei.RunSpec, className string, startLease func(context.Context) (func(), error)) {
+	res, _ := r.Plane.RunWithOptions(context.Background(), launcher, spec, control.WithProviderClass(className), control.WithStartLease(startLease))
 
 	_ = retry.RetryOnConflict(retry.DefaultRetry, func() error {
 		var run aeiv1.AgentRun
