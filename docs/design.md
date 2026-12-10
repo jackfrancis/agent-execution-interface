@@ -320,9 +320,40 @@ requirement against the resolved provider class, rejecting an incompatible bind:
 | --- | --- |
 | `runtimeLifecycle: perRun \| any` | forbid (or allow) a multiplexed/durable runtime |
 | `isolation: required \| preferred \| none` | require an isolating provider |
-| `statePersistence: none` | forbid providers that snapshot/persist run state |
+| `statePersistence: none` | forbid providers that snapshot run state or carry it into another run |
 
 This is the piece that keeps "swap by class" *safe* rather than merely possible.
+
+`runtimeLifecycle` and `statePersistence` are matched against behavior the
+provider itself declares, not against a class label alone: a provider reports the
+lifecycle its runs get through the optional `aei.LifecycleDeclarer` capability
+(durable, multiplexed, persists state), evaluated on the launcher as built from the
+class parameters. `k8s-job` and `agent-sandbox` declare a fresh, unpersisted
+runtime per run; `agent-substrate` declares a durable, multiplexed, snapshotted one
+under every actor configuration. `statePersistence: none` means no snapshot or
+checkpoint and nothing carried into another run; it is not a promise of teardown
+at completion (a per-run pod or Sandbox can outlive its completion callback until
+its container exits or it is reaped, unseen by other runs). A class's `DURABLE`, `MULTIPLEXED` and `SNAPSHOT`
+capabilities can only add to that declaration, never remove from it, so a
+requirement they rule out is refused without asking the provider. A provider
+that declares nothing cannot satisfy `perRun` or `statePersistence: none`. The
+declaration is read once for each launcher the controller builds and kept with
+that launcher in the shared launcher cache, so a class that is edited, recreated
+or rebound to another provider is admitted against its new launcher's
+declaration. A declaration not read within a short bound of the provider being
+asked is not a mismatch: the run is not dispatched, and is retried (the
+`AgentRun` is requeued; the data plane answers a retryable `503`). Admissions
+after that bound do not wait again, and the retry uses the declaration once the
+provider gives it. The provider's answer, admit or reject, is acted on only if
+the launcher that gave it is still the class's current launcher (checked against
+the API server after the lookup); if the class was edited, rebound, rolled back
+or deleted meanwhile, the run is retried against the class as it is now. The
+lookup holds its launcher open until `Lifecycle()` returns, so the launcher is
+not closed under the provider call even once retired. An
+omitted requirement states none. Both ingresses (the `AgentRun` reconciler and the
+data-plane dispatch) check this before anything is dispatched; a rejected
+`AgentRun` fails with reason `RuntimeLifecycleNotSatisfied`,
+`StatePersistenceNotSatisfied` or `InvalidRequirements`.
 
 ---
 

@@ -22,6 +22,7 @@ import (
 
 	"github.com/jackfrancis/agent-execution-interface/aei"
 	aeiv1 "github.com/jackfrancis/agent-execution-interface/controller/api/v1alpha1"
+	"github.com/jackfrancis/agent-execution-interface/controller/internal/admission"
 )
 
 // builtLauncher records the class content it was built from.
@@ -1374,5 +1375,144 @@ func TestLatePassSparesEntryConfirmedSince(t *testing.T) {
 	if la.(*closingLauncher).closed.Load() != 0 || lb.(*closingLauncher).closed.Load() != 1 {
 		t.Fatalf("after A's start check: A closed %d, B closed %d; want 0 and 1",
 			la.(*closingLauncher).closed.Load(), lb.(*closingLauncher).closed.Load())
+	}
+}
+
+// TestLookupKeepsLifecycleWithItsLauncher: the lifecycle Declaration Lookup returns
+// is the cached launcher's own. An unchanged class gets the same one back, so an
+// answer the provider gave is kept; an edited, recreated or rebuilt class gets a
+// fresh one with its new launcher.
+func TestLookupKeepsLifecycleWithItsLauncher(t *testing.T) {
+	var builds atomic.Int64
+	c := New(recordingBuilder(&builds))
+	first, err := c.Lookup(context.Background(), baseClass())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if first.Lifecycle == nil {
+		t.Fatal("Lookup returned no lifecycle declaration")
+	}
+	again, err := c.Lookup(context.Background(), baseClass())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if again.Launcher != first.Launcher || again.Lifecycle != first.Lifecycle {
+		t.Fatal("unchanged class: want the same launcher and the same declaration")
+	}
+
+	rebound := baseClass()
+	rebound.Spec.Provider = "agent-substrate"
+	recreated := baseClass()
+	recreated.UID = "uid-2"
+	seen := map[any]bool{first.Lifecycle: true}
+	for _, cl := range []*aeiv1.AgentProviderClass{rebound, recreated} {
+		b, err := c.Lookup(context.Background(), cl)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if b.Launcher == first.Launcher || seen[b.Lifecycle] {
+			t.Fatalf("class %s on %s: reused a launcher or declaration built for another revision", cl.UID, cl.Spec.Provider)
+		}
+		seen[b.Lifecycle] = true
+	}
+
+	// An entry dropped (here, evicted) and built again for the same revision gets a
+	// new launcher, and with it a new declaration.
+	before, _ := c.Lookup(context.Background(), recreated)
+	c.Evict(recreated.UID)
+	after, err := c.Lookup(context.Background(), recreated)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if after.Launcher == before.Launcher || after.Lifecycle == before.Lifecycle {
+		t.Fatal("rebuilt launcher kept the old launcher's declaration")
+	}
+}
+
+// lookupLauncher is a closable launcher whose Lifecycle blocks until gate is
+// closed. It records whether it was closed while Lifecycle was still running.
+type lookupLauncher struct {
+	closingLauncher
+	gate       chan struct{}
+	inLookup   atomic.Bool
+	lookups    atomic.Int32
+	closedMid  atomic.Bool
+	lookupDone chan struct{}
+}
+
+func (l *lookupLauncher) Lifecycle() aei.Lifecycle {
+	l.lookups.Add(1)
+	l.inLookup.Store(true)
+	<-l.gate
+	l.inLookup.Store(false)
+	close(l.lookupDone)
+	return aei.Lifecycle{}
+}
+
+func (l *lookupLauncher) Close() error {
+	if l.inLookup.Load() {
+		l.closedMid.Store(true)
+	}
+	return l.closingLauncher.Close()
+}
+
+var perRunRequirement = aeiv1.Requirements{RuntimeLifecycle: aeiv1.RuntimeLifecyclePerRun}
+
+// TestLifecycleLookupHoldsLauncher: a launcher retired while its Lifecycle call
+// is running is not closed until the call returns, even though every admission
+// waiting on it has given up; it is closed once the call returns.
+func TestLifecycleLookupHoldsLauncher(t *testing.T) {
+	old := admission.LookupTimeout
+	admission.LookupTimeout = 20 * time.Millisecond
+	defer func() { admission.LookupTimeout = old }()
+
+	l := &lookupLauncher{gate: make(chan struct{}), lookupDone: make(chan struct{})}
+	c := New(func(*aeiv1.AgentProviderClass) (aei.Launcher, error) { return l, nil })
+	b, err := c.Lookup(context.Background(), baseClass())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := admission.CheckLifecycle(context.Background(), baseClass(), b.Lifecycle, perRunRequirement); err == nil {
+		t.Fatal("admitted before the provider answered")
+	}
+	c.Evict(baseClass().UID) // retired mid-call; the waiting admission is gone
+	c.waitRetired()
+	if l.closed.Load() != 0 {
+		t.Fatal("launcher closed while its Lifecycle call was running")
+	}
+	close(l.gate)
+	<-l.lookupDone
+	deadline := time.Now().Add(5 * time.Second)
+	for l.closed.Load() == 0 {
+		if time.Now().After(deadline) {
+			t.Fatal("launcher never closed after its Lifecycle call returned")
+		}
+		time.Sleep(time.Millisecond)
+	}
+	if l.closedMid.Load() {
+		t.Fatal("Close ran before Lifecycle returned")
+	}
+}
+
+// TestLifecycleLookupSkipsClosedLauncher: a launcher retired and closed before
+// any admission asked for its lifecycle is never called; the admission is told
+// to retry.
+func TestLifecycleLookupSkipsClosedLauncher(t *testing.T) {
+	l := &lookupLauncher{gate: make(chan struct{}), lookupDone: make(chan struct{})}
+	close(l.gate)
+	c := New(func(*aeiv1.AgentProviderClass) (aei.Launcher, error) { return l, nil })
+	b, err := c.Lookup(context.Background(), baseClass())
+	if err != nil {
+		t.Fatal(err)
+	}
+	c.Evict(baseClass().UID)
+	c.waitRetired()
+	err = admission.CheckLifecycle(context.Background(), baseClass(), b.Lifecycle, perRunRequirement)
+	var ae *admission.Error
+	if !errors.As(err, &ae) || !ae.Temporary {
+		t.Fatalf("CheckLifecycle on a closed launcher = %v, want a temporary error", err)
+	}
+	if got := l.lookups.Load(); got != 0 {
+		t.Fatalf("Lifecycle called %d times on a closed launcher", got)
 	}
 }

@@ -22,6 +22,7 @@ import (
 	"github.com/jackfrancis/agent-execution-interface/aei"
 	"github.com/jackfrancis/agent-execution-interface/control"
 	aeiv1 "github.com/jackfrancis/agent-execution-interface/controller/api/v1alpha1"
+	"github.com/jackfrancis/agent-execution-interface/controller/internal/admission"
 	"github.com/jackfrancis/agent-execution-interface/controller/internal/identity"
 	"github.com/jackfrancis/agent-execution-interface/controller/internal/launchercache"
 )
@@ -75,6 +76,11 @@ func (r *AgentRunReconciler) Reconcile(ctx context.Context, req ctrl.Request) (c
 		}
 	}()
 
+	// A requirement value the API does not define fails the run on its own spec,
+	// before the class is read or a launcher built for it.
+	if err := admission.ValidateRequirements(run.Spec.Requirements); err != nil {
+		return ctrl.Result{}, r.fail(ctx, &run, admission.ReasonInvalidRequirements, err)
+	}
 	class, err := r.resolveClass(ctx, run.Spec.ProviderClassName)
 	if err != nil {
 		if !launchercache.Unavailable(err) {
@@ -97,24 +103,60 @@ func (r *AgentRunReconciler) Reconcile(ctx context.Context, req ctrl.Request) (c
 		}
 		return ctrl.Result{}, r.reject(ctx, &run, class, "IdentityNotAuthorized", err)
 	}
-	launcher, built, err := r.launcherFor(ctx, class)
+	built, err := r.launcherFor(ctx, class)
 	if err != nil {
 		if ctx.Err() != nil {
 			return ctrl.Result{}, err // canceled while waiting on a retiring launcher
 		}
 		return ctrl.Result{}, r.reject(ctx, &run, class, "ProviderBuildFailed", err)
 	}
-	// Resolve the class again, from the API server, before dispatching: one
-	// deleted, recreated, edited or terminating since the checks above must not run
-	// with the settings it had then. Requeue, so the next reconcile admits the run
-	// against the class as it is now. The same check runs again when the run
-	// leaves the plane's queue to start; a change in between fails the run. That
-	// check also holds the launcher open until the run's last provider call.
-	if err := r.launcherCache().Recheck(ctx, r.classReader(), run.Spec.ProviderClassName, built); err != nil {
+	// A lifecycle requirement may wait on the provider, and a lookup that times
+	// out returns before the check below. Confirm the launcher first, so one built
+	// from an obsolete copy of the class (deleted since it was read) is retired
+	// rather than left cached by a reconcile that gives up.
+	if admission.Constrained(run.Spec.Requirements) {
+		if err := r.launcherCache().Recheck(ctx, r.classReader(), run.Spec.ProviderClassName, built.Fingerprint); err != nil {
+			return ctrl.Result{}, err
+		}
+	}
+	// Admit the runtime lifecycle before dispatch, against what this built
+	// launcher declares (never another launcher of the class): a run that requires
+	// a runtime of its own must not land in a standing, shared actor.
+	// A lifecycle that cannot be read yet is not a mismatch: leave the run
+	// undispatched and unfailed, and let the error requeue it with backoff.
+	lifecycleErr := admission.CheckLifecycle(ctx, class, built.Lifecycle, run.Spec.Requirements)
+	lifecycleReason := ""
+	if lifecycleErr != nil {
+		lifecycleReason = admission.ReasonInvalidRequirements
+		var ae *admission.Error
+		if errors.As(lifecycleErr, &ae) {
+			if ae.Temporary {
+				return ctrl.Result{}, lifecycleErr
+			}
+			lifecycleReason = ae.Reason
+		}
+		if lifecycleReason == admission.ReasonInvalidRequirements {
+			return ctrl.Result{}, r.fail(ctx, &run, lifecycleReason, lifecycleErr) // the run's own spec; no class involved
+		}
+	}
+	// Resolve the class again, from the API server, before acting on the checks
+	// above: one deleted, recreated, edited or terminating since must not run with
+	// the settings it had then, nor fail the run for them. This runs after the
+	// lifecycle lookup, which can take a while, and checks the exact launcher that
+	// answered it, so neither an admission nor a rejection is acted on once that
+	// launcher is retired (even by an edit rolled back to the same spec). Requeue,
+	// so the next reconcile admits the run against the class as it is now. The
+	// same check runs again when the run leaves the plane's queue to start; a
+	// change in between fails the run. That check also holds the launcher open
+	// until the run's last provider call.
+	if err := r.launcherCache().Recheck(ctx, r.classReader(), run.Spec.ProviderClassName, built.Fingerprint); err != nil {
 		return ctrl.Result{}, err
 	}
+	if lifecycleErr != nil {
+		return ctrl.Result{}, r.fail(ctx, &run, lifecycleReason, lifecycleErr)
+	}
 	startLease := func(ctx context.Context) (func(), error) {
-		return r.launcherCache().Lease(ctx, r.classReader(), run.Spec.ProviderClassName, built)
+		return r.launcherCache().Lease(ctx, r.classReader(), run.Spec.ProviderClassName, built.Fingerprint)
 	}
 
 	run.Status.Phase = aeiv1.PhaseRunning
@@ -127,7 +169,7 @@ func (r *AgentRunReconciler) Reconcile(ctx context.Context, req ctrl.Request) (c
 		return ctrl.Result{}, err
 	}
 
-	go r.runAndReport(req.NamespacedName, launcher, spec, class.Name, startLease)
+	go r.runAndReport(req.NamespacedName, built.Launcher, spec, class.Name, startLease)
 	dispatched = true
 	return ctrl.Result{}, nil
 }
@@ -189,10 +231,10 @@ func (r *AgentRunReconciler) classReader() client.Reader {
 }
 
 // launcherFor returns the provider built from this exact class (its UID and spec,
-// so an edited or recreated class gets a new one) and the fingerprint it was
-// built from.
-func (r *AgentRunReconciler) launcherFor(ctx context.Context, class *aeiv1.AgentProviderClass) (aei.Launcher, launchercache.Fingerprint, error) {
-	return r.launcherCache().Get(ctx, class)
+// so an edited or recreated class gets a new one), with the fingerprint it was
+// built from and its declared lifecycle.
+func (r *AgentRunReconciler) launcherFor(ctx context.Context, class *aeiv1.AgentProviderClass) (launchercache.Built, error) {
+	return r.launcherCache().Lookup(ctx, class)
 }
 
 func (r *AgentRunReconciler) launcherCache() *launchercache.Cache {

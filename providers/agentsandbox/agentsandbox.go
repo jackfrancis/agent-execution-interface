@@ -121,9 +121,18 @@ type Launcher struct {
 }
 
 var (
-	_ aei.Launcher      = (*Launcher)(nil)
-	_ aei.AsyncLauncher = (*Launcher)(nil)
+	_ aei.Launcher          = (*Launcher)(nil)
+	_ aei.AsyncLauncher     = (*Launcher)(nil)
+	_ aei.LifecycleDeclarer = (*Launcher)(nil)
 )
+
+// Lifecycle declares a fresh, unshared runtime per run that nothing is carried out
+// of: every run is its own Sandbox, built from the same PodSpec as k8s-job (an
+// emptyDir is its only writable volume, and no volume claim is requested). The
+// Sandbox is not deleted at completion but at its scheduled shutdown, the run's
+// deadline plus a grace period; until then it is never snapshotted or reused for
+// another run. No class parameter changes this.
+func (l *Launcher) Lifecycle() aei.Lifecycle { return aei.Lifecycle{} }
 
 // New builds a Launcher over the given dynamic client. build uses it in-cluster;
 // tests use it with a dynamic fake.
