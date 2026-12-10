@@ -105,6 +105,15 @@ func (r *AgentRunReconciler) Reconcile(ctx context.Context, req ctrl.Request) (c
 		}
 		return ctrl.Result{}, r.reject(ctx, &run, class, "ProviderBuildFailed", err)
 	}
+	// A lifecycle requirement may wait on the provider, and a lookup that times
+	// out returns before the check below. Confirm the launcher first, so one built
+	// from an obsolete copy of the class (deleted since it was read) is retired
+	// rather than left cached by a reconcile that gives up.
+	if admission.Constrained(run.Spec.Requirements) {
+		if err := r.launcherCache().Recheck(ctx, r.classReader(), run.Spec.ProviderClassName, built.Fingerprint); err != nil {
+			return ctrl.Result{}, err
+		}
+	}
 	// Admit the runtime lifecycle before dispatch, against what this built
 	// launcher declares (never another launcher of the class): a run that requires
 	// a runtime of its own must not land in a standing, shared actor.

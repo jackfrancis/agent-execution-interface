@@ -197,6 +197,12 @@ func EffectiveLifecycle(ctx context.Context, class *aeiv1.AgentProviderClass, de
 	return lc, true, false, nil
 }
 
+// Constrained reports whether req states a lifecycle requirement that may consult
+// the provider: perRun, or statePersistence none.
+func Constrained(req aeiv1.Requirements) bool {
+	return req.RuntimeLifecycle == aeiv1.RuntimeLifecyclePerRun || req.StatePersistence == aeiv1.StatePersistenceNone
+}
+
 // CheckLifecycle admits or rejects a run's runtimeLifecycle and statePersistence
 // requirements against the launcher built from its class, whose Declaration is
 // decl. An empty value states no requirement; a value the API does not define is

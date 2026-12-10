@@ -267,6 +267,19 @@ func (h *Handler) dispatch(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, "provider unavailable", http.StatusBadGateway)
 		return
 	}
+	// A lifecycle requirement may wait on the provider, and a lookup that times
+	// out returns before the checks below. Confirm the launcher first, so one
+	// built from an obsolete copy of the class (deleted since it was read) is
+	// retired rather than left cached by a request that gives up.
+	if admission.Constrained(requirements) {
+		if err := h.launchers.Recheck(r.Context(), h.classReader(), app.Spec.ProviderClassName, built.Fingerprint); err != nil {
+			if timedOut(w, r) {
+				return
+			}
+			http.Error(w, launchercache.ErrClassChanged.Error(), http.StatusServiceUnavailable)
+			return
+		}
+	}
 	if err := admission.CheckLifecycle(r.Context(), class, built.Lifecycle, requirements); err != nil {
 		var ae *admission.Error
 		if errors.As(err, &ae) {

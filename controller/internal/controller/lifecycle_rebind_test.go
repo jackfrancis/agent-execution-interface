@@ -325,32 +325,44 @@ func TestCompatibleRebindDuringLookupRequeuesRun(t *testing.T) {
 
 // TestRollbackDuringLookupDoesNotReject: a class edited and rolled back to the
 // same UID and spec while a lookup is pending has a new launcher; the retired
-// launcher's answer is not used to reject on either ingress, though its class
-// UID and spec match the class as it is now.
+// launcher's answer is not used to reject, though its class UID and spec match
+// the class as it is now. Each ingress is checked on its own, edits starting only
+// once its own lookup is in flight.
 func TestRollbackDuringLookupDoesNotReject(t *testing.T) {
-	inFlight := slowLookupInFlight(t)
-	f := newRebindFixture(t, "envtest-slow-durable")
-	key := f.createPerRun()
-	errs, codes := make(chan error, 1), make(chan int, 1)
-	go func() { errs <- f.reconcile(key) }()
-	go func() { codes <- f.dispatchPerRun() }()
-	inFlight(1) // both wait on the one call
-
-	f.rebind("envtest-perrun")
-	if run := f.reconcilePerRun(); !dispatchedRun(run) { // confirms the edit, retiring the old launcher
-		t.Fatalf("run on the per-run launcher: %+v", run.Status)
+	rollback := func(t *testing.T, f *rebindFixture, inFlight func(int32)) {
+		t.Helper()
+		inFlight(1)
+		f.rebind("envtest-perrun")
+		if run := f.reconcilePerRun(); !dispatchedRun(run) { // confirms the edit, retiring the old launcher
+			t.Fatalf("run on the per-run launcher: %+v", run.Status)
+		}
+		f.rebind("envtest-slow-durable") // roll back: same UID and spec as the retired launcher
+		close(slowDurableGate)
 	}
-	f.rebind("envtest-slow-durable") // roll back: same UID and spec as the retired launcher
-	close(slowDurableGate)
-	if code := <-codes; code != http.StatusServiceUnavailable {
-		t.Fatalf("dispatch rejected on the retired launcher's answer: got %d, want 503", code)
-	}
-	if err := <-errs; err == nil {
-		t.Fatal("reconcile returned no error; the run was failed on the retired launcher's answer")
-	}
-	if run := f.get(key); run.Status.Phase != "" || len(run.Status.Conditions) != 0 {
-		t.Fatalf("run failed on the retired launcher's answer: phase %q, conditions %+v; want untouched", run.Status.Phase, run.Status.Conditions)
-	}
+	t.Run("dispatch", func(t *testing.T) {
+		inFlight := slowLookupInFlight(t)
+		f := newRebindFixture(t, "envtest-slow-durable")
+		codes := make(chan int, 1)
+		go func() { codes <- f.dispatchPerRun() }()
+		rollback(t, f, inFlight)
+		if code := <-codes; code != http.StatusServiceUnavailable {
+			t.Fatalf("dispatch rejected on the retired launcher's answer: got %d, want 503", code)
+		}
+	})
+	t.Run("AgentRun", func(t *testing.T) {
+		inFlight := slowLookupInFlight(t)
+		f := newRebindFixture(t, "envtest-slow-durable")
+		key := f.createPerRun()
+		errs := make(chan error, 1)
+		go func() { errs <- f.reconcile(key) }()
+		rollback(t, f, inFlight)
+		if err := <-errs; err == nil {
+			t.Fatal("reconcile returned no error; the run was failed on the retired launcher's answer")
+		}
+		if run := f.get(key); run.Status.Phase != "" || len(run.Status.Conditions) != 0 {
+			t.Fatalf("run failed on the retired launcher's answer: phase %q, conditions %+v; want untouched", run.Status.Phase, run.Status.Conditions)
+		}
+	})
 }
 
 // TestDeleteDuringLookupRetiresLauncher: a class deleted while a dispatch waits on
@@ -373,4 +385,62 @@ func TestDeleteDuringLookupRetiresLauncher(t *testing.T) {
 	if _, ok := f.launchers.Cached(f.class); ok {
 		t.Fatal("the deleted class's launcher is still cached")
 	}
+}
+
+// newStaleClassFixture is a rebind fixture whose informer cache still holds the
+// class, on a provider whose lifecycle never answers in time, while the API
+// server has already deleted it: a request reads the obsolete copy and builds a
+// launcher from it after the deletion was handled.
+func newStaleClassFixture(t *testing.T) *rebindFixture {
+	t.Helper()
+	old := admission.LookupTimeout
+	admission.LookupTimeout = 50 * time.Millisecond
+	slowDurableGate = make(chan struct{})
+	gate := slowDurableGate
+	t.Cleanup(func() { close(gate); admission.LookupTimeout = old })
+
+	f := newRebindFixture(t, "envtest-slow-durable")
+	scheme := f.r.Scheme
+	api := fake.NewClientBuilder().WithScheme(scheme).WithObjects(&aeiv1.AgentApp{
+		ObjectMeta: metav1.ObjectMeta{Name: "pyfer", Namespace: "team"},
+		Spec: aeiv1.AgentAppSpec{
+			ProviderClassName: f.class, Dispatchers: []string{"pyfer"},
+			Identity: aeiv1.AgentAppIdentity{Audience: "pyfer-agent"},
+		},
+	}).Build() // the API server: the class is gone
+	f.r.APIReader = api
+	h := dispatch.NewHandler(f.r.Plane, namespaceAuth{namespace: "team"}, f.c, dispatch.WithAPIReader(api), dispatch.WithLauncherCache(f.launchers))
+	mux := http.NewServeMux()
+	h.RegisterRoutes(mux)
+	f.srv = httptest.NewServer(mux)
+	t.Cleanup(f.srv.Close)
+	return f
+}
+
+// TestTimedOutLookupRetiresDeletedClassLauncher: a request that builds a launcher
+// from an obsolete copy of a deleted class, then gives up on its lifecycle
+// lookup, leaves no launcher cached, on either ingress.
+func TestTimedOutLookupRetiresDeletedClassLauncher(t *testing.T) {
+	t.Run("dispatch", func(t *testing.T) {
+		f := newStaleClassFixture(t)
+		if code := f.dispatchPerRun(); code != http.StatusServiceUnavailable {
+			t.Fatalf("dispatch = %d, want 503", code)
+		}
+		if _, ok := f.launchers.Cached(f.class); ok {
+			t.Fatal("the deleted class's launcher is still cached")
+		}
+	})
+	t.Run("AgentRun", func(t *testing.T) {
+		f := newStaleClassFixture(t)
+		key := f.createPerRun()
+		if err := f.reconcile(key); err == nil {
+			t.Fatal("reconcile returned no error for a deleted class")
+		}
+		if _, ok := f.launchers.Cached(f.class); ok {
+			t.Fatal("the deleted class's launcher is still cached")
+		}
+		if run := f.get(key); run.Status.Phase != "" || len(run.Status.Conditions) != 0 {
+			t.Fatalf("run acted on: phase %q, conditions %+v; want untouched", run.Status.Phase, run.Status.Conditions)
+		}
+	})
 }
