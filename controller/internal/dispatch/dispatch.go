@@ -21,7 +21,6 @@ import (
 	"os"
 	"strings"
 	"sync"
-	"time"
 
 	authnv1 "k8s.io/api/authentication/v1"
 	corev1 "k8s.io/api/core/v1"
@@ -44,9 +43,6 @@ type Caller struct {
 	// ServiceAccountUID is the UID of the caller's ServiceAccount, as TokenReview
 	// reported it; empty when the authenticator does not know it.
 	ServiceAccountUID string
-	// IssuedAt is when the caller's credential was issued (a JWT-SVID's iat); zero
-	// when unknown.
-	IssuedAt time.Time
 }
 
 // +kubebuilder:rbac:groups=agents.x-k8s.io,resources=agentapps,verbs=get;list;watch
@@ -107,19 +103,19 @@ func NewHandler(plane *control.Plane, auth Authenticator, c client.Client) *Hand
 }
 
 // SetLiveReader gives the handler an uncached reader (the manager's API reader), so
-// it need not watch every namespace. A run whose provider binds it to its origin
-// (aei.OriginBoundLauncher, such as per-app runtime namespaces) is admitted only
-// through it: the handler reads the caller's namespace UID, then the AgentApp, both
-// live, and the run carries that UID (RunSpec.AppNamespaceUID). Other runs never use
-// it. Without it, runs that need it are refused.
+// it need not watch every namespace. Once a provider class binds runs to their
+// origin (aei.BindsOrigin, such as per-app runtime namespaces), every dispatch is
+// admitted through it (pinOrigin), and the run carries the namespace UID it read
+// (RunSpec.AppNamespaceUID). A cluster with no such class never uses it. Without it,
+// dispatches that need it are refused.
 func (h *Handler) SetLiveReader(r client.Reader) { h.live = r }
 
-// pinOrigin reads, live, the caller's namespace UID, then checks that the caller's
-// credential is that namespace's (callerIsOf) and reads the AgentApp it dispatches
-// as. Everything read after the UID is that namespace's (or the namespace is gone
-// and the provider refuses the run for its UID): never a registration cached from,
-// or a caller of, a namespace since deleted. It answers the request itself when it
-// fails.
+// pinOrigin reads, live, the caller's namespace UID, checks that the caller's
+// credential is that namespace's (callerIsOf), reads the AgentApp it dispatches as,
+// then reads the namespace again. The UID unchanged across all of it means the
+// caller and the app are that namespace's, never a registration cached from, or a
+// caller of, a namespace since deleted: a namespace's UID is never reused. It
+// answers the request itself when it fails.
 func (h *Handler) pinOrigin(w http.ResponseWriter, r *http.Request, caller Caller, appName string) (aeiv1.AgentApp, string, bool) {
 	namespace := caller.Namespace
 	var app aeiv1.AgentApp
@@ -153,65 +149,60 @@ func (h *Handler) pinOrigin(w http.ResponseWriter, r *http.Request, caller Calle
 		http.Error(w, "could not read the app; nothing was started, retry", http.StatusServiceUnavailable)
 		return app, "", false
 	}
+	var again corev1.Namespace
+	if err := h.live.Get(r.Context(), types.NamespacedName{Name: namespace}, &again); err != nil || again.UID != ns.UID {
+		if timedOut(w, r) {
+			return app, "", false
+		}
+		http.Error(w, "the app's namespace changed during dispatch; nothing was started, retry", http.StatusServiceUnavailable)
+		return app, "", false
+	}
 	return app, string(ns.UID), true
 }
 
 // callerIsOf checks that the caller's credential was issued in ns as it is now,
 // not in an earlier namespace of the same name. It answers the request itself when
-// it refuses.
-//   - TokenReview reported the ServiceAccount's UID: the account must still exist
-//     with that UID. Read after ns, it was in ns then: an account of a deleted
-//     namespace is deleted with it, before a namespace of the same name can exist.
-//   - Otherwise the credential's issue time (a JWT-SVID's iat) must be after ns was
-//     created, compared in whole seconds so a credential from the second ns was
-//     created in is refused too.
-//   - A credential with neither is refused: nothing ties it to this namespace.
+// it refuses. Only a credential bound to its ServiceAccount's UID can show that
+// (TokenReview reports it): the account must still exist with that UID. Read after
+// ns, it was in ns then, since an account of a deleted namespace is deleted with it
+// before a namespace of the same name can exist. Any other credential (an offline
+// JWT-SVID names its namespace and account, not their UIDs) is refused.
 func (h *Handler) callerIsOf(w http.ResponseWriter, r *http.Request, caller Caller, ns *corev1.Namespace) bool {
-	log := ctrl.LoggerFrom(r.Context()).WithName("dispatch")
-	switch {
-	case caller.ServiceAccountUID != "":
-		var sa corev1.ServiceAccount
-		err := h.live.Get(r.Context(), types.NamespacedName{Namespace: ns.Name, Name: caller.ServiceAccount}, &sa)
-		if err != nil && !apierrors.IsNotFound(err) {
-			if timedOut(w, r) {
-				return false
-			}
-			log.Info("could not read the caller's ServiceAccount", "namespace", ns.Name, "serviceAccount", caller.ServiceAccount, "err", err.Error())
-			http.Error(w, "could not verify the caller; nothing was started, retry", http.StatusServiceUnavailable)
-			return false
-		}
-		if err != nil || string(sa.UID) != caller.ServiceAccountUID {
-			http.Error(w, "caller's ServiceAccount is not this namespace's", http.StatusForbidden)
-			return false
-		}
-		return true
-	case !caller.IssuedAt.IsZero():
-		if caller.IssuedAt.Unix() <= ns.CreationTimestamp.Unix() {
-			http.Error(w, "caller's credential predates its namespace", http.StatusForbidden)
-			return false
-		}
-		return true
+	if caller.ServiceAccountUID == "" {
+		http.Error(w, "caller's credential is not bound to its ServiceAccount's UID, which a provider class here requires (use TokenReview authentication)", http.StatusForbidden)
+		return false
 	}
-	http.Error(w, "caller's credential cannot be tied to its namespace", http.StatusForbidden)
-	return false
+	var sa corev1.ServiceAccount
+	err := h.live.Get(r.Context(), types.NamespacedName{Namespace: ns.Name, Name: caller.ServiceAccount}, &sa)
+	if err != nil && !apierrors.IsNotFound(err) {
+		if timedOut(w, r) {
+			return false
+		}
+		ctrl.LoggerFrom(r.Context()).WithName("dispatch").Info("could not read the caller's ServiceAccount", "namespace", ns.Name, "serviceAccount", caller.ServiceAccount, "err", err.Error())
+		http.Error(w, "could not verify the caller; nothing was started, retry", http.StatusServiceUnavailable)
+		return false
+	}
+	if err != nil || string(sa.UID) != caller.ServiceAccountUID {
+		http.Error(w, "caller's ServiceAccount is not this namespace's", http.StatusForbidden)
+		return false
+	}
+	return true
 }
 
 // bindsOrigin reports whether dispatch must admit this run through the live reads
-// (pinOrigin): its launcher binds it to its origin namespace, or any provider class
-// does. The second keeps a stale cached registration that still routes the app to
-// a class that does not bind it from skipping the live reads, when the app now uses
-// one that does. A cluster with no such class never pays for the reads.
-func (h *Handler) bindsOrigin(ctx context.Context, launcher aei.Launcher, probe aei.RunSpec) (bool, error) {
-	if launcherBinds(launcher, probe) {
-		h.mu.Lock()
-		h.pinAll = true
-		h.mu.Unlock()
-		return true, nil
-	}
+// (pinOrigin): its class binds it to its origin namespace, or any provider class
+// does. Each class is judged as it is now, from its configuration (aei.BindsOrigin),
+// never from a launcher built earlier. Asking about every class keeps a stale cached
+// registration that still routes the app to a class that does not bind it from
+// skipping the live reads, when the app now uses one that does. Once any class
+// binds, every later dispatch is admitted this way. A cluster with no such class
+// never pays for the reads.
+func (h *Handler) bindsOrigin(ctx context.Context, class *aeiv1.AgentProviderClass, probe aei.RunSpec) (bool, error) {
 	h.mu.Lock()
 	pinAll := h.pinAll
 	h.mu.Unlock()
-	if pinAll {
+	if pinAll || classBinds(class, probe) {
+		h.setPinAll()
 		return true, nil
 	}
 	var list aeiv1.AgentProviderClassList
@@ -219,20 +210,23 @@ func (h *Handler) bindsOrigin(ctx context.Context, launcher aei.Launcher, probe 
 		return false, err
 	}
 	for i := range list.Items {
-		// A class whose launcher cannot be built cannot dispatch, so it is no route.
-		if l, _, err := h.launcherForClass(&list.Items[i]); err == nil && launcherBinds(l, probe) {
-			h.mu.Lock()
-			h.pinAll = true
-			h.mu.Unlock()
+		if classBinds(&list.Items[i], probe) {
+			h.setPinAll()
 			return true, nil
 		}
 	}
 	return false, nil
 }
 
-func launcherBinds(l aei.Launcher, probe aei.RunSpec) bool {
-	ob, ok := l.(aei.OriginBoundLauncher)
-	return ok && ob.BindsOrigin(probe)
+func (h *Handler) setPinAll() {
+	h.mu.Lock()
+	h.pinAll = true
+	h.mu.Unlock()
+}
+
+// classBinds reports whether class, as configured now, binds probe to its origin.
+func classBinds(class *aeiv1.AgentProviderClass, probe aei.RunSpec) bool {
+	return aei.BindsOrigin(class.Spec.Provider, aei.Config{Params: class.Spec.Parameters}, probe)
 }
 
 // admitCaller checks the caller against app: a declared dispatcher, requesting no
@@ -329,7 +323,7 @@ func (h *Handler) dispatch(w http.ResponseWriter, r *http.Request) {
 	// the namespace is deleted and created again, the cache may still hold the old
 	// tenant's registration. Once any class binds runs this way, every dispatch is
 	// admitted like this (bindsOrigin), so a stale route cannot skip it.
-	pin, err := h.bindsOrigin(r.Context(), launcher, aei.RunSpec{App: req.App, AppNamespace: caller.Namespace})
+	pin, err := h.bindsOrigin(r.Context(), class, aei.RunSpec{App: req.App, AppNamespace: caller.Namespace})
 	if err != nil {
 		if timedOut(w, r) {
 			return

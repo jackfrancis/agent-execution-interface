@@ -23,16 +23,37 @@ import (
 	aeiv1 "github.com/jackfrancis/agent-execution-interface/controller/api/v1alpha1"
 )
 
-// originLauncher is a provider that binds its runs to their origin namespace, as
-// per-app runtime placement does.
-type originLauncher struct{ specCapture }
-
-func (*originLauncher) BindsOrigin(spec aei.RunSpec) bool { return spec.App != "" }
-
-var boundLauncher = &originLauncher{specCapture{specs: make(chan aei.RunSpec, 8)}}
+// boundLauncher captures runs of "test-origin", a provider that binds every app
+// run to its origin namespace, as per-app runtime placement does. "test-param"
+// binds them only when its namespace parameter has {app}, like k8s-job.
+var boundLauncher = &specCapture{specs: make(chan aei.RunSpec, 8)}
 
 func init() {
 	aei.Register("test-origin", func(aei.Config) (aei.Launcher, error) { return boundLauncher, nil })
+	aei.RegisterOriginBinder("test-origin", func(_ aei.Config, spec aei.RunSpec) bool { return spec.App != "" })
+	aei.Register("test-param", func(aei.Config) (aei.Launcher, error) { return isolationLauncher, nil })
+	aei.RegisterOriginBinder("test-param", func(cfg aei.Config, spec aei.RunSpec) bool {
+		return spec.App != "" && strings.Contains(cfg.Param("namespace"), "{app}")
+	})
+}
+
+// replacedNamespace serves namespace "team" with UID uid-team on the first read and
+// uid-new after: the namespace is deleted and created again mid-dispatch.
+type replacedNamespace struct {
+	client.Reader
+	nsReads int
+}
+
+func (r *replacedNamespace) Get(ctx context.Context, key client.ObjectKey, obj client.Object, opts ...client.GetOption) error {
+	if err := r.Reader.Get(ctx, key, obj, opts...); err != nil {
+		return err
+	}
+	if ns, ok := obj.(*corev1.Namespace); ok {
+		if r.nsReads++; r.nsReads > 1 {
+			ns.UID = "uid-new"
+		}
+	}
+	return nil
 }
 
 // countingReader counts reads, so a test can tell that dispatch never made one.
@@ -152,13 +173,6 @@ func TestDispatchPinsOrigin(t *testing.T) {
 			t.Errorf("RunSpec namespace = %q, UID %q; want team, uid-team", spec.AppNamespace, spec.AppNamespaceUID)
 		}
 	})
-	t.Run("SVID issued after the namespace", func(t *testing.T) {
-		auth := fixedAuth{IssuedAt: created.Add(time.Second)}
-		if code, body := dispatchWith(t, auth, cached, liveWith(ns, pyferApp("bound", "pyfer"))); code != http.StatusAccepted {
-			t.Fatalf("status = %d %q, want 202", code, body)
-		}
-		<-boundLauncher.specs
-	})
 
 	for _, tc := range []struct {
 		name   string
@@ -181,8 +195,11 @@ func TestDispatchPinsOrigin(t *testing.T) {
 		// The caller's token was reviewed for a ServiceAccount of an earlier namespace.
 		{"caller's account recreated", reviewed, cached, liveWith(ns, sa("uid-other"), pyferApp("bound", "pyfer")), http.StatusForbidden, "not this namespace's"},
 		{"caller's account gone", reviewed, cached, liveWith(ns, pyferApp("bound", "pyfer")), http.StatusForbidden, "not this namespace's"},
-		{"SVID from before the namespace", fixedAuth{IssuedAt: created.Time}, cached, liveWith(ns, pyferApp("bound", "pyfer")), http.StatusForbidden, "predates"},
-		{"credential with no binding", fixedAuth{}, cached, liveWith(ns, pyferApp("bound", "pyfer")), http.StatusForbidden, "cannot be tied"},
+		// An offline SVID names the namespace and account, not their UIDs: refused,
+		// as is any credential not bound to its ServiceAccount's UID.
+		{"credential not bound to an account UID", fixedAuth{}, cached, liveWith(ns, pyferApp("bound", "pyfer")), http.StatusForbidden, "not bound to its ServiceAccount's UID"},
+		// The namespace is replaced after the caller and app were read.
+		{"namespace replaced during dispatch", reviewed, cached, &replacedNamespace{Reader: liveWith(ns, sa("uid-sa"), pyferApp("bound", "pyfer"))}, http.StatusServiceUnavailable, "changed during dispatch"},
 		{"namespace unreadable", reviewed, cached, &countingReader{}, http.StatusServiceUnavailable, "namespace"},
 		{"no reader", reviewed, cached, nil, http.StatusInternalServerError, "namespace"},
 	} {
@@ -210,5 +227,46 @@ func TestDispatchSkipsOriginReads(t *testing.T) {
 	}
 	if live.reads != 0 {
 		t.Errorf("made %d live reads, want none", live.reads)
+	}
+}
+
+// TestDispatchJudgesClassesAsTheyAreNow: whether dispatch must pin is decided from
+// each class's current configuration, never a launcher built earlier, so a class
+// edited to place runs per app makes the next dispatch go through the live reads.
+func TestDispatchJudgesClassesAsTheyAreNow(t *testing.T) {
+	scheme := uidScheme(t)
+	ns := &corev1.Namespace{ObjectMeta: metav1.ObjectMeta{Name: "team", UID: types.UID("uid-team")}}
+	sa := &corev1.ServiceAccount{ObjectMeta: metav1.ObjectMeta{Name: "pyfer", Namespace: "team", UID: types.UID("uid-sa")}}
+	other := uidClass("other", "test-param")
+	other.Spec.Parameters = map[string]string{"namespace": "shared"}
+	cached := fake.NewClientBuilder().WithScheme(scheme).WithObjects(pyferApp("unbound", "pyfer"), uidClass("unbound", "test-isolation"), other).Build()
+	live := &countingReader{Reader: fake.NewClientBuilder().WithScheme(scheme).WithObjects(ns, sa, pyferApp("unbound", "pyfer")).Build()}
+
+	plane := control.New(control.Config{Secret: []byte("k")})
+	h := NewHandler(plane, reviewed, cached)
+	h.SetLiveReader(live)
+	mux := http.NewServeMux()
+	plane.RegisterRoutes(mux)
+	h.RegisterRoutes(mux)
+	srv := httptest.NewServer(mux)
+	t.Cleanup(srv.Close)
+	post := func() *http.Response {
+		return do(t, http.MethodPost, srv.URL+"/aei/v1alpha1/dispatch", "pyfer", dispatchRequest{App: "pyfer", TaskRef: "item://1", TimeoutSeconds: 30})
+	}
+
+	resp := post()
+	resp.Body.Close()
+	if spec := <-isolationLauncher.specs; resp.StatusCode != http.StatusAccepted || spec.AppNamespaceUID != "" || live.reads != 0 {
+		t.Fatalf("literal classes only: status %d, UID %q, %d live reads; want 202, none, none", resp.StatusCode, spec.AppNamespaceUID, live.reads)
+	}
+
+	other.Spec.Parameters["namespace"] = "{app}-runtime"
+	if err := cached.Update(context.Background(), other); err != nil {
+		t.Fatal(err)
+	}
+	resp = post()
+	resp.Body.Close()
+	if spec := <-isolationLauncher.specs; resp.StatusCode != http.StatusAccepted || spec.AppNamespaceUID != "uid-team" || live.reads == 0 {
+		t.Fatalf("after a class turned per-app: status %d, UID %q, %d live reads; want 202, uid-team, some", resp.StatusCode, spec.AppNamespaceUID, live.reads)
 	}
 }

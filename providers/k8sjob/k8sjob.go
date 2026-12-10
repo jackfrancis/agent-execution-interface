@@ -37,7 +37,13 @@ const (
 
 // init self-registers the provider (the database/sql pattern). A blank import of
 // this package activates "k8s-job"; adding a provider touches no core wiring.
-func init() { aei.Register(providerName, build) }
+func init() {
+	aei.Register(providerName, build)
+	// A per-app ({app}) namespace parameter binds each run to its origin namespace.
+	aei.RegisterOriginBinder(providerName, func(cfg aei.Config, spec aei.RunSpec) bool {
+		return runtimespec.BindsOrigin(cfg.Param("namespace"), spec)
+	})
+}
 
 // Options are the dispatch-shaping settings, sourced from the provider class
 // parameters (aei.Config.Params): the runtime image, its namespace and service
@@ -102,16 +108,9 @@ type Launcher struct {
 }
 
 var (
-	_ aei.Launcher            = (*Launcher)(nil)
-	_ aei.AsyncLauncher       = (*Launcher)(nil)
-	_ aei.OriginBoundLauncher = (*Launcher)(nil)
+	_ aei.Launcher      = (*Launcher)(nil)
+	_ aei.AsyncLauncher = (*Launcher)(nil)
 )
-
-// BindsOrigin reports whether spec runs in its app's own runtime namespace (a
-// per-app {app} namespace parameter), so it must carry its origin namespace UID.
-func (l *Launcher) BindsOrigin(spec aei.RunSpec) bool {
-	return runtimespec.BindsOrigin(l.opts.Namespace, spec)
-}
 
 // New builds a Launcher over the given client. build uses it with an in-cluster
 // client; tests use it with a fake.

@@ -52,7 +52,13 @@ const (
 var sandboxGVR = schema.GroupVersionResource{Group: "agents.x-k8s.io", Version: "v1beta1", Resource: "sandboxes"}
 
 // init self-registers the provider; a blank import activates "agent-sandbox".
-func init() { aei.Register(providerName, build) }
+func init() {
+	aei.Register(providerName, build)
+	// A per-app ({app}) namespace parameter binds each run to its origin namespace.
+	aei.RegisterOriginBinder(providerName, func(cfg aei.Config, spec aei.RunSpec) bool {
+		return runtimespec.BindsOrigin(cfg.Param("namespace"), spec)
+	})
+}
 
 // Options are the dispatch-shaping settings from the provider class parameters.
 type Options struct {
@@ -115,16 +121,9 @@ type Launcher struct {
 }
 
 var (
-	_ aei.Launcher            = (*Launcher)(nil)
-	_ aei.AsyncLauncher       = (*Launcher)(nil)
-	_ aei.OriginBoundLauncher = (*Launcher)(nil)
+	_ aei.Launcher      = (*Launcher)(nil)
+	_ aei.AsyncLauncher = (*Launcher)(nil)
 )
-
-// BindsOrigin reports whether spec runs in its app's own runtime namespace (a
-// per-app {app} namespace parameter), so it must carry its origin namespace UID.
-func (l *Launcher) BindsOrigin(spec aei.RunSpec) bool {
-	return runtimespec.BindsOrigin(l.opts.Namespace, spec)
-}
 
 // New builds a Launcher over the given dynamic client. build uses it in-cluster;
 // tests use it with a dynamic fake.

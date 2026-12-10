@@ -95,6 +95,29 @@ func TestRegisterRejectsEmptyNameAndNilFactory(t *testing.T) {
 	assertPanics(t, "nil factory", func() { aei.Register("test-nil-factory", nil) })
 }
 
+// TestOriginBinder: a provider's registered binder answers from its configuration
+// alone; a provider with none never binds runs; registration bugs panic.
+func TestOriginBinder(t *testing.T) {
+	aei.RegisterOriginBinder("test-binder", func(cfg aei.Config, spec aei.RunSpec) bool {
+		return spec.App != "" && cfg.Param("perApp") == "true"
+	})
+	app := aei.RunSpec{App: "gofer", AppNamespace: "team"}
+	if !aei.BindsOrigin("test-binder", aei.Config{Params: map[string]string{"perApp": "true"}}, app) {
+		t.Error("binder configured per app: BindsOrigin = false")
+	}
+	if aei.BindsOrigin("test-binder", aei.Config{}, app) {
+		t.Error("binder not configured per app: BindsOrigin = true")
+	}
+	if aei.BindsOrigin("test-no-binder", aei.Config{Params: map[string]string{"perApp": "true"}}, app) {
+		t.Error("provider with no binder: BindsOrigin = true")
+	}
+	assertPanics(t, "duplicate binder", func() {
+		aei.RegisterOriginBinder("test-binder", func(aei.Config, aei.RunSpec) bool { return false })
+	})
+	assertPanics(t, "empty name", func() { aei.RegisterOriginBinder("", func(aei.Config, aei.RunSpec) bool { return false }) })
+	assertPanics(t, "nil binder", func() { aei.RegisterOriginBinder("test-nil-binder", nil) })
+}
+
 // TestCapabilityFeatureDetection documents the capability model: an orchestrator
 // discovers optional capabilities with a type assertion, not a flag.
 func TestCapabilityFeatureDetection(t *testing.T) {

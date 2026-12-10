@@ -155,29 +155,3 @@ func TestParseTrustBundleSkipsNonEd25519(t *testing.T) {
 		t.Fatal("a bundle with no Ed25519 key should error")
 	}
 }
-
-// TestSPIFFECallerIssuedAt: the SVID's iat becomes the caller's IssuedAt, which
-// dispatch compares with the namespace's creation; without iat it stays zero.
-func TestSPIFFECallerIssuedAt(t *testing.T) {
-	pub, priv, _ := ed25519.GenerateKey(nil)
-	now := time.Unix(2_000_000, 0)
-	a := newAuth(t, pub, now)
-	sub := "spiffe://example.org/ns/team/sa/pyfer"
-	for _, tc := range []struct {
-		claims map[string]any
-		want   time.Time
-	}{
-		{map[string]any{"sub": sub, "aud": "aei-dispatch", "exp": now.Unix() + 60, "iat": now.Unix() - 5}, now.Add(-5 * time.Second)},
-		{map[string]any{"sub": sub, "aud": "aei-dispatch", "exp": now.Unix() + 60}, time.Time{}},
-	} {
-		in := b64seg(t, map[string]any{"alg": "EdDSA", "kid": "k1", "typ": "JWT"}) + "." + b64seg(t, tc.claims)
-		token := in + "." + base64.RawURLEncoding.EncodeToString(ed25519.Sign(priv, []byte(in)))
-		c, err := a.Authenticate(context.Background(), token)
-		if err != nil {
-			t.Fatal(err)
-		}
-		if !c.IssuedAt.Equal(tc.want) {
-			t.Errorf("IssuedAt = %v, want %v", c.IssuedAt, tc.want)
-		}
-	}
-}

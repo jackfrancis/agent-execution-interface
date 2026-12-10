@@ -119,16 +119,18 @@ make public-key KUBECONFIG=/path/to/kubeconfig
     `kube-system`, `kube-public`, `kube-node-lease`, `aei-system` or its own
     namespace. The refusal prints the `kubectl` command that adopts the namespace for
     the run's owner, for an admin who has checked it.
-  - Once any class places runs per app, dispatch reads, straight from the API
-    server and not the cache, the caller's namespace UID, then checks that the
-    caller's credential was issued in that namespace, then reads the AgentApp and
-    authorizes against it. A TokenReview caller's ServiceAccount must still have the
-    UID its token was reviewed for; a SPIFFE caller's SVID must carry an `iat` after
-    the namespace was created. The controller needs `get` on namespaces and
-    serviceaccounts, in `controller/config/rbac/role.yaml`. The run carries the UID.
-    A run still queued when its namespace is deleted and created again is refused
-    rather than placed as the new namespace's. A cluster with no per-app class makes
-    none of these reads.
+  - Once any class places runs per app (judged from each class as it is now),
+    dispatch reads, straight from the API server and not the cache, the caller's
+    namespace UID, then the caller's ServiceAccount, which must still have the UID
+    its token was reviewed for, then the AgentApp, which it authorizes against, then
+    the namespace again, which must have the same UID. The controller needs `get` on
+    namespaces and serviceaccounts, in `controller/config/rbac/role.yaml`. The run
+    carries the UID. A run still queued when its namespace is deleted and created
+    again is refused rather than placed as the new namespace's. A cluster with no
+    per-app class makes none of these reads.
+  - Such a cluster needs TokenReview authentication: an offline SPIFFE JWT-SVID
+    names its namespace and ServiceAccount but not their UIDs, so it cannot show
+    which namespace of that name it was issued in, and dispatch refuses it.
   - Anyone who can label or annotate namespaces can mark one for any owner, so keep
     that right with cluster admins before selecting on these labels in a
     NetworkPolicy.
