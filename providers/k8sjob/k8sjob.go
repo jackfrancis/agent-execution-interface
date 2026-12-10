@@ -37,7 +37,13 @@ const (
 
 // init self-registers the provider (the database/sql pattern). A blank import of
 // this package activates "k8s-job"; adding a provider touches no core wiring.
-func init() { aei.Register(providerName, build) }
+func init() {
+	aei.Register(providerName, build)
+	// A per-app ({app}) namespace parameter binds each run to its origin namespace.
+	aei.RegisterOriginBinder(providerName, func(cfg aei.Config, spec aei.RunSpec) bool {
+		return runtimespec.BindsOrigin(cfg.Param("namespace"), spec)
+	})
+}
 
 // Options are the dispatch-shaping settings, sourced from the provider class
 // parameters (aei.Config.Params): the runtime image, its namespace and service
@@ -143,7 +149,7 @@ func (l *Launcher) Dispatch(ctx context.Context, spec aei.RunSpec, cred aei.Cred
 	}
 	ns, managed := runtimespec.Namespace(l.opts.Namespace, spec)
 	if managed {
-		if err := runtimespec.EnsureRuntimeNamespace(ctx, l.client, ns, l.opts.Egress); err != nil {
+		if err := runtimespec.EnsureRuntimeNamespace(ctx, l.client, ns, runtimespec.RunOwner(spec), l.opts.Egress); err != nil {
 			return aei.Handle{Provider: providerName, Namespace: ns}, fmt.Errorf("k8s-job: %w", err)
 		}
 	}

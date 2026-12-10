@@ -32,7 +32,39 @@ type Factory func(cfg Config) (Launcher, error)
 var (
 	mu        sync.RWMutex
 	factories = map[string]Factory{}
+	binders   = map[string]OriginBinder{}
 )
+
+// OriginBinder reports, from a provider's configuration alone, whether the provider
+// places spec in a runtime namespace owned by spec's origin app (one per AgentApp),
+// so the run must carry RunSpec.AppNamespaceUID. It must build nothing and have no
+// side effects: a dispatcher asks it about each class as the class is now, so a
+// class edited to bind runs is seen as binding at once.
+type OriginBinder func(cfg Config, spec RunSpec) bool
+
+// RegisterOriginBinder records how provider name decides whether it binds a run to
+// its origin. It panics on an empty name, a nil binder or a duplicate. A provider
+// with none never binds runs.
+func RegisterOriginBinder(name string, b OriginBinder) {
+	if name == "" || b == nil {
+		panic("aei: RegisterOriginBinder requires a non-empty name and a binder")
+	}
+	mu.Lock()
+	defer mu.Unlock()
+	if _, dup := binders[name]; dup {
+		panic("aei: duplicate origin binder for provider " + name)
+	}
+	binders[name] = b
+}
+
+// BindsOrigin reports whether provider name, configured with cfg, binds spec to
+// its origin namespace (see OriginBinder).
+func BindsOrigin(name string, cfg Config, spec RunSpec) bool {
+	mu.RLock()
+	b, ok := binders[name]
+	mu.RUnlock()
+	return ok && b(cfg, spec)
+}
 
 // Register adds a provider factory under name. It panics on an empty name, a nil
 // factory, or a duplicate — each is a registration bug, surfaced at startup

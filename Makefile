@@ -131,7 +131,7 @@ SAMPLE_NS     ?= default
 SAMPLE_RUN    ?= hello
 # Per-provider smoke runs.
 SANDBOX_RUN   ?= hello-sandbox
-SANDBOX_NS    ?= aei-runtime     # where the (app-less) agent-sandbox smoke lands: the {app}-runtime pool
+SANDBOX_NS    ?= aei-runtime-pool # where the (app-less) agent-sandbox smoke lands: the {app}-runtime pool
 SUBSTRATE_RUN ?= hello-substrate
 # The namespace the AgentApp is installed into (set to your app's namespace, e.g.
 # APP_NS=gofer, to register it alongside an existing app).

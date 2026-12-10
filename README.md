@@ -126,7 +126,112 @@ make public-key KUBECONFIG=/path/to/kubeconfig
   `RUNTIME_READ_ONLY_ROOT=true` makes the image read-only, and `RUNTIME_SCRATCH=2Gi`
   gives it a writable `/tmp` of that size. All are kept across re-applies like
   `RUNTIME_TOLERATIONS`; the class sample documents each.
-- A runtime namespace AEI creates (`{app}-runtime`) enforces `restricted`, denies all
+- Under a per-app class (`namespace: "{app}-runtime"`), each app (an app name in one
+  namespace) gets a runtime namespace of its own, named for the app's namespace and
+  name plus a hash of the template, namespace and name: app `gofer` in namespace
+  `gofer` runs in `gofer-gofer-runtime-<hash>`. Different templates never share a
+  namespace; classes with the same template share each app's. App-less runs (a
+  plain `AgentRun`) share `aei-runtime-pool`.
+  - AEI marks a namespace it creates with its owner: label
+    `agents.x-k8s.io/runtime-owner=app` (or `pool`) and, for an app, annotations
+    `agents.x-k8s.io/runtime-origin-namespace`, `agents.x-k8s.io/runtime-origin-app`
+    and `agents.x-k8s.io/runtime-origin-namespace-uid` (the app namespace's UID). The
+    first two are also labels where they fit. It places runs only in a namespace
+    marked for the run's owner, and refuses one with no owner, another owner, labels
+    that contradict its annotations, or the UID of an app namespace since deleted and
+    created again (perhaps for another tenant). It never uses `default`,
+    `kube-system`, `kube-public`, `kube-node-lease`, `aei-system` or its own
+    namespace. The refusal prints the `kubectl` command that adopts the namespace for
+    the run's owner, for an admin who has checked what it holds, and drained any
+    previous owner's runs (see the upgrade steps below).
+  - Once any class places runs per app (judged from each class as it is now),
+    dispatch reads, straight from the API server and not the cache, the caller's
+    namespace UID, then the caller's ServiceAccount, which must still have the UID
+    its token was reviewed for, then the AgentApp, which it authorizes against, then
+    the namespace again, which must have the same UID. The controller needs `get` on
+    namespaces and serviceaccounts, in `controller/config/rbac/role.yaml`. The run
+    carries the UID. A run still queued when its namespace is deleted and created
+    again is refused rather than placed as the new namespace's. A cluster with no
+    per-app class makes none of these reads.
+  - Such a cluster needs TokenReview authentication: an offline SPIFFE JWT-SVID
+    names its namespace and ServiceAccount but not their UIDs, so it cannot show
+    which namespace of that name it was issued in, and dispatch refuses it.
+  - The controller learns of a cluster's first per-app class through its cache.
+    Until it has, a dispatch for an app it still has cached on a literal-namespace
+    class skips the live checks above. So add the first per-app class with dispatch
+    paused:
+    1. Stop the apps dispatching new runs.
+    2. Drain what was already accepted. The reference controller keeps queued runs
+       and run status in memory, and a restart forgets them, even runs whose
+       callers already got a 202. Let each caller poll
+       `GET /aei/v1alpha1/runs/{id}` for every run it was given until the run is
+       finished and its result collected. Only then scale the callers to zero.
+    3. Create the per-app class, stage its runtime namespaces (the upgrade steps
+       below), and point the apps at the class.
+    4. Restart the controller and wait for it:
+       `kubectl -n aei-system rollout restart deploy/aei-controller && kubectl -n aei-system rollout status deploy/aei-controller`.
+       It opens the dispatch port only after its cache has synced, so it has the
+       class and the apps' new classes.
+    5. Resume dispatching.
+
+    Once the controller has a per-app class, it checks every dispatch live, so later
+    per-app classes and app moves need no pause.
+  - Anyone who can label or annotate namespaces can mark one for any owner, so keep
+    that right with cluster admins before selecting on these labels in a
+    NetworkPolicy. The labels name the app, not the template: an app placed by two
+    classes with different templates has two runtime namespaces with the same
+    labels. To select one placement only, select its exact name
+    (`kubernetes.io/metadata.name`).
+  - Find an app's runtime namespaces (one per template) with
+    `kubectl get ns -l agents.x-k8s.io/runtime-origin-namespace=gofer,agents.x-k8s.io/runtime-origin-app=gofer`,
+    or print one's name before any run:
+    `go -C providers run ./cmd/aei-runtime-namespace -template '{app}-runtime' -namespace gofer -app gofer`
+    (an empty `-app` is the pool). The same command prints the manifest AEI would
+    create, and checks an existing namespace's marks (below).
+  - AEI creates no ServiceAccount: runs use the class's `serviceAccount` (or
+    `default`) in their own runtime namespace.
+  - Upgrading from an AEI that named these `<app>-runtime` (pool `aei-runtime`): AEI
+    does not reuse the old namespaces, which carry no owner, and creates each new one
+    on its first run with no egress policy but its own (none at all under
+    `runtimeEgress: admin`). Where you restrict runtime egress with namespace
+    policies, or added anything else to an old namespace, provision the new ones
+    BEFORE upgrading the controller. For each app on a per-app class (and the pool):
+    1. Choose who owns egress from the OLD namespace's own label, not the class: `aei`
+       only if it has `agents.x-k8s.io/runtime-egress=aei`, else `admin` (you may have
+       taken one namespace's egress back while the class still says `aei`):
+       `kubectl get ns <old> -o jsonpath='{.metadata.labels.agents\.x-k8s\.io/runtime-egress}'`.
+       A new app with no old namespace follows the class's `runtimeEgress`.
+    2. Create the new namespace, never apply over one: with
+       `origin_uid="$(kubectl get ns <ns> -o jsonpath='{.metadata.uid}')"` and
+       `ARGS=(-template '{app}-runtime' -namespace <ns> -app <app> -origin-uid "$origin_uid" -runtime-egress <aei|admin>)`,
+       run `go -C providers run ./cmd/aei-runtime-namespace "${ARGS[@]}" -o yaml | kubectl create -f -`.
+       If it already exists, check its marks, and that its egress owner is the one
+       chosen in step 1, instead of overwriting them:
+       `kubectl get ns <new> -o yaml | go -C providers run ./cmd/aei-runtime-namespace "${ARGS[@]}" -verify`.
+       Adopt a namespace that fails the check only deliberately, with the command
+       AEI's refusal prints, and only once its previous owner is done with it:
+       pause that owner's dispatches and wait until every run it was accepted has
+       finished (as in the first per-app class steps above). An accepted run passes
+       the ownership check when it starts, so one still queued could create its
+       workload after the marks change hands.
+    3. In each, recreate what the old one had: your egress NetworkPolicies, a
+       ServiceAccount the class names, its RBAC or workload identity, pull secrets.
+    4. Wherever something selects an old namespace (a NetworkPolicy letting an
+       app's runtime in, say), ADD the new namespace beside it, by its exact name:
+       `kubernetes.io/metadata.name: <new>`. Not by the owner labels: every
+       placement template of the same app gives a namespace with the same origin
+       labels, so a selector on them admits all of them, not just this one. Keep
+       the old selector: runs still going in the old namespace need it.
+    5. Re-apply `controller/config/rbac/role.yaml`, then upgrade the controller.
+    6. Once an old namespace's last run finishes, remove its selectors from step 4.
+       Delete the old namespace only after checking it was used by AEI's runtimes
+       alone: the old controller placed runs in any namespace of that name,
+       including one an admin created, so it may hold other workloads, Secrets or
+       config. List what is left (`kubectl api-resources --verbs=list --namespaced -o name | xargs -n1 kubectl get -n <old> --ignore-not-found --show-kind`).
+       Move or keep anything that isn't a finished runtime's. If the namespace
+       predates AEI or is still used by something else, keep it and only remove
+       what AEI added.
+- A runtime namespace AEI creates enforces `restricted`, denies all
   ingress, and by default leaves its egress to AEI (label
   `agents.x-k8s.io/runtime-egress=aei`). There AEI keeps an egress NetworkPolicy,
   `aei-runtime-egress`, that allows every pod and every outside address except the
@@ -140,10 +245,10 @@ make public-key KUBECONFIG=/path/to/kubeconfig
     say), set the class's `runtimeEgress` to `admin` (`RUNTIME_EGRESS=admin`) before
     the first run: AEI then creates namespaces without the label and adds no egress
     policy.
-  - A namespace an older AEI created (or yours) has no label: AEI adds no egress
-    policy there and never changes its labels. Once nothing else restricts its
-    egress, hand it to AEI and enforce `restricted`:
-    `kubectl label ns <app>-runtime agents.x-k8s.io/runtime-egress=aei pod-security.kubernetes.io/enforce=restricted`.
+  - A runtime namespace you created and gave its owner's marks has no egress
+    label: AEI adds no egress policy there and never changes its labels. Once
+    nothing else restricts its egress, hand it to AEI and enforce `restricted`:
+    `kubectl label ns <runtime namespace> agents.x-k8s.io/runtime-egress=aei pod-security.kubernetes.io/enforce=restricted`.
   - Where egress is AEI's, another Kubernetes NetworkPolicy that governs egress
     (whatever pods it selects) fails the namespace's runs. AEI does not look for an
     engine's own policies: don't add them there. AEI keeps its own policy current,

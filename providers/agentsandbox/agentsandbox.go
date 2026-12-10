@@ -52,7 +52,13 @@ const (
 var sandboxGVR = schema.GroupVersionResource{Group: "agents.x-k8s.io", Version: "v1beta1", Resource: "sandboxes"}
 
 // init self-registers the provider; a blank import activates "agent-sandbox".
-func init() { aei.Register(providerName, build) }
+func init() {
+	aei.Register(providerName, build)
+	// A per-app ({app}) namespace parameter binds each run to its origin namespace.
+	aei.RegisterOriginBinder(providerName, func(cfg aei.Config, spec aei.RunSpec) bool {
+		return runtimespec.BindsOrigin(cfg.Param("namespace"), spec)
+	})
+}
 
 // Options are the dispatch-shaping settings from the provider class parameters.
 type Options struct {
@@ -168,7 +174,7 @@ func (l *Launcher) Dispatch(ctx context.Context, spec aei.RunSpec, cred aei.Cred
 	}
 	ns, managed := runtimespec.Namespace(l.opts.Namespace, spec)
 	if managed {
-		if err := runtimespec.EnsureRuntimeNamespace(ctx, l.kube, ns, l.opts.Egress); err != nil {
+		if err := runtimespec.EnsureRuntimeNamespace(ctx, l.kube, ns, runtimespec.RunOwner(spec), l.opts.Egress); err != nil {
 			return aei.Handle{Provider: providerName, Namespace: ns}, fmt.Errorf("agent-sandbox: %w", err)
 		}
 	}

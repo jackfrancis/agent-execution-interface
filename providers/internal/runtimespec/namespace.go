@@ -2,14 +2,19 @@ package runtimespec
 
 import (
 	"context"
+	"crypto/sha256"
+	"encoding/base32"
 	"fmt"
+	"os"
 	"strings"
+	"sync"
 
 	corev1 "k8s.io/api/core/v1"
 	networkingv1 "k8s.io/api/networking/v1"
 	"k8s.io/apimachinery/pkg/api/equality"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/apimachinery/pkg/util/validation"
 	"k8s.io/client-go/kubernetes"
 
 	"github.com/jackfrancis/agent-execution-interface/aei"
@@ -17,31 +22,52 @@ import (
 
 // appToken is the placeholder a namespace parameter uses to opt into per-app
 // placement: a class whose namespace is e.g. "{app}-runtime" lands each app's runs
-// in its own "<app>-runtime" namespace, keeping the untrusted runtime out of the
-// app's control-plane namespace (where its secrets and web tier live).
+// in a runtime namespace of its own, keeping the untrusted runtime out of the app's
+// control-plane namespace (where its secrets and web tier live).
 const appToken = "{app}"
+
+// PoolNamespace is the shared runtime namespace app-less runs (the declarative
+// AgentRun path) land in under a per-app ({app}) placement policy. No app-derived
+// name can equal it: those always end in a "-" and a hashSuffixLen-character suffix
+// (see Namespace), and its last segment, "pool", is shorter than that.
+const PoolNamespace = "aei-runtime-pool"
+
+// hashSuffixLen is the length of the owner hash at the end of every app-derived
+// runtime namespace name: 13 base32 characters, 65 bits of SHA-256.
+const hashSuffixLen = 13
+
+// maxNSLen is the DNS-1123 label limit a namespace name must fit in.
+const maxNSLen = 63
 
 // Namespace resolves the AgentProviderClass namespace parameter for one run — the
 // admin's placement policy. It returns the target namespace and whether AEI owns
 // (provisions) it:
 //
-//   - a value containing the {app} token is expanded to the run's origin app, so
-//     each app gets its own runtime namespace (managed=true); an app-less run (the
-//     declarative AgentRun path) pools into a shared "aei-runtime" (managed=true);
+//   - a value containing the {app} token gives each app (each origin namespace and
+//     app name pair) its own runtime namespace (managed=true). The token expands to
+//     "<origin namespace>-<app>", the whole name is made DNS-1123-safe and cut to
+//     leave room for a suffix, and "-<hash>" is appended: hashSuffixLen base32
+//     characters of the SHA-256 of the exact, unsanitized template, origin
+//     namespace and app.
+//     For namespace "gofer", app "gofer" and "{app}-runtime" that is
+//     "gofer-gofer-runtime-<hash>". The readable part may coincide for different
+//     apps (sanitizing lowercases and collapses characters, and long names are
+//     cut); the hash keeps the names apart, and EnsureRuntimeNamespace refuses a
+//     namespace another owner holds should two ever collide. An app-less run (the
+//     declarative AgentRun path) pools into PoolNamespace (managed=true);
 //   - a non-empty literal is used as-is and is admin-owned — AEI does not create or
 //     lock it down (managed=false), so an admin can point runs at a namespace they
 //     pre-provisioned with their own policy;
 //   - an empty parameter falls back to "default" (managed=false).
 //
-// managed=true is the signal a provider uses to call EnsureRuntimeNamespace before
-// placing the workload.
+// managed=true is the signal a provider uses to call EnsureRuntimeNamespace (with
+// RunOwner(spec)) before placing the workload.
 func Namespace(param string, spec aei.RunSpec) (ns string, managed bool) {
 	if strings.Contains(param, appToken) {
-		app := sanitizeNS(spec.App)
-		if app == "" {
-			return "aei-runtime", true // app-less runs pool into a shared runtime namespace
+		if spec.App == "" {
+			return PoolNamespace, true // app-less runs pool into a shared runtime namespace
 		}
-		return sanitizeNS(strings.ReplaceAll(param, appToken, app)), true
+		return appNamespace(param, spec.AppNamespace, spec.App), true
 	}
 	if param != "" {
 		return param, false // admin-owned literal namespace; AEI does not provision it
@@ -49,15 +75,226 @@ func Namespace(param string, spec aei.RunSpec) (ns string, managed bool) {
 	return "default", false
 }
 
+// BindsOrigin reports whether Namespace places spec in a namespace owned by its
+// origin app, which EnsureRuntimeNamespace accepts only for the origin namespace UID
+// the run carries (aei.OriginBinder).
+func BindsOrigin(param string, spec aei.RunSpec) bool {
+	_, managed := Namespace(param, spec)
+	o := RunOwner(spec)
+	return managed && !o.Pool && o.Namespace != ""
+}
+
+// appNamespace is the managed runtime namespace for origin (originNS, app) under
+// template param (see Namespace).
+func appNamespace(param, originNS, app string) string {
+	token := sanitizeNS(originNS)
+	if a := sanitizeNS(app); a != "" {
+		if token != "" {
+			token += "-"
+		}
+		token += a
+	}
+	readable := sanitizeNS(strings.ReplaceAll(param, appToken, token))
+	if limit := maxNSLen - 1 - hashSuffixLen; len(readable) > limit {
+		readable = strings.Trim(readable[:limit], "-")
+	}
+	if readable == "" {
+		readable = "aei"
+	}
+	return readable + "-" + ownerHash(param, originNS, app)
+}
+
+// ownerHash is the namespace suffix for origin (originNS, app) under template param:
+// hashSuffixLen lowercase base32 characters of a SHA-256 over all three values, each
+// length-prefixed so no two triples share an input. The template is part of it so
+// two different templates (say "{app}-internal" and "{app}-external") never resolve
+// to one namespace, even once a long origin fills the readable part of both names.
+// Classes with the same template share each app's namespace.
+func ownerHash(param, originNS, app string) string {
+	sum := sha256.Sum256(fmt.Appendf(nil, "%d:%s|%d:%s|%d:%s", len(param), param, len(originNS), originNS, len(app), app))
+	enc := base32.StdEncoding.WithPadding(base32.NoPadding).EncodeToString(sum[:])
+	return strings.ToLower(enc[:hashSuffixLen])
+}
+
 // sanitizeNS makes s a DNS-1123-label-safe namespace name: lowercased, invalid
 // characters collapsed to '-', trimmed, and truncated to 63 characters.
 func sanitizeNS(s string) string {
 	s = nonDNS.ReplaceAllString(strings.ToLower(s), "-")
 	s = strings.Trim(s, "-")
-	if len(s) > 63 {
-		s = strings.Trim(s[:63], "-")
+	if len(s) > maxNSLen {
+		s = strings.Trim(s[:maxNSLen], "-")
 	}
 	return s
+}
+
+// Owner is who a managed runtime namespace belongs to: one origin app (its
+// namespace and name, exactly as dispatched, and the UID that namespace had when the
+// run was authorized) or, for app-less runs, the pool.
+type Owner struct {
+	Pool         bool
+	Namespace    string // the origin namespace (RunSpec.AppNamespace); empty for the pool
+	App          string // the origin app (RunSpec.App); empty for the pool
+	NamespaceUID string // RunSpec.AppNamespaceUID; empty for the pool or no Namespace
+}
+
+// RunOwner is the owner of the managed namespace Namespace places spec in.
+func RunOwner(spec aei.RunSpec) Owner {
+	if spec.App == "" {
+		return Owner{Pool: true}
+	}
+	return Owner{Namespace: spec.AppNamespace, App: spec.App, NamespaceUID: spec.AppNamespaceUID}
+}
+
+func (o Owner) String() string {
+	if o.Pool {
+		return "the app-less run pool"
+	}
+	return fmt.Sprintf("app %q in namespace %q", o.App, o.Namespace)
+}
+
+// The ownership marks EnsureRuntimeNamespace puts on a runtime namespace it creates
+// and requires on one that already exists. RuntimeOwnerLabel is OwnerKindApp or
+// OwnerKindPool. For an app, the RuntimeOriginNamespace, RuntimeOriginApp and
+// RuntimeOriginNamespaceUID ANNOTATIONS hold the exact origin namespace, app, and
+// the origin namespace's UID, and decide ownership: a namespace deleted and created
+// again under the same name (perhaps for another tenant) has a new UID, so its apps
+// are not placed in the runtime namespace of the one before it until an admin
+// adopts that runtime namespace for them. Labels of the RuntimeOriginNamespace and
+// RuntimeOriginApp keys carry the same values where they are valid label values, so
+// a namespace can be found (or selected by a NetworkPolicy) by its owner:
+//
+//	kubectl get ns -l agents.x-k8s.io/runtime-origin-namespace=gofer,agents.x-k8s.io/runtime-origin-app=gofer
+//
+// Such a label may be absent, but never contradicts its annotation, and a pool
+// namespace has none of the origin keys. Anyone who can label or annotate namespaces
+// can mark one for any owner, so keep those rights with cluster admins.
+const (
+	RuntimeOwnerLabel         = "agents.x-k8s.io/runtime-owner"
+	RuntimeOriginNamespace    = "agents.x-k8s.io/runtime-origin-namespace"
+	RuntimeOriginApp          = "agents.x-k8s.io/runtime-origin-app"
+	RuntimeOriginNamespaceUID = "agents.x-k8s.io/runtime-origin-namespace-uid"
+	OwnerKindApp              = "app"
+	OwnerKindPool             = "pool"
+)
+
+// originKeys are the keys that name an app owner, which a pool namespace must not
+// carry as a label or an annotation.
+var originKeys = []string{RuntimeOriginNamespace, RuntimeOriginApp, RuntimeOriginNamespaceUID}
+
+// ownershipMarks returns the labels and annotations that mark a namespace as o's.
+func ownershipMarks(o Owner) (labels, annotations map[string]string) {
+	if o.Pool {
+		return map[string]string{RuntimeOwnerLabel: OwnerKindPool}, nil
+	}
+	labels = map[string]string{RuntimeOwnerLabel: OwnerKindApp}
+	annotations = map[string]string{RuntimeOriginNamespace: o.Namespace, RuntimeOriginApp: o.App}
+	for k, v := range annotations {
+		if len(validation.IsValidLabelValue(v)) == 0 {
+			labels[k] = v
+		}
+	}
+	if o.NamespaceUID != "" {
+		annotations[RuntimeOriginNamespaceUID] = o.NamespaceUID
+	}
+	return labels, annotations
+}
+
+// RuntimeNamespace is the namespace object EnsureRuntimeNamespace creates for owner
+// under name: Pod Security "restricted", managed by AEI, egress left to AEI unless
+// egress is EgressAdmin, and owner's marks. An admin can create it ahead of the
+// first run.
+func RuntimeNamespace(name string, owner Owner, egress EgressMode) *corev1.Namespace {
+	ownerLabels, annotations := ownershipMarks(owner)
+	labels := map[string]string{"app.kubernetes.io/managed-by": "aei"}
+	if egress != EgressAdmin {
+		labels[EgressOwnerLabel] = EgressOwnerAEI
+	}
+	for _, m := range []map[string]string{PodSecurityLabels, ownerLabels} {
+		for k, v := range m {
+			labels[k] = v
+		}
+	}
+	return &corev1.Namespace{
+		TypeMeta:   metav1.TypeMeta{APIVersion: "v1", Kind: "Namespace"},
+		ObjectMeta: metav1.ObjectMeta{Name: name, Labels: labels, Annotations: annotations},
+	}
+}
+
+// OwnershipProblem says why the existing namespace ns is not o's, or returns "" if
+// it is: the check EnsureRuntimeNamespace makes before placing a run there.
+func OwnershipProblem(ns *corev1.Namespace, o Owner) string {
+	kind := ns.Labels[RuntimeOwnerLabel]
+	switch kind {
+	case "":
+		return "no AEI runtime owner"
+	case OwnerKindPool, OwnerKindApp:
+	default:
+		return fmt.Sprintf("an unknown %s %q", RuntimeOwnerLabel, kind)
+	}
+	if kind == OwnerKindPool {
+		for _, k := range originKeys {
+			_, l := ns.Labels[k]
+			_, a := ns.Annotations[k]
+			if l || a {
+				return fmt.Sprintf("%s=%s but also %s, which names an app", RuntimeOwnerLabel, OwnerKindPool, k)
+			}
+		}
+		if !o.Pool {
+			return "owner " + Owner{Pool: true}.String()
+		}
+		return ""
+	}
+	gotNS, okNS := ns.Annotations[RuntimeOriginNamespace]
+	gotApp, okApp := ns.Annotations[RuntimeOriginApp]
+	if !okNS || !okApp {
+		return fmt.Sprintf("%s=%s but no %s and %s annotations", RuntimeOwnerLabel, OwnerKindApp, RuntimeOriginNamespace, RuntimeOriginApp)
+	}
+	for k, want := range map[string]string{RuntimeOriginNamespace: gotNS, RuntimeOriginApp: gotApp} {
+		if l, ok := ns.Labels[k]; ok && l != want {
+			return fmt.Sprintf("label %s=%q, which contradicts its annotation %q", k, l, want)
+		}
+	}
+	owner := Owner{Namespace: gotNS, App: gotApp}
+	if o.Pool || owner.Namespace != o.Namespace || owner.App != o.App {
+		return "owner " + owner.String()
+	}
+	if gotUID := ns.Annotations[RuntimeOriginNamespaceUID]; gotUID != o.NamespaceUID {
+		if gotUID == "" {
+			return fmt.Sprintf("owner %s but no %s annotation, so it cannot be told apart from a namespace of that name since deleted", owner, RuntimeOriginNamespaceUID)
+		}
+		return fmt.Sprintf("owner %s as it was before namespace %q was deleted and created again (origin UID %s, now %s)", owner, gotNS, gotUID, o.NamespaceUID)
+	}
+	return ""
+}
+
+// protectedNamespaces never hold runs AEI places, whatever their marks say: the
+// cluster's own, the shared default, and AEI's control plane.
+var protectedNamespaces = map[string]bool{
+	"default":         true,
+	"kube-system":     true,
+	"kube-public":     true,
+	"kube-node-lease": true,
+	"aei-system":      true,
+}
+
+// managerNamespace is the namespace this process runs in (its in-cluster
+// ServiceAccount's), or "" outside a cluster. Read once; a variable so tests can
+// set it.
+var managerNamespace = sync.OnceValue(func() string {
+	b, err := os.ReadFile("/var/run/secrets/kubernetes.io/serviceaccount/namespace")
+	if err != nil {
+		return ""
+	}
+	return strings.TrimSpace(string(b))
+})
+
+// protectedNamespace reports whether ns must never hold a managed runtime.
+func protectedNamespace(ns string) bool {
+	if protectedNamespaces[ns] {
+		return true
+	}
+	m := managerNamespace()
+	return m != "" && ns == m
 }
 
 // denyIngressPolicy is the default-deny-ingress NetworkPolicy name EnsureRuntime-
@@ -165,36 +402,53 @@ var PodSecurityLabels = map[string]string{
 // would otherwise still apply. Until both are gone, a namespace without the label
 // that still has AEI's policy is an error.
 //
+// The namespace belongs to owner (RunOwner of the run): one origin app, or the pool
+// of app-less runs. A namespace AEI creates carries owner's marks (RuntimeOwnerLabel
+// and, for an app, the RuntimeOriginNamespace and RuntimeOriginApp annotations, see
+// ownershipMarks). An app's origin namespace must still be the one the run was
+// authorized in (verifyOrigin). Nothing is placed, and no policy is added, in a
+// namespace that:
+//   - is protected: default, kube-system, kube-public, kube-node-lease, aei-system,
+//     or the namespace AEI's manager runs in;
+//   - already exists without owner's marks: unowned (an admin's, or one an older AEI
+//     created before namespaces had owners) or another owner's. An admin adopts an
+//     existing namespace for an owner by giving it that owner's marks.
+//
+// AEI creates no ServiceAccount: a run's pod uses the class's serviceAccount (or
+// "default") of its own runtime namespace, so each owner's runs have their own.
+//
 // It is idempotent, and re-reads AEI's policy when another dispatch writes it at the
 // same time. An existing namespace is never modified, so a namespace AEI created
 // before this change keeps its labels (it still gets the deny-ingress policy if it
 // lacks it). Callers invoke it only for AEI-managed namespaces (Namespace returned
 // managed=true); an admin-owned literal namespace is never created or modified here.
-func EnsureRuntimeNamespace(ctx context.Context, kube kubernetes.Interface, ns string, egress EgressMode) error {
-	if ns == "" || ns == "default" {
-		return nil
+func EnsureRuntimeNamespace(ctx context.Context, kube kubernetes.Interface, ns string, owner Owner, egress EgressMode) error {
+	if ns == "" {
+		return fmt.Errorf("ensure runtime namespace: no namespace name")
+	}
+	if protectedNamespace(ns) {
+		return fmt.Errorf("runtime namespace %q is protected: AEI never places runs there", ns)
+	}
+	if !owner.Pool && owner.App == "" {
+		return fmt.Errorf("ensure runtime namespace %q: the run has no owner (no app, and not the pool)", ns)
+	}
+	if err := verifyOrigin(ctx, kube, owner); err != nil {
+		return fmt.Errorf("ensure runtime namespace %q: %w", ns, err)
 	}
 	managedBy := map[string]string{"app.kubernetes.io/managed-by": "aei"}
 
 	existing, err := kube.CoreV1().Namespaces().Get(ctx, ns, metav1.GetOptions{})
 	if apierrors.IsNotFound(err) {
-		labels := map[string]string{}
-		if egress != EgressAdmin {
-			labels[EgressOwnerLabel] = EgressOwnerAEI
-		}
-		for k, v := range managedBy {
-			labels[k] = v
-		}
-		for k, v := range PodSecurityLabels {
-			labels[k] = v
-		}
-		existing, err = kube.CoreV1().Namespaces().Create(ctx, &corev1.Namespace{ObjectMeta: metav1.ObjectMeta{Name: ns, Labels: labels}}, metav1.CreateOptions{})
+		existing, err = kube.CoreV1().Namespaces().Create(ctx, RuntimeNamespace(ns, owner, egress), metav1.CreateOptions{})
 		if apierrors.IsAlreadyExists(err) {
 			existing, err = kube.CoreV1().Namespaces().Get(ctx, ns, metav1.GetOptions{})
 		}
 	}
 	if err != nil {
 		return fmt.Errorf("ensure runtime namespace %q: %w", ns, err)
+	}
+	if problem := OwnershipProblem(existing, owner); problem != "" {
+		return errNotOwned(ns, problem, owner)
 	}
 
 	policies := kube.NetworkingV1().NetworkPolicies(ns)
@@ -244,6 +498,59 @@ func EnsureRuntimeNamespace(ctx context.Context, kube kubernetes.Interface, ns s
 			ns, EgressOwnerLabel, EgressOwnerAEI, strings.Join(others, ", "), egressPolicy, egressPolicy)
 	}
 	return ensureEgressPolicy(ctx, kube, ns)
+}
+
+// verifyOrigin checks that owner's origin namespace is the one its run was
+// authorized in: it exists and still has the UID the control plane read then
+// (owner.NamespaceUID). A run queued while its namespace was deleted and created
+// again would otherwise be placed as the new namespace's. The pool, and an owner
+// with no origin namespace (a direct Plane caller's run), have nothing to check.
+func verifyOrigin(ctx context.Context, kube kubernetes.Interface, owner Owner) error {
+	if owner.Pool || owner.Namespace == "" {
+		return nil
+	}
+	if owner.NamespaceUID == "" {
+		return fmt.Errorf("the run carries no UID for its origin namespace %q, read when it was authorized (the controller needs get on namespaces, in controller/config/rbac/role.yaml), so AEI cannot tell that namespace from a later one of the same name", owner.Namespace)
+	}
+	origin, err := kube.CoreV1().Namespaces().Get(ctx, owner.Namespace, metav1.GetOptions{})
+	if err != nil {
+		return fmt.Errorf("read origin namespace %q: %w", owner.Namespace, err)
+	}
+	if string(origin.UID) != owner.NamespaceUID {
+		return fmt.Errorf("origin namespace %q was deleted and created again after this run was authorized (UID %s then, %s now)", owner.Namespace, owner.NamespaceUID, origin.UID)
+	}
+	return nil
+}
+
+// errNotOwned is the error for an existing namespace that is not owner's (problem
+// says why). It says how an admin who has checked the namespace, and drained any
+// earlier owner's runs, adopts it.
+func errNotOwned(ns, problem string, owner Owner) error {
+	return fmt.Errorf("runtime namespace %q already exists with %s, so AEI will not place runs of %s there. Delete it only if nothing in it is still needed; adopt it only if it holds nothing another tenant put there and no earlier owner's runs are still queued or running (%s)",
+		ns, problem, owner, adoptCommand(ns, owner))
+}
+
+// adoptCommand is the kubectl command that gives ns owner's marks, and drops any
+// other owner's.
+func adoptCommand(ns string, owner Owner) string {
+	labels, annotations := ownershipMarks(owner)
+	setL, setA := []string{}, []string{}
+	for _, k := range append([]string{RuntimeOwnerLabel}, originKeys...) {
+		if v, ok := labels[k]; ok {
+			setL = append(setL, k+"="+v)
+		} else {
+			setL = append(setL, k+"-")
+		}
+	}
+	for _, k := range originKeys {
+		if v, ok := annotations[k]; ok {
+			setA = append(setA, k+"="+v)
+		} else {
+			setA = append(setA, k+"-")
+		}
+	}
+	return fmt.Sprintf("kubectl label --overwrite ns %s %s && kubectl annotate --overwrite ns %s %s",
+		ns, strings.Join(setL, " "), ns, strings.Join(setA, " "))
 }
 
 // ensureEgressPolicy makes AEI's egress policy in ns match RuntimeEgressPolicy. A
