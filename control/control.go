@@ -613,7 +613,9 @@ func WithStartCheck(check func(ctx context.Context) error) SubmitOption {
 // that outlived the create timeout has returned. A check
 // whose result arrives after the create budget ended is released at once, since
 // the run will not use it. A failed check should return a nil release; one it
-// returns anyway is called at once. It replaces any start check set before it.
+// returns anyway is called at once. release may run on any of the run's
+// goroutines; a panic in it is recovered and logged. It replaces any start check
+// set before it.
 func WithStartLease(check func(ctx context.Context) (release func(), err error)) SubmitOption {
 	return func(o *submitOptions) { o.startCheck = check }
 }
@@ -943,6 +945,7 @@ func (p *Plane) race(ctx context.Context, launcher aei.Launcher, spec aei.RunSpe
 			)
 			err := p.bounded(createCtx, permits, donePermits, spec.ID, "start check", func() {
 				rel, cerr := startCheck(createCtx)
+				rel = p.guardRelease(spec.ID, rel)
 				mu.Lock()
 				late := abandoned
 				if !late {
@@ -1071,6 +1074,24 @@ func (p *Plane) race(ctx context.Context, launcher aei.Launcher, spec aei.RunSpe
 		default:
 			return aei.Result{Err: cause}, getHandle(), cause // Dispatch never accepted the run
 		}
+	}
+}
+
+// guardRelease wraps a start lease's release (WithStartLease) so a panic in it is
+// recovered and logged. The last reference can be given back on any goroutine,
+// including a credential capability worker that outlived the run, where nothing
+// else would recover it. A nil release stays nil.
+func (p *Plane) guardRelease(runID string, release func()) func() {
+	if release == nil {
+		return nil
+	}
+	return func() {
+		defer func() {
+			if rec := recover(); rec != nil {
+				p.log.Error("start lease release panicked", "run_id", runID, "panic", fmt.Sprint(rec), "stack", string(debug.Stack()))
+			}
+		}()
+		release()
 	}
 }
 

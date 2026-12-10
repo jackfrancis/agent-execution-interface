@@ -360,3 +360,31 @@ func TestStartLeaseOutlivesCapabilityCall(t *testing.T) {
 		t.Fatalf("a run that timed out was launched %d times", l.launched)
 	}
 }
+
+// A start lease release that panics is contained wherever the last reference is
+// given back, including on a credential capability worker that outlived the run.
+func TestPanickingStartLeaseReleaseIsContained(t *testing.T) {
+	p := New(Config{Secret: []byte("k"), Logger: quietLog, CreateTimeout: 50 * time.Millisecond})
+	attempted := make(chan struct{})
+	l := &slowCapability{entered: make(chan struct{}), gate: make(chan struct{}), released: func() bool { return false }}
+	id, err := p.Submit(context.Background(), l, aei.RunSpec{ID: "run-panicking-release", Deadline: 10 * time.Second},
+		WithStartLease(func(context.Context) (func(), error) {
+			return func() { close(attempted); panic("caller cleanup bug") }, nil
+		}))
+	if err != nil {
+		t.Fatal(err)
+	}
+	<-l.entered
+	waitFailed(t, p, id) // the run has let go; the capability worker holds the last reference
+	close(l.gate)
+	select {
+	case <-attempted:
+	case <-time.After(5 * time.Second):
+		t.Fatal("the lease was never released")
+	}
+	time.Sleep(50 * time.Millisecond) // an unrecovered panic would end the test binary here
+	// The plane still serves runs.
+	if res, err := p.RunWithOptions(context.Background(), &countingLauncher{}, aei.RunSpec{ID: "after", Deadline: 5 * time.Second}); err != nil || res.Err != nil {
+		t.Fatalf("run after the panicking release = %v, %v", res.Err, err)
+	}
+}
