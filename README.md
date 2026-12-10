@@ -119,12 +119,16 @@ make public-key KUBECONFIG=/path/to/kubeconfig
     `kube-system`, `kube-public`, `kube-node-lease`, `aei-system` or its own
     namespace. The refusal prints the `kubectl` command that adopts the namespace for
     the run's owner, for an admin who has checked it.
-  - For these runs, dispatch reads the app's namespace UID and then the AgentApp
-    straight from the API server, not the cache, and authorizes against that app (the
-    controller needs `get` on namespaces, in `controller/config/rbac/role.yaml`). The
-    run carries the UID. A run still queued when its namespace is deleted and created
-    again is refused rather than placed as the new namespace's. Runs on other classes
-    make neither read.
+  - Once any class places runs per app, dispatch reads, straight from the API
+    server and not the cache, the caller's namespace UID, then checks that the
+    caller's credential was issued in that namespace, then reads the AgentApp and
+    authorizes against it. A TokenReview caller's ServiceAccount must still have the
+    UID its token was reviewed for; a SPIFFE caller's SVID must carry an `iat` after
+    the namespace was created. The controller needs `get` on namespaces and
+    serviceaccounts, in `controller/config/rbac/role.yaml`. The run carries the UID.
+    A run still queued when its namespace is deleted and created again is refused
+    rather than placed as the new namespace's. A cluster with no per-app class makes
+    none of these reads.
   - Anyone who can label or annotate namespaces can mark one for any owner, so keep
     that right with cluster admins before selecting on these labels in a
     NetworkPolicy.

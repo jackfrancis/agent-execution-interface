@@ -51,7 +51,7 @@ func egressProblem(ns *corev1.Namespace, mode runtimespec.EgressMode) string {
 	case mode != runtimespec.EgressAdmin && !has:
 		return fmt.Sprintf("it lacks %s, so AEI would install no egress policy there (add it with kubectl label ns %s %s, or pass -runtime-egress admin)", label, ns.Name, label)
 	case mode == runtimespec.EgressAdmin && has:
-		return fmt.Sprintf("it has %s, so AEI, not the admin, owns its egress policy (remove it with kubectl label ns %s %s-, or pass -runtime-egress aei)", label, ns.Name, runtimespec.EgressOwnerLabel)
+		return fmt.Sprintf("it has %s, so AEI, not the admin, owns its egress policy. Pass -runtime-egress aei, or take egress back as the README describes: pause the namespace's runs, install your own policy, then remove both the label and the aei-runtime-egress NetworkPolicy, whose allow rules apply with or without the label", label)
 	}
 	return ""
 }

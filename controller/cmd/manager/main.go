@@ -107,9 +107,10 @@ func main() {
 	}
 	auth := buildAuthenticator(clientset, dispatchAudience, log)
 	disp := dispatch.NewHandler(plane, auth, mgr.GetClient())
-	// Uncached, so pinning a caller's namespace UID needs only get on namespaces, and
-	// the AgentApp is read as the API server has it. Used only for runs whose provider
-	// binds them to their origin namespace (per-app runtime namespaces).
+	// Uncached, so pinning a caller's namespace UID and checking its ServiceAccount
+	// need only get on namespaces and serviceaccounts, and the AgentApp is read as the
+	// API server has it. Used only once some provider class binds runs to their origin
+	// namespace (per-app runtime namespaces).
 	disp.SetLiveReader(mgr.GetAPIReader())
 
 	// Two listeners, so a NetworkPolicy (which matches ports, not paths) can admit

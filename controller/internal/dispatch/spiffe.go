@@ -52,7 +52,11 @@ func (a *SPIFFEAuthenticator) Authenticate(_ context.Context, bearer string) (Ca
 	if err != nil {
 		return Caller{}, err
 	}
-	return callerFromSPIFFEID(claims.subject, a.trustDomain)
+	c, err := callerFromSPIFFEID(claims.subject, a.trustDomain)
+	if err == nil && claims.issuedAt > 0 {
+		c.IssuedAt = time.Unix(claims.issuedAt, 0)
+	}
+	return c, err
 }
 
 // svidClaims is the subset of a JWT-SVID's claims this authenticator checks.
@@ -60,6 +64,7 @@ type svidClaims struct {
 	subject  string
 	audience []string
 	expiry   int64
+	issuedAt int64 // 0 when the SVID has no iat
 }
 
 // verify checks the compact-JWS signature against the trust bundle and validates the
@@ -97,6 +102,7 @@ func (a *SPIFFEAuthenticator) verify(token string) (svidClaims, error) {
 		Sub string          `json:"sub"`
 		Aud json.RawMessage `json:"aud"`
 		Exp int64           `json:"exp"`
+		Iat int64           `json:"iat"`
 	}
 	if err := decodeSegment(parts[1], &raw); err != nil {
 		return svidClaims{}, fmt.Errorf("dispatch: JWT-SVID claims: %w", err)
@@ -111,7 +117,7 @@ func (a *SPIFFEAuthenticator) verify(token string) (svidClaims, error) {
 	if !contains(aud, a.audience) {
 		return svidClaims{}, fmt.Errorf("dispatch: JWT-SVID audience %v does not include %q", aud, a.audience)
 	}
-	return svidClaims{subject: raw.Sub, audience: aud, expiry: raw.Exp}, nil
+	return svidClaims{subject: raw.Sub, audience: aud, expiry: raw.Exp, issuedAt: raw.Iat}, nil
 }
 
 // callerFromSPIFFEID maps a SPIFFE ID to a Caller. It accepts the SPIRE Kubernetes

@@ -3,9 +3,12 @@ package dispatch
 import (
 	"context"
 	"errors"
+	"io"
 	"net/http"
 	"net/http/httptest"
+	"strings"
 	"testing"
+	"time"
 
 	corev1 "k8s.io/api/core/v1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
@@ -80,12 +83,25 @@ func uidClass(name, provider string) *aeiv1.AgentProviderClass {
 	}
 }
 
-// dispatchWith posts one dispatch as caller "pyfer" in namespace "team", resolving
-// apps and classes through cached and reading live through live (nil: no reader).
-func dispatchWith(t *testing.T, cached client.Client, live client.Reader) int {
+// fixedAuth authenticates every bearer as ServiceAccount "pyfer" in namespace
+// "team", with the given credential details.
+type fixedAuth Caller
+
+func (f fixedAuth) Authenticate(context.Context, string) (Caller, error) {
+	c := Caller(f)
+	c.Namespace, c.ServiceAccount = "team", "pyfer"
+	return c, nil
+}
+
+// reviewed is a TokenReview caller whose ServiceAccount has UID uid-sa.
+var reviewed = fixedAuth{ServiceAccountUID: "uid-sa"}
+
+// dispatchWith posts one dispatch, resolving apps and classes through cached and
+// reading live through live (nil: no reader). It returns the status and body.
+func dispatchWith(t *testing.T, auth Authenticator, cached client.Client, live client.Reader) (int, string) {
 	t.Helper()
 	plane := control.New(control.Config{Secret: []byte("k")})
-	h := NewHandler(plane, echoAuth{namespace: "team"}, cached)
+	h := NewHandler(plane, auth, cached)
 	if live != nil {
 		h.SetLiveReader(live)
 	}
@@ -96,69 +112,98 @@ func dispatchWith(t *testing.T, cached client.Client, live client.Reader) int {
 	t.Cleanup(srv.Close)
 	resp := do(t, http.MethodPost, srv.URL+"/aei/v1alpha1/dispatch", "pyfer", dispatchRequest{App: "pyfer", TaskRef: "item://1", TimeoutSeconds: 30})
 	defer resp.Body.Close()
-	return resp.StatusCode
+	body, _ := io.ReadAll(resp.Body)
+	return resp.StatusCode, string(body)
 }
 
-func noRun(t *testing.T, ch chan aei.RunSpec) {
+func noRun(t *testing.T, chans ...chan aei.RunSpec) {
 	t.Helper()
-	select {
-	case spec := <-ch:
-		t.Fatalf("dispatched run %+v", spec)
-	default:
+	for _, ch := range chans {
+		select {
+		case spec := <-ch:
+			t.Fatalf("dispatched run %+v", spec)
+		default:
+		}
 	}
 }
 
 // TestDispatchPinsOrigin: a run whose provider binds it to its origin namespace
-// carries that namespace's UID, read live, and is admitted against the AgentApp read
-// live after it, never the cached registration, which after the namespace is
-// deleted and created again may still be the old tenant's.
+// carries that namespace's UID, read live; the caller's credential must be that
+// namespace's; and the run is admitted against the AgentApp read live after it,
+// never the cached registration, which after the namespace is deleted and created
+// again may still be the old tenant's.
 func TestDispatchPinsOrigin(t *testing.T) {
 	scheme := uidScheme(t)
-	ns := &corev1.Namespace{ObjectMeta: metav1.ObjectMeta{Name: "team", UID: types.UID("uid-team")}}
-	class := uidClass("bound", "test-origin")
-	cached := fake.NewClientBuilder().WithScheme(scheme).WithObjects(pyferApp("bound", "pyfer"), class).Build()
+	created := metav1.NewTime(time.Unix(1_000_000, 0))
+	ns := &corev1.Namespace{ObjectMeta: metav1.ObjectMeta{Name: "team", UID: types.UID("uid-team"), CreationTimestamp: created}}
+	sa := func(uid string) *corev1.ServiceAccount {
+		return &corev1.ServiceAccount{ObjectMeta: metav1.ObjectMeta{Name: "pyfer", Namespace: "team", UID: types.UID(uid)}}
+	}
+	liveWith := func(objs ...client.Object) client.Reader {
+		return fake.NewClientBuilder().WithScheme(scheme).WithObjects(objs...).Build()
+	}
+	cached := fake.NewClientBuilder().WithScheme(scheme).WithObjects(pyferApp("bound", "pyfer"), uidClass("bound", "test-origin")).Build()
 
 	t.Run("carries the live UID", func(t *testing.T) {
-		live := fake.NewClientBuilder().WithScheme(scheme).WithObjects(ns, pyferApp("bound", "pyfer")).Build()
-		if code := dispatchWith(t, cached, live); code != http.StatusAccepted {
-			t.Fatalf("status = %d, want 202", code)
+		if code, body := dispatchWith(t, reviewed, cached, liveWith(ns, sa("uid-sa"), pyferApp("bound", "pyfer"))); code != http.StatusAccepted {
+			t.Fatalf("status = %d %q, want 202", code, body)
 		}
 		if spec := <-boundLauncher.specs; spec.AppNamespace != "team" || spec.AppNamespaceUID != "uid-team" {
 			t.Errorf("RunSpec namespace = %q, UID %q; want team, uid-team", spec.AppNamespace, spec.AppNamespaceUID)
 		}
 	})
+	t.Run("SVID issued after the namespace", func(t *testing.T) {
+		auth := fixedAuth{IssuedAt: created.Add(time.Second)}
+		if code, body := dispatchWith(t, auth, cached, liveWith(ns, pyferApp("bound", "pyfer"))); code != http.StatusAccepted {
+			t.Fatalf("status = %d %q, want 202", code, body)
+		}
+		<-boundLauncher.specs
+	})
 
 	for _, tc := range []struct {
-		name string
-		live client.Reader
-		want int
+		name   string
+		auth   Authenticator
+		cached client.Client
+		live   client.Reader
+		want   int
+		body   string
 	}{
 		// The namespace was recreated: the cache still holds the old tenant's app,
 		// which lists pyfer, but the live registration does not.
-		{"stale cached app", fake.NewClientBuilder().WithScheme(scheme).WithObjects(ns, pyferApp("bound", "someone-else")).Build(), http.StatusForbidden},
-		{"app gone", fake.NewClientBuilder().WithScheme(scheme).WithObjects(ns).Build(), http.StatusNotFound},
-		{"app moved class", fake.NewClientBuilder().WithScheme(scheme).WithObjects(ns, pyferApp("other", "pyfer")).Build(), http.StatusServiceUnavailable},
-		{"namespace unreadable", &countingReader{}, http.StatusServiceUnavailable},
-		{"no reader", nil, http.StatusInternalServerError},
+		{"stale cached app", reviewed, cached, liveWith(ns, sa("uid-sa"), pyferApp("bound", "someone-else")), http.StatusForbidden, "caller not authorized for app"},
+		{"app gone", reviewed, cached, liveWith(ns, sa("uid-sa")), http.StatusNotFound, "unknown app"},
+		{"app moved class", reviewed, cached, liveWith(ns, sa("uid-sa"), pyferApp("other", "pyfer")), http.StatusServiceUnavailable, "changed"},
+		// The cache still routes the app to a class that does not bind it, but the
+		// cluster has one that does, so the live reads still run and catch it.
+		{"stale route to an unbound class", reviewed,
+			fake.NewClientBuilder().WithScheme(scheme).WithObjects(pyferApp("literal", "pyfer"), uidClass("literal", "test-isolation"), uidClass("bound", "test-origin")).Build(),
+			liveWith(ns, sa("uid-sa"), pyferApp("bound", "pyfer")), http.StatusServiceUnavailable, "changed"},
+		// The caller's token was reviewed for a ServiceAccount of an earlier namespace.
+		{"caller's account recreated", reviewed, cached, liveWith(ns, sa("uid-other"), pyferApp("bound", "pyfer")), http.StatusForbidden, "not this namespace's"},
+		{"caller's account gone", reviewed, cached, liveWith(ns, pyferApp("bound", "pyfer")), http.StatusForbidden, "not this namespace's"},
+		{"SVID from before the namespace", fixedAuth{IssuedAt: created.Time}, cached, liveWith(ns, pyferApp("bound", "pyfer")), http.StatusForbidden, "predates"},
+		{"credential with no binding", fixedAuth{}, cached, liveWith(ns, pyferApp("bound", "pyfer")), http.StatusForbidden, "cannot be tied"},
+		{"namespace unreadable", reviewed, cached, &countingReader{}, http.StatusServiceUnavailable, "namespace"},
+		{"no reader", reviewed, cached, nil, http.StatusInternalServerError, "namespace"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			if code := dispatchWith(t, cached, tc.live); code != tc.want {
-				t.Errorf("status = %d, want %d", code, tc.want)
+			if code, body := dispatchWith(t, tc.auth, tc.cached, tc.live); code != tc.want || !strings.Contains(body, tc.body) {
+				t.Errorf("status = %d %q, want %d %q", code, body, tc.want, tc.body)
 			}
-			noRun(t, boundLauncher.specs)
+			noRun(t, boundLauncher.specs, isolationLauncher.specs)
 		})
 	}
 }
 
-// TestDispatchSkipsOriginReads: a run whose provider does not bind it to its origin
-// (a literal namespace, the substrate) makes no live read and carries no UID, so it
-// never waits on, or fails with, the API server.
+// TestDispatchSkipsOriginReads: where no provider class binds runs to their origin
+// (literal namespaces, the substrate), dispatch makes no live read and the run
+// carries no UID, so it never waits on, or fails with, the API server.
 func TestDispatchSkipsOriginReads(t *testing.T) {
 	scheme := uidScheme(t)
 	cached := fake.NewClientBuilder().WithScheme(scheme).WithObjects(pyferApp("unbound", "pyfer"), uidClass("unbound", "test-isolation")).Build()
 	live := &countingReader{}
-	if code := dispatchWith(t, cached, live); code != http.StatusAccepted {
-		t.Fatalf("status = %d, want 202", code)
+	if code, body := dispatchWith(t, fixedAuth{}, cached, live); code != http.StatusAccepted {
+		t.Fatalf("status = %d %q, want 202", code, body)
 	}
 	if spec := <-isolationLauncher.specs; spec.AppNamespaceUID != "" {
 		t.Errorf("RunSpec UID = %q, want none", spec.AppNamespaceUID)

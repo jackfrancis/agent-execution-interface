@@ -23,9 +23,10 @@ rules:
     verbs: ["create"]
   # For per-app runtime placement, dispatch reads the caller's namespace for its
   # UID, which the run carries so the provider can tell that namespace from a later
-  # one of the same name. Read-only, and only get: the read is uncached.
+  # one of the same name, and the caller's ServiceAccount, to check its token was
+  # issued in that namespace. Read-only, and only get: the reads are uncached.
   - apiGroups: [""]
-    resources: ["namespaces"]
+    resources: ["namespaces", "serviceaccounts"]
     verbs: ["get"]
   # The in-process k8s-job provider creates and watches Jobs (the privileged bit).
   - apiGroups: ["batch"]

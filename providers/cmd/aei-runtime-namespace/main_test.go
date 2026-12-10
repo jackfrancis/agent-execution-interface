@@ -103,6 +103,10 @@ func TestRuntimeNamespaceVerifyEgress(t *testing.T) {
 				t.Errorf("staged %s, verify -runtime-egress %s: err = %v", staged, want, err)
 			}
 		}
+		// Handing egress back takes more than the label: the remedy says so.
+		if _, err := runArgs(t, manifest, append(goferArgs, "-runtime-egress", "admin", "-verify")...); staged == "aei" && (err == nil || !strings.Contains(err.Error(), "aei-runtime-egress NetworkPolicy")) {
+			t.Errorf("staged aei, verify admin: err = %v, want the handback steps", err)
+		}
 		if _, err := runArgs(t, manifest, append(goferArgs, "-verify")...); err != nil {
 			t.Errorf("staged %s, verify without -runtime-egress: %v", staged, err)
 		}
