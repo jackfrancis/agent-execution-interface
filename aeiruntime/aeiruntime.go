@@ -199,7 +199,8 @@ type modelTiming struct {
 // or a control URL (AEI_CONTROL_URL), task metadata that resolves to a different
 // broker or completion endpoint is refused before any request is sent, so neither
 // the ticket nor the run credential can be redirected. An environment that names
-// a broker must also name AEI_CONTROL_URL for Load to redeem a ticket. A session's working set is
+// a broker must also name AEI_CONTROL_URL for Load to accept a run credential,
+// pushed or redeemed from a ticket. A session's working set is
 // shared with other runs in the process only when the ticket was redeemed at that
 // trusted broker; with no broker in the environment, it stays run-private.
 func Load(ctx context.Context, getenv func(string) string, metadata map[string]string) (*Runtime, error) {
@@ -281,18 +282,21 @@ func load(ctx context.Context, getenv func(string) string, metadata map[string]s
 		oneShot: metadata == nil,
 	}
 
+	cred, ticket := get(EnvCredential), get(EnvTicket)
+	// Complete sends the run credential, pushed or redeemed, to the control URL.
+	// An environment that trusts a broker but names no control URL would leave
+	// that destination to task metadata alone, so refuse before choosing between
+	// push and pull, and so before any ticket is consumed.
+	if trustedBroker != "" && trustedControl == "" && (cred != "" || ticket != "") {
+		return nil, fmt.Errorf("aeiruntime: the trusted environment names a broker but no %s; refusing a run credential for a completion endpoint chosen by task metadata", EnvControlURL)
+	}
+
 	// Exactly one of credential/ticket is present (docs/runtime-abi.md §1.1). A
 	// pushed credential is used as-is; a ticket is redeemed for one now.
-	switch cred, ticket := get(EnvCredential), get(EnvTicket); {
+	switch {
 	case cred != "":
 		rt.cred = cred
 	case ticket != "":
-		// A trusted broker mints a real credential, which Complete then sends to
-		// the control URL. With no trusted control URL that destination would be
-		// chosen by task metadata alone, so refuse before the ticket is consumed.
-		if trustedBroker != "" && trustedControl == "" {
-			return nil, fmt.Errorf("aeiruntime: the trusted environment names a broker but no %s; refusing to redeem a ticket for a completion endpoint chosen by task metadata", EnvControlURL)
-		}
 		c, err := rt.redeem(ctx, ticket)
 		if err != nil {
 			return nil, fmt.Errorf("aeiruntime: redeem ticket: %w", err)

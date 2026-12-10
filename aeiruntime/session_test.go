@@ -281,7 +281,8 @@ func TestWorkingOnlyTrustedBrokerShares(t *testing.T) {
 // TestLoadPinsSplitControlURL: with a separate broker, the trusted environment
 // also pins the completion endpoint. Task metadata that varies only the callback
 // is refused before the ticket is redeemed, so the run credential never reaches
-// it, and so is a ticket when the environment names no control URL at all;
+// it, and so is a ticket or a pushed credential when the environment names no
+// control URL at all;
 // metadata that repeats the trusted callback loads and completes there.
 func TestLoadPinsSplitControlURL(t *testing.T) {
 	broker := newSessionBroker(t)
@@ -314,6 +315,13 @@ func TestLoadPinsSplitControlURL(t *testing.T) {
 	}
 	if n := broker.requests.Load(); n != 0 {
 		t.Fatalf("the broker received %d request(s) with no trusted control URL; the ticket must not be consumed", n)
+	}
+	// The same environment supplying a pushed credential: Complete would send it
+	// to the metadata-chosen callback, so it is refused as well.
+	pushedEnv := map[string]string{EnvBrokerURL: broker.srv.URL, EnvCredential: "pushed-bearer"}
+	if _, err := Load(context.Background(), func(k string) string { return pushedEnv[k] },
+		map[string]string{EnvRunID: "cb-r4", EnvControlURL: rogueCB.URL}); err == nil {
+		t.Fatal("a pushed credential was accepted with no trusted completion endpoint")
 	}
 
 	rt := broker.loadVia(t, env, map[string]string{EnvControlURL: trustedCB.URL + "/"}, "cb-r2", "", att("cb-r2"))
