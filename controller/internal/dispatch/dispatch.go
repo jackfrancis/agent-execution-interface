@@ -190,6 +190,10 @@ func (h *Handler) dispatch(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, "bad request", http.StatusBadRequest)
 		return
 	}
+	if err := aei.ValidateSession(req.Session); err != nil {
+		http.Error(w, err.Error(), http.StatusBadRequest)
+		return
+	}
 	if req.App == "" {
 		http.Error(w, "bad request", http.StatusBadRequest)
 		return
@@ -233,6 +237,9 @@ func (h *Handler) dispatch(w http.ResponseWriter, r *http.Request) {
 		Subject: req.Identity.Subject, Scopes: scopes, Audience: app.Spec.Identity.Audience,
 	}
 	if err := identity.Authorize(class, caller.Namespace, req.App, requestedIdentity); err != nil {
+		if h.denialStale(w, r, app.Spec.ProviderClassName, class) {
+			return
+		}
 		if errors.Is(err, identity.ErrMalformedGrant) {
 			ctrl.LoggerFrom(r.Context()).WithName("dispatch").Error(err, "invalid provider class identity grant", "class", class.Name, "namespace", caller.Namespace, "app", req.App)
 			http.Error(w, "identity not authorized", http.StatusForbidden)
@@ -246,16 +253,21 @@ func (h *Handler) dispatch(w http.ResponseWriter, r *http.Request) {
 	// default runtime while its class advertises isolation.
 	isolation := class.ResolveIsolation("")
 	if err := class.CheckIsolation(isolation, ""); err != nil {
+		if h.denialStale(w, r, app.Spec.ProviderClassName, class) {
+			return
+		}
 		http.Error(w, err.Error(), http.StatusUnprocessableEntity)
 		return
 	}
-	built, err := h.launcherForClass(class)
+	built, err := h.launcherForClass(r.Context(), class)
 	if err != nil {
+		if timedOut(w, r) {
+			return
+		}
 		http.Error(w, "provider unavailable", http.StatusBadGateway)
 		return
 	}
 	if err := admission.CheckLifecycle(r.Context(), class, built.Lifecycle, requirements); err != nil {
-		code := http.StatusUnprocessableEntity
 		var ae *admission.Error
 		if errors.As(err, &ae) {
 			switch {
@@ -269,23 +281,17 @@ func (h *Handler) dispatch(w http.ResponseWriter, r *http.Request) {
 				http.Error(w, err.Error(), http.StatusServiceUnavailable)
 				return
 			case ae.Reason == admission.ReasonInvalidRequirements:
-				code = http.StatusBadRequest
+				http.Error(w, err.Error(), http.StatusBadRequest)
+				return
 			}
 		}
 		// A mismatch is final only for the class it was found against, and the
 		// lookup can outlast an edit or rebind of the class: if the class is no
-		// longer that one, refuse as for any class change, so the caller retries
-		// against the class as it is now.
-		if code == http.StatusUnprocessableEntity {
-			if rerr := h.launchers.Recheck(r.Context(), h.classReader(), app.Spec.ProviderClassName, built.Fingerprint); rerr != nil {
-				if timedOut(w, r) {
-					return
-				}
-				http.Error(w, launchercache.ErrClassChanged.Error(), http.StatusServiceUnavailable)
-				return
-			}
+		// longer that one, refuse as for any class change.
+		if h.denialStale(w, r, app.Spec.ProviderClassName, class) {
+			return
 		}
-		http.Error(w, err.Error(), code)
+		http.Error(w, err.Error(), http.StatusUnprocessableEntity)
 		return
 	}
 
@@ -304,11 +310,15 @@ func (h *Handler) dispatch(w http.ResponseWriter, r *http.Request) {
 	// run: one deleted, recreated, edited or terminating since the checks above (a
 	// revoked grant, another namespace, endpoint or provider) must not be
 	// dispatched with the settings it had when admitted. The same check runs again
-	// when the run leaves the plane's queue to start (WithStartCheck), so a run
+	// when the run leaves the plane's queue to start (WithStartLease), so a run
 	// accepted before a change but not yet started never starts with the old
-	// settings either.
+	// settings either; that check also holds the launcher open until the run's
+	// last provider call.
 	recheck := func(ctx context.Context) error {
 		return h.launchers.Recheck(ctx, h.classReader(), app.Spec.ProviderClassName, built.Fingerprint)
+	}
+	startLease := func(ctx context.Context) (func(), error) {
+		return h.launchers.Lease(ctx, h.classReader(), app.Spec.ProviderClassName, built.Fingerprint)
 	}
 	if err := recheck(r.Context()); err != nil {
 		if timedOut(w, r) {
@@ -323,7 +333,7 @@ func (h *Handler) dispatch(w http.ResponseWriter, r *http.Request) {
 	if timedOut(w, r) {
 		return
 	}
-	runID, err := h.plane.Submit(r.Context(), built.Launcher, spec, control.WithProvider(class.Spec.Provider), control.WithProviderClass(class.Name), control.WithStartCheck(recheck))
+	runID, err := h.plane.Submit(r.Context(), built.Launcher, spec, control.WithProvider(class.Spec.Provider), control.WithProviderClass(class.Name), control.WithStartLease(startLease))
 	if errors.Is(err, control.ErrOverloaded) {
 		// At the dispatch bound: refuse at once so the caller can back off and
 		// retry, rather than queueing without limit. Nothing was recorded.
@@ -420,8 +430,29 @@ func timedOut(w http.ResponseWriter, r *http.Request) bool {
 // was built from and its declared lifecycle. Mirrors the reconciler's launcherFor — the two dispatch ingresses
 // share the same providers, just reached from a watch vs a request. The launcher
 // is built from class.Spec.Provider, so runs are attributed to that driver.
-func (h *Handler) launcherForClass(class *aeiv1.AgentProviderClass) (launchercache.Built, error) {
-	return h.launchers.Lookup(class)
+func (h *Handler) launcherForClass(ctx context.Context, class *aeiv1.AgentProviderClass) (launchercache.Built, error) {
+	return h.launchers.Lookup(ctx, class)
+}
+
+// denialStale confirms, against the API server, the class a request is about to
+// be denied over (403 for identity, 422 for isolation or a run requirement). The
+// class came from the informer cache, which can briefly hold an obsolete copy (a
+// grant already added, an isolation setting already fixed), and an authorized
+// caller must not be told no over it. If the class has changed, or cannot be read, it answers the
+// documented retryable 503 and returns true; if the API server has the same class,
+// it returns false and the denial stands.
+func (h *Handler) denialStale(w http.ResponseWriter, r *http.Request, name string, class *aeiv1.AgentProviderClass) bool {
+	fp, err := launchercache.Of(class)
+	if err == nil {
+		err = launchercache.Recheck(r.Context(), h.classReader(), name, fp)
+	}
+	if err == nil {
+		return false
+	}
+	if !timedOut(w, r) {
+		http.Error(w, launchercache.ErrClassChanged.Error(), http.StatusServiceUnavailable)
+	}
+	return true
 }
 
 func (h *Handler) resolveClass(ctx context.Context, name string) (*aeiv1.AgentProviderClass, error) {

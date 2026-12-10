@@ -2,7 +2,11 @@ package substrate
 
 import (
 	"context"
+	"crypto/sha256"
+	"crypto/sha512"
+	"encoding/hex"
 	"encoding/json"
+	"fmt"
 	"io"
 	"net"
 	"net/http"
@@ -30,22 +34,48 @@ func testRegistryResolver(t *testing.T, rewrites map[string]registryEndpoint) *r
 	return r
 }
 
+// placeholderDigest is a well-formed sha256 digest for tests that fail before any
+// registry document is verified.
+var placeholderDigest = "sha256:" + strings.Repeat("a", 64)
+
+func sha256Digest(b []byte) string {
+	sum := sha256.Sum256(b)
+	return "sha256:" + hex.EncodeToString(sum[:])
+}
+
+func sha512Digest(b []byte) string {
+	sum := sha512.Sum512(b)
+	return "sha512:" + hex.EncodeToString(sum[:])
+}
+
+func mustJSON(t *testing.T, v any) []byte {
+	t.Helper()
+	b, err := json.Marshal(v)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return b
+}
+
+// serveDocument serves body verbatim (no re-encoding) at the given registry path.
+func serveDocument(mux *http.ServeMux, path string, body []byte) {
+	mux.HandleFunc(path, func(w http.ResponseWriter, _ *http.Request) { _, _ = w.Write(body) })
+}
+
 type registryRoundTripFunc func(*http.Request) (*http.Response, error)
 
 func (f registryRoundTripFunc) RoundTrip(req *http.Request) (*http.Response, error) { return f(req) }
 
 // TestRegistryResolverEntrypoint: a single-arch image resolves to Entrypoint ++ Cmd.
 func TestRegistryResolverEntrypoint(t *testing.T) {
-	const digest = "sha256:aaa"
+	config := mustJSON(t, map[string]any{"config": map[string]any{
+		"Entrypoint": []string{"/runtime"}, "Cmd": []string{"--serve"},
+	}})
+	manifest := mustJSON(t, map[string]any{"config": map[string]any{"digest": sha256Digest(config)}})
+	digest := sha256Digest(manifest)
 	mux := http.NewServeMux()
-	mux.HandleFunc("/v2/gofer-runtime/manifests/"+digest, func(w http.ResponseWriter, _ *http.Request) {
-		_ = json.NewEncoder(w).Encode(map[string]any{"config": map[string]any{"digest": "sha256:cfg"}})
-	})
-	mux.HandleFunc("/v2/gofer-runtime/blobs/sha256:cfg", func(w http.ResponseWriter, _ *http.Request) {
-		_ = json.NewEncoder(w).Encode(map[string]any{"config": map[string]any{
-			"Entrypoint": []string{"/runtime"}, "Cmd": []string{"--serve"},
-		}})
-	})
+	serveDocument(mux, "/v2/gofer-runtime/manifests/"+digest, manifest)
+	serveDocument(mux, "/v2/gofer-runtime/blobs/"+sha256Digest(config), config)
 	ts := httptest.NewServer(mux)
 	defer ts.Close()
 
@@ -62,7 +92,9 @@ func TestRegistryResolverEntrypoint(t *testing.T) {
 // TestRegistryResolverTokenChallenge: the resolver answers a Bearer-token challenge
 // (an anonymous pull from a public-style registry) and retries with the token.
 func TestRegistryResolverTokenChallenge(t *testing.T) {
-	const digest = "sha256:bbb"
+	config := mustJSON(t, map[string]any{"config": map[string]any{"Entrypoint": []string{"/x"}}})
+	manifest := mustJSON(t, map[string]any{"config": map[string]any{"digest": sha256Digest(config)}})
+	digest := sha256Digest(manifest)
 	var baseURL string
 	authed := false
 	mux := http.NewServeMux()
@@ -79,11 +111,9 @@ func TestRegistryResolverTokenChallenge(t *testing.T) {
 			return
 		}
 		authed = true
-		_ = json.NewEncoder(w).Encode(map[string]any{"config": map[string]any{"digest": "sha256:c"}})
+		_, _ = w.Write(manifest)
 	})
-	mux.HandleFunc("/v2/o/r/blobs/sha256:c", func(w http.ResponseWriter, _ *http.Request) {
-		_ = json.NewEncoder(w).Encode(map[string]any{"config": map[string]any{"Entrypoint": []string{"/x"}}})
-	})
+	serveDocument(mux, "/v2/o/r/blobs/"+sha256Digest(config), config)
 	ts := httptest.NewServer(mux)
 	defer ts.Close()
 	baseURL = ts.URL
@@ -120,7 +150,7 @@ func TestRegistryResolverBlocksInternalDestinations(t *testing.T) {
 			}))
 			defer registry.Close()
 			r := testRegistryResolver(t, insecureRewrite("reg.example", registry.URL))
-			if _, err := r.resolve(context.Background(), "reg.example/app@sha256:abc"); err == nil {
+			if _, err := r.resolve(context.Background(), "reg.example/app@"+placeholderDigest); err == nil {
 				t.Fatal("untrusted realm was accepted")
 			}
 			if reached.Load() != 0 {
@@ -132,7 +162,7 @@ func TestRegistryResolverBlocksInternalDestinations(t *testing.T) {
 	// The app's image registry is untrusted too, before any auth challenge.
 	host := strings.TrimPrefix(internal.URL, "http://")
 	r := testRegistryResolver(t, nil)
-	if _, err := r.resolve(context.Background(), host+"/app@sha256:abc"); err == nil {
+	if _, err := r.resolve(context.Background(), host+"/app@"+placeholderDigest); err == nil {
 		t.Fatal("unconfigured loopback image registry was accepted")
 	}
 	if reached.Load() != 0 {
@@ -171,7 +201,7 @@ func TestRegistryResolverBlocksRedirectsToInternalDestinations(t *testing.T) {
 			defer registry.Close()
 			baseURL = registry.URL
 			r := testRegistryResolver(t, insecureRewrite("reg.example", registry.URL))
-			if _, err := r.resolve(context.Background(), "reg.example/app@sha256:abc"); err == nil {
+			if _, err := r.resolve(context.Background(), "reg.example/app@"+placeholderDigest); err == nil {
 				t.Fatal("redirect to an internal destination was accepted")
 			}
 			if reached.Load() != 0 {
@@ -196,7 +226,7 @@ func TestRegistryResolverRejectsAnotherTrustedInternalOrigin(t *testing.T) {
 	rewrites := insecureRewrite("reg.example", registry.URL)
 	rewrites["other.example"] = registryEndpoint{host: strings.TrimPrefix(other.URL, "http://"), insecure: true}
 	r := testRegistryResolver(t, rewrites)
-	if _, err := r.resolve(context.Background(), "reg.example/app@sha256:abc"); err == nil {
+	if _, err := r.resolve(context.Background(), "reg.example/app@"+placeholderDigest); err == nil {
 		t.Fatal("a registry selected another administrator-rewritten internal origin")
 	}
 	if reached.Load() != 0 {
@@ -246,7 +276,7 @@ func TestRegistryResolverRejectsInternalChallengeAfterRedirect(t *testing.T) {
 			Body: io.NopCloser(strings.NewReader("")), Request: req,
 		}, nil
 	})
-	if _, err := r.resolve(context.Background(), "reg.example/app@sha256:abc"); err == nil {
+	if _, err := r.resolve(context.Background(), "reg.example/app@"+placeholderDigest); err == nil {
 		t.Fatal("public registry challenge for an internal token realm was accepted")
 	}
 	if tokenRequests.Load() != 0 {
@@ -399,41 +429,26 @@ func TestRegistryRedirectDoesNotForwardBearerToAnotherHost(t *testing.T) {
 // TestRegistryResolverIndex: a multi-arch index resolves down to this platform's
 // manifest before reading the config.
 func TestRegistryResolverIndex(t *testing.T) {
-	const digest = "sha256:idx"
-	mux := http.NewServeMux()
-	mux.HandleFunc("/v2/app/manifests/"+digest, func(w http.ResponseWriter, _ *http.Request) {
-		_ = json.NewEncoder(w).Encode(map[string]any{"manifests": []map[string]any{
-			{"digest": "sha256:other", "platform": map[string]string{"os": "linux", "architecture": "mips"}},
-			{"digest": "sha256:mine", "platform": map[string]string{"os": "linux", "architecture": runtime.GOARCH}},
-		}})
-	})
-	mux.HandleFunc("/v2/app/manifests/sha256:mine", func(w http.ResponseWriter, _ *http.Request) {
-		_ = json.NewEncoder(w).Encode(map[string]any{"config": map[string]any{"digest": "sha256:c"}})
-	})
-	mux.HandleFunc("/v2/app/blobs/sha256:c", func(w http.ResponseWriter, _ *http.Request) {
-		_ = json.NewEncoder(w).Encode(map[string]any{"config": map[string]any{"Entrypoint": []string{"/app"}}})
-	})
-	ts := httptest.NewServer(mux)
+	img := newMultiArchImage(t)
+	ts := httptest.NewServer(img.mux())
 	defer ts.Close()
 
 	r := testRegistryResolver(t, insecureRewrite("reg.io", ts.URL))
-	cmd, err := r.resolve(context.Background(), "reg.io/app@"+digest)
-	if err != nil || len(cmd) != 1 || cmd[0] != "/app" {
-		t.Errorf("cmd = %v, err = %v, want [/app]", cmd, err)
+	cmd, err := r.resolve(context.Background(), "reg.io/app@"+sha256Digest(img.index))
+	if err != nil || len(cmd) != 2 || cmd[0] != "/app" || cmd[1] != "--mine" {
+		t.Errorf("cmd = %v, err = %v, want [/app --mine]", cmd, err)
 	}
 }
 
 // TestRegistryResolverNoEntrypoint: an image that declares neither Entrypoint nor Cmd
 // is an error (a durable actor needs a process command).
 func TestRegistryResolverNoEntrypoint(t *testing.T) {
-	const digest = "sha256:ccc"
+	config := mustJSON(t, map[string]any{"config": map[string]any{}})
+	manifest := mustJSON(t, map[string]any{"config": map[string]any{"digest": sha256Digest(config)}})
+	digest := sha256Digest(manifest)
 	mux := http.NewServeMux()
-	mux.HandleFunc("/v2/bare/manifests/"+digest, func(w http.ResponseWriter, _ *http.Request) {
-		_ = json.NewEncoder(w).Encode(map[string]any{"config": map[string]any{"digest": "sha256:c"}})
-	})
-	mux.HandleFunc("/v2/bare/blobs/sha256:c", func(w http.ResponseWriter, _ *http.Request) {
-		_ = json.NewEncoder(w).Encode(map[string]any{"config": map[string]any{}})
-	})
+	serveDocument(mux, "/v2/bare/manifests/"+digest, manifest)
+	serveDocument(mux, "/v2/bare/blobs/"+sha256Digest(config), config)
 	ts := httptest.NewServer(mux)
 	defer ts.Close()
 
@@ -470,14 +485,16 @@ func TestRegistryResolverRejectsMalformedImageRefs(t *testing.T) {
 	defer registry.Close()
 	r := testRegistryResolver(t, insecureRewrite("reg.example", registry.URL))
 	for _, ref := range []string{
-		"reg.example/app/../admin@sha256:abc",
-		"reg.example/app?path=/admin@sha256:abc",
-		"reg.example/app#fragment@sha256:abc",
-		"reg.example?query=1/app@sha256:abc",
+		// Each ref but the last pins a valid digest, so the malformed part is the only
+		// reason it can be rejected.
+		"reg.example/app/../admin@" + placeholderDigest,
+		"reg.example/app?path=/admin@" + placeholderDigest,
+		"reg.example/app#fragment@" + placeholderDigest,
+		"reg.example?query=1/app@" + placeholderDigest,
 		"reg.example/app:../admin",
 		"reg.example/app:tag%2fadmin",
-		"reg.example/app@sha256:abc?admin",
-		"reg.example/app@sha256:abc/../../admin",
+		"reg.example/app@" + placeholderDigest + "?admin",
+		"reg.example/app@" + placeholderDigest + "/../../admin",
 		"reg.example/app@sha256:..",
 	} {
 		t.Run(ref, func(t *testing.T) {
@@ -506,7 +523,7 @@ func TestRegistryResolverRejectsMalformedDescriptorDigests(t *testing.T) {
 			}))
 			defer registry.Close()
 			r := testRegistryResolver(t, insecureRewrite("reg.example", registry.URL))
-			if _, err := r.resolve(context.Background(), "reg.example/app@sha256:abc"); err == nil || !strings.Contains(err.Error(), "invalid") {
+			if _, err := r.resolve(context.Background(), "reg.example/app@"+sha256Digest([]byte(tc.document))); err == nil || !strings.Contains(err.Error(), "invalid") {
 				t.Fatalf("malformed descriptor digest was not rejected: %v", err)
 			}
 			if requests.Load() != 1 {
@@ -516,15 +533,18 @@ func TestRegistryResolverRejectsMalformedDescriptorDigests(t *testing.T) {
 	}
 }
 
+// TestRegistryResolverRejectsOversizedManifest: the size bound holds even when the
+// oversized body hashes to exactly the requested digest.
 func TestRegistryResolverRejectsOversizedManifest(t *testing.T) {
 	var requests atomic.Int32
+	body := []byte(`{"config":{"digest":"` + placeholderDigest + `"},"unused":"` + strings.Repeat("x", maxRegistryDocumentBytes) + `"}`)
 	registry := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
 		requests.Add(1)
-		_, _ = io.WriteString(w, `{"config":{"digest":"sha256:cfg"},"unused":"`+strings.Repeat("x", maxRegistryDocumentBytes)+`"}`)
+		_, _ = w.Write(body)
 	}))
 	defer registry.Close()
 	r := testRegistryResolver(t, insecureRewrite("reg.example", registry.URL))
-	if _, err := r.resolve(context.Background(), "reg.example/app@sha256:abc"); err == nil || !strings.Contains(err.Error(), "limit") {
+	if _, err := r.resolve(context.Background(), "reg.example/app@"+sha256Digest(body)); err == nil || !strings.Contains(err.Error(), "limit") {
 		t.Fatalf("oversized manifest was not explicitly rejected: %v", err)
 	}
 	if requests.Load() != 1 {
@@ -547,7 +567,7 @@ func TestRegistryResolverRejectsOversizedToken(t *testing.T) {
 	defer registry.Close()
 	baseURL = registry.URL
 	r := testRegistryResolver(t, insecureRewrite("reg.example", registry.URL))
-	if _, err := r.resolve(context.Background(), "reg.example/app@sha256:abc"); err == nil || !strings.Contains(err.Error(), "limit") {
+	if _, err := r.resolve(context.Background(), "reg.example/app@"+placeholderDigest); err == nil || !strings.Contains(err.Error(), "limit") {
 		t.Fatalf("oversized token response was not explicitly rejected: %v", err)
 	}
 	if manifestRequests.Load() != 1 {
@@ -582,5 +602,317 @@ func TestRegistryResolverRejectsNonASCIIRewrites(t *testing.T) {
 	}
 	if _, err := newRegistryResolver(parseRegistryRewrites("reg.example=https://xn--bcher-kva.example")); err != nil {
 		t.Fatalf("punycode rewrite was rejected: %v", err)
+	}
+}
+
+// multiArchImage is an honest, content-addressed multi-arch image: an index whose
+// entry for this platform names manifest -> config (Cmd --mine), and whose other
+// entry names otherManifest -> otherConfig (Cmd --other).
+type multiArchImage struct {
+	config, otherConfig, manifest, otherManifest, index []byte
+}
+
+func newMultiArchImage(t *testing.T) multiArchImage {
+	t.Helper()
+	otherArch := "mips"
+	if runtime.GOARCH == otherArch {
+		otherArch = "s390x"
+	}
+	var img multiArchImage
+	img.config = mustJSON(t, map[string]any{"config": map[string]any{"Entrypoint": []string{"/app"}, "Cmd": []string{"--mine"}}})
+	img.otherConfig = mustJSON(t, map[string]any{"config": map[string]any{"Entrypoint": []string{"/app"}, "Cmd": []string{"--other"}}})
+	img.manifest = mustJSON(t, map[string]any{"config": map[string]any{"digest": sha256Digest(img.config)}})
+	img.otherManifest = mustJSON(t, map[string]any{"config": map[string]any{"digest": sha256Digest(img.otherConfig)}})
+	// Indented on purpose: the digest covers these exact bytes, not a re-encoding.
+	index, err := json.MarshalIndent(map[string]any{"manifests": []map[string]any{
+		{"digest": sha256Digest(img.otherManifest), "platform": map[string]string{"os": "linux", "architecture": otherArch}},
+		{"digest": sha256Digest(img.manifest), "platform": map[string]string{"os": "linux", "architecture": runtime.GOARCH}},
+	}}, "", "   ")
+	if err != nil {
+		t.Fatal(err)
+	}
+	img.index = index
+	return img
+}
+
+// mux serves every document at the path its own digest names.
+func (img multiArchImage) mux() *http.ServeMux {
+	mux := http.NewServeMux()
+	serveDocument(mux, "/v2/app/manifests/"+sha256Digest(img.index), img.index)
+	serveDocument(mux, "/v2/app/manifests/"+sha256Digest(img.manifest), img.manifest)
+	serveDocument(mux, "/v2/app/manifests/"+sha256Digest(img.otherManifest), img.otherManifest)
+	serveDocument(mux, "/v2/app/blobs/"+sha256Digest(img.config), img.config)
+	serveDocument(mux, "/v2/app/blobs/"+sha256Digest(img.otherConfig), img.otherConfig)
+	return mux
+}
+
+// recordingRegistry serves documents by exact path (first match wins over mux) and
+// records every path requested.
+type recordingRegistry struct {
+	overrides map[string][]byte
+	fallback  http.Handler
+	paths     []string
+}
+
+func (rr *recordingRegistry) ServeHTTP(w http.ResponseWriter, req *http.Request) {
+	rr.paths = append(rr.paths, req.URL.Path)
+	if body, ok := rr.overrides[req.URL.Path]; ok {
+		_, _ = w.Write(body)
+		return
+	}
+	rr.fallback.ServeHTTP(w, req)
+}
+
+// TestRegistryResolverRejectsTamperedDocuments: a registry (or anything on the path
+// to it) that swaps any document in the chain for another, otherwise valid, document
+// is rejected before that document is decoded, and the swapped-in command is never
+// returned.
+func TestRegistryResolverRejectsTamperedDocuments(t *testing.T) {
+	img := newMultiArchImage(t)
+	tamperedIndex := mustJSON(t, map[string]any{"manifests": []map[string]any{
+		{"digest": sha256Digest(img.otherManifest), "platform": map[string]string{"os": "linux", "architecture": runtime.GOARCH}},
+	}})
+	var reencodedIndex map[string]any
+	if err := json.Unmarshal(img.index, &reencodedIndex); err != nil {
+		t.Fatal(err)
+	}
+	for _, tc := range []struct {
+		name      string
+		overrides map[string][]byte
+		requests  int
+	}{
+		{"tampered index", map[string][]byte{"/v2/app/manifests/" + sha256Digest(img.index): tamperedIndex}, 1},
+		{"re-encoded index", map[string][]byte{"/v2/app/manifests/" + sha256Digest(img.index): mustJSON(t, reencodedIndex)}, 1},
+		{"tampered platform manifest", map[string][]byte{"/v2/app/manifests/" + sha256Digest(img.manifest): img.otherManifest}, 2},
+		{"tampered config", map[string][]byte{"/v2/app/blobs/" + sha256Digest(img.config): img.otherConfig}, 3},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			rr := &recordingRegistry{overrides: tc.overrides, fallback: img.mux()}
+			ts := httptest.NewServer(rr)
+			defer ts.Close()
+			r := testRegistryResolver(t, insecureRewrite("reg.io", ts.URL))
+			cmd, err := r.resolve(context.Background(), "reg.io/app@"+sha256Digest(img.index))
+			if err == nil || !strings.Contains(err.Error(), "does not match digest") {
+				t.Fatalf("tampered document was accepted: cmd = %v, err = %v", cmd, err)
+			}
+			if len(rr.paths) != tc.requests {
+				t.Fatalf("registry requests = %v, want %d (nothing fetched past the tampered document)", rr.paths, tc.requests)
+			}
+		})
+	}
+}
+
+// TestRegistryResolverRejectsTamperedSingleManifest: the top-level manifest of a
+// single-arch image is verified against the ref's digest.
+func TestRegistryResolverRejectsTamperedSingleManifest(t *testing.T) {
+	img := newMultiArchImage(t)
+	rr := &recordingRegistry{
+		overrides: map[string][]byte{"/v2/app/manifests/" + sha256Digest(img.manifest): img.otherManifest},
+		fallback:  img.mux(),
+	}
+	ts := httptest.NewServer(rr)
+	defer ts.Close()
+	r := testRegistryResolver(t, insecureRewrite("reg.io", ts.URL))
+	if cmd, err := r.resolve(context.Background(), "reg.io/app@"+sha256Digest(img.manifest)); err == nil || !strings.Contains(err.Error(), "does not match digest") {
+		t.Fatalf("tampered manifest was accepted: cmd = %v, err = %v", cmd, err)
+	}
+	if len(rr.paths) != 1 {
+		t.Fatalf("registry requests = %v, want only the manifest", rr.paths)
+	}
+}
+
+// TestRegistryResolverSHA512: sha512 digests verify for the ref and for descriptors.
+func TestRegistryResolverSHA512(t *testing.T) {
+	config := mustJSON(t, map[string]any{"config": map[string]any{"Entrypoint": []string{"/runtime"}, "Cmd": []string{"--serve"}}})
+	manifest := mustJSON(t, map[string]any{"config": map[string]any{"digest": sha512Digest(config)}})
+	mux := http.NewServeMux()
+	serveDocument(mux, "/v2/app/manifests/"+sha512Digest(manifest), manifest)
+	serveDocument(mux, "/v2/app/blobs/"+sha512Digest(config), config)
+	ts := httptest.NewServer(mux)
+	defer ts.Close()
+	r := testRegistryResolver(t, insecureRewrite("reg.io", ts.URL))
+	cmd, err := r.resolve(context.Background(), "reg.io/app@"+sha512Digest(manifest))
+	if err != nil || len(cmd) != 2 || cmd[0] != "/runtime" || cmd[1] != "--serve" {
+		t.Fatalf("cmd = %v, err = %v, want [/runtime --serve]", cmd, err)
+	}
+}
+
+// TestRegistryResolverRejectsUnverifiableRefs: a tag, an unsupported algorithm or a
+// malformed digest encoding in the image ref fails before any registry request.
+func TestRegistryResolverRejectsUnverifiableRefs(t *testing.T) {
+	var requests atomic.Int32
+	registry := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		requests.Add(1)
+		w.WriteHeader(http.StatusOK)
+	}))
+	defer registry.Close()
+	r := testRegistryResolver(t, insecureRewrite("reg.example", registry.URL))
+	hex64 := strings.Repeat("ab", 32)
+	for _, ref := range []string{
+		"reg.example/app:v1",
+		"reg.example/app@md5:" + strings.Repeat("a", 32),
+		"reg.example/app@sha1:" + strings.Repeat("a", 40),
+		"reg.example/app@sha384:" + strings.Repeat("a", 96),
+		"reg.example/app@SHA256:" + hex64,
+		"reg.example/app@sha256:" + strings.ToUpper(hex64),
+		"reg.example/app@sha256:" + hex64[:63],
+		"reg.example/app@sha256:" + hex64 + "a",
+		"reg.example/app@sha256:" + hex64[:62] + "zz",
+		"reg.example/app@sha512:" + hex64,
+	} {
+		t.Run(ref, func(t *testing.T) {
+			if _, err := r.resolve(context.Background(), ref); err == nil || !strings.Contains(err.Error(), "verifiable digest") {
+				t.Fatalf("unverifiable image ref was not rejected: %v", err)
+			}
+			if requests.Load() != 0 {
+				t.Fatal("unverifiable image ref reached the registry")
+			}
+		})
+	}
+}
+
+// TestRegistryResolverRejectsUnverifiableDescriptors: an index entry or config
+// descriptor with an unsupported algorithm or malformed encoding is rejected before
+// it is fetched, even though the document naming it verified.
+func TestRegistryResolverRejectsUnverifiableDescriptors(t *testing.T) {
+	for _, tc := range []struct{ name, digest, want string }{
+		{"sha1", "sha1:" + strings.Repeat("a", 40), "unsupported digest algorithm"},
+		{"sha384", "sha384:" + strings.Repeat("a", 96), "unsupported digest algorithm"},
+		{"uppercase hex", "sha256:" + strings.Repeat("A", 64), "invalid sha256 digest"},
+		{"short sha512", "sha512:" + strings.Repeat("a", 64), "invalid sha512 digest"},
+	} {
+		for _, doc := range []struct {
+			name string
+			body []byte
+		}{
+			{"index manifest", []byte(fmt.Sprintf(`{"manifests":[{"digest":%q,"platform":{"os":"linux","architecture":%q}}]}`, tc.digest, runtime.GOARCH))},
+			{"config blob", []byte(fmt.Sprintf(`{"config":{"digest":%q}}`, tc.digest))},
+		} {
+			t.Run(tc.name+"/"+doc.name, func(t *testing.T) {
+				var requests atomic.Int32
+				registry := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+					requests.Add(1)
+					_, _ = w.Write(doc.body)
+				}))
+				defer registry.Close()
+				r := testRegistryResolver(t, insecureRewrite("reg.example", registry.URL))
+				if _, err := r.resolve(context.Background(), "reg.example/app@"+sha256Digest(doc.body)); err == nil || !strings.Contains(err.Error(), tc.want) {
+					t.Fatalf("unverifiable descriptor digest was not rejected with %q: %v", tc.want, err)
+				}
+				if requests.Load() != 1 {
+					t.Fatalf("registry requests = %d, want only the initial document", requests.Load())
+				}
+			})
+		}
+	}
+}
+
+func TestVerifyContentDigest(t *testing.T) {
+	data := []byte(`{"config":{}}`)
+	if err := verifyContentDigest(data, sha256Digest(data)); err != nil {
+		t.Errorf("sha256 match rejected: %v", err)
+	}
+	if err := verifyContentDigest(data, sha512Digest(data)); err != nil {
+		t.Errorf("sha512 match rejected: %v", err)
+	}
+	if err := verifyContentDigest(append(data, ' '), sha256Digest(data)); err == nil {
+		t.Error("one extra byte was accepted")
+	}
+	if err := verifyContentDigest(data, "sha256"); err == nil {
+		t.Error("digest without an algorithm separator was accepted")
+	}
+}
+
+// TestRegistryResolverBoundsErrorMessages: an arbitrarily long digest (from the
+// registry or the ref) or image ref fails resolution with an error short enough to
+// record in the AgentRun status, which stores the message in a size-limited
+// condition.
+func TestRegistryResolverBoundsErrorMessages(t *testing.T) {
+	const maxErrorLen = 1024
+	huge := strings.Repeat("a", 1<<20)
+	for _, tc := range []struct{ name, descriptor string }{
+		{"long hex", "sha256:" + huge},
+		{"long invalid characters", "sha256:" + huge + "?"},
+		{"long algorithm", huge + ":" + strings.Repeat("a", 64)},
+	} {
+		for _, doc := range []struct {
+			name string
+			body []byte
+		}{
+			{"index manifest", []byte(fmt.Sprintf(`{"manifests":[{"digest":%q,"platform":{"os":"linux","architecture":%q}}]}`, tc.descriptor, runtime.GOARCH))},
+			{"config blob", []byte(fmt.Sprintf(`{"config":{"digest":%q}}`, tc.descriptor))},
+		} {
+			t.Run(tc.name+"/"+doc.name, func(t *testing.T) {
+				registry := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+					_, _ = w.Write(doc.body)
+				}))
+				defer registry.Close()
+				r := testRegistryResolver(t, insecureRewrite("reg.example", registry.URL))
+				_, err := r.resolve(context.Background(), "reg.example/app@"+sha256Digest(doc.body))
+				if err == nil {
+					t.Fatal("long descriptor digest was accepted")
+				}
+				if len(err.Error()) > maxErrorLen || !strings.Contains(err.Error(), "bytes)") {
+					t.Fatalf("error is %d bytes, want a bounded preview: %.300s", len(err.Error()), err.Error())
+				}
+			})
+		}
+	}
+
+	var requests atomic.Int32
+	registry := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		requests.Add(1)
+		w.WriteHeader(http.StatusOK)
+	}))
+	defer registry.Close()
+	r := testRegistryResolver(t, insecureRewrite("reg.example", registry.URL))
+	for _, tc := range []struct{ name, ref string }{
+		{"long digest in ref", "reg.example/app@sha256:" + huge},
+		{"long algorithm in ref", "reg.example/app@" + huge + ":" + strings.Repeat("a", 64)},
+		{"long repository", "reg.example/" + huge + "@" + placeholderDigest},
+		{"long tag", "reg.example/app:" + huge},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			_, err := r.resolve(context.Background(), tc.ref)
+			if err == nil {
+				t.Fatal("long image ref was accepted")
+			}
+			if len(err.Error()) > maxErrorLen || !strings.Contains(err.Error(), "bytes)") {
+				t.Fatalf("error is %d bytes, want a bounded preview: %.300s", len(err.Error()), err.Error())
+			}
+			if requests.Load() != 0 {
+				t.Fatal("long image ref reached the registry")
+			}
+		})
+	}
+}
+
+// TestParseImageRefLengthLimits: a repository path of up to 255 characters is
+// accepted whatever the registry host (and after Docker Hub normalization); one
+// character more is rejected, as is an overlong registry host.
+func TestParseImageRefLengthLimits(t *testing.T) {
+	atLimit := strings.Repeat("a", maxImageRepositoryLength)
+	for _, ref := range []string{
+		"ghcr.io/" + atLimit + "@" + placeholderDigest,
+		"localhost:5001/" + atLimit + ":v1",
+		"library/" + strings.Repeat("a", maxImageRepositoryLength-len("library/")) + "@" + placeholderDigest,
+	} {
+		if _, repo, _, err := parseImageRef(ref); err != nil || len(repo) != maxImageRepositoryLength {
+			t.Errorf("parseImageRef(%.40q...) = repo of %d characters, %v; want a %d-character path accepted", ref, len(repo), err, maxImageRepositoryLength)
+		}
+	}
+	host := strings.Repeat("a", 250) + ".io"
+	if _, _, _, err := parseImageRef(host + "/app@" + placeholderDigest); err != nil {
+		t.Errorf("%d-character registry host was rejected: %v", len(host), err)
+	}
+	for _, ref := range []string{
+		"ghcr.io/" + atLimit + "a@" + placeholderDigest,
+		// A short name is normalized to library/<name>, which counts toward the path.
+		strings.Repeat("a", maxImageRepositoryLength-len("library/")+1) + "@" + placeholderDigest,
+		strings.Repeat("a", maxImageRegistryLength) + ".io/app@" + placeholderDigest,
+	} {
+		if _, _, _, err := parseImageRef(ref); err == nil || !strings.Contains(err.Error(), "limit") {
+			t.Errorf("parseImageRef(%.40q...) was not rejected for length: %v", ref, err)
+		}
 	}
 }

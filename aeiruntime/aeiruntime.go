@@ -55,7 +55,7 @@ const (
 	EnvServeAddr     = "AEI_SERVE_ADDR"          // durable serve mode: bind address (e.g. ":8000"). Its presence runs the runtime as a standing actor (the serve loop) instead of one shot. A config key set by the durable launcher/ActorTemplate, never per-run.
 	EnvActorHost     = "AEI_ACTOR_HOST"          // durable serve mode: trusted router host this actor serves. Set by the launcher, never per-run.
 	EnvMaxConcurrent = "AEI_MAX_CONCURRENT_RUNS" // durable serve mode: max runs a standing actor executes at once. At capacity the actor sheds new tasks with a retryable 503 (the provider's warm-up retry absorbs it) rather than over-committing. A config key from the ActorTemplate; unset/<=0 ⇒ unbounded.
-	EnvSession       = "AEI_SESSION"             // durable session/conversation key (optional; the runtime keys its warm working-set cache by it, and a warm provider gives the session actor affinity).
+	EnvSession       = "AEI_SESSION"             // durable session/conversation key (optional; the runtime keys its warm working-set cache by it together with its broker-attested owner, and a warm provider gives the session actor affinity).
 )
 
 // RunSpec is the runtime's view of a run — a subset of the dispatch-side RunSpec.
@@ -166,6 +166,13 @@ type Runtime struct {
 	// retries by the run deadline (oneShotReportPlan).
 	oneShot bool
 
+	// sessionScope and sessionStore locate this run's session working set
+	// (session.go): the trusted broker's attested scope in the process-global
+	// store when the ticket attests this run's session, else a store private to
+	// this Runtime. Both are unset for a session-less run.
+	sessionScope string
+	sessionStore *sessionStore
+
 	// model is the app's model share for the SDK's own completion report, set by
 	// SetModelTiming from any goroutine and read by runTask once fn returns.
 	modelMu sync.Mutex
@@ -186,7 +193,34 @@ type modelTiming struct {
 // caller always holds a live credential and never sees the pull/push distinction.
 // metadata is nil for a workload substrate (env transport) and the A2A message
 // metadata for a durable one.
+//
+// The process environment (getenv) is trusted; task metadata only describes the
+// run. When the environment names a broker (AEI_BROKER_URL, else AEI_CONTROL_URL)
+// or a control URL (AEI_CONTROL_URL), task metadata that resolves to a different
+// broker or completion endpoint is refused before any request is sent, so neither
+// the ticket nor the run credential can be redirected. An environment that names
+// a broker must also name AEI_CONTROL_URL for Load to accept a run credential,
+// pushed or redeemed from a ticket. A session's working set is
+// shared with other runs in the process only when the ticket was redeemed at that
+// trusted broker; with no broker in the environment, it stays run-private.
 func Load(ctx context.Context, getenv func(string) string, metadata map[string]string) (*Runtime, error) {
+	return load(ctx, getenv, metadata, envBroker(getenv), strings.TrimRight(getenv(EnvControlURL), "/"))
+}
+
+// envBroker is the broker URL the trusted process environment names: its
+// AEI_BROKER_URL, else its AEI_CONTROL_URL ("" if neither is set).
+func envBroker(getenv func(string) string) string {
+	if b := strings.TrimRight(getenv(EnvBrokerURL), "/"); b != "" {
+		return b
+	}
+	return strings.TrimRight(getenv(EnvControlURL), "/")
+}
+
+// load is Load with the trusted endpoints given explicitly. trustedBroker is the
+// broker whose attestation may key the process-global session cache ("" trusts
+// none); a resolved broker or control URL that differs from a non-empty trusted
+// one is refused before redeeming.
+func load(ctx context.Context, getenv func(string) string, metadata map[string]string, trustedBroker, trustedControl string) (*Runtime, error) {
 	get := func(key string) string {
 		if metadata != nil {
 			if v, ok := metadata[key]; ok && v != "" {
@@ -207,6 +241,16 @@ func Load(ctx context.Context, getenv func(string) string, metadata map[string]s
 	brokerURL := strings.TrimRight(get(EnvBrokerURL), "/")
 	if brokerURL == "" {
 		brokerURL = controlURL // B-with-default: broker collapses onto control
+	}
+	// Task metadata may describe a run but not redirect it away from the endpoints
+	// the trusted environment names: refuse before the single-use ticket is sent
+	// to a broker, or the run credential later to a completion endpoint, as the
+	// serve loop does.
+	if trustedBroker != "" && brokerURL != trustedBroker {
+		return nil, fmt.Errorf("aeiruntime: task broker %q differs from the trusted environment's broker", brokerURL)
+	}
+	if trustedControl != "" && controlURL != trustedControl {
+		return nil, fmt.Errorf("aeiruntime: task control URL %q differs from the trusted environment's", controlURL)
 	}
 	// Reject an endpoint no request can be sent to now, rather than letting
 	// Complete retry a failure that can never clear.
@@ -238,9 +282,18 @@ func Load(ctx context.Context, getenv func(string) string, metadata map[string]s
 		oneShot: metadata == nil,
 	}
 
+	cred, ticket := get(EnvCredential), get(EnvTicket)
+	// Complete sends the run credential, pushed or redeemed, to the control URL.
+	// An environment that trusts a broker but names no control URL would leave
+	// that destination to task metadata alone, so refuse before choosing between
+	// push and pull, and so before any ticket is consumed.
+	if trustedBroker != "" && trustedControl == "" && (cred != "" || ticket != "") {
+		return nil, fmt.Errorf("aeiruntime: the trusted environment names a broker but no %s; refusing a run credential for a completion endpoint chosen by task metadata", EnvControlURL)
+	}
+
 	// Exactly one of credential/ticket is present (docs/runtime-abi.md §1.1). A
 	// pushed credential is used as-is; a ticket is redeemed for one now.
-	switch cred, ticket := get(EnvCredential), get(EnvTicket); {
+	switch {
 	case cred != "":
 		rt.cred = cred
 	case ticket != "":
@@ -250,6 +303,18 @@ func Load(ctx context.Context, getenv func(string) string, metadata map[string]s
 		}
 		rt.cred = c.Value
 		rt.ticketRunID, rt.ticketActorHost = c.RunID, c.ActorHost
+		// Share the session's working set across runs only under the scope a
+		// trusted broker attests for exactly this session. The broker is part of
+		// the key, so one process serving several brokers never mixes them.
+		if rt.spec.Session != "" && trustedBroker != "" &&
+			c.Session == rt.spec.Session && c.SessionScope != "" {
+			rt.sessionScope, rt.sessionStore = brokerURL+"\x00"+c.SessionScope, sessions
+		}
+	}
+	if rt.sessionStore == nil && rt.spec.Session != "" {
+		// Unattested: a store of this run's own, so calls within the run still share
+		// one build and the value is released with the Runtime.
+		rt.sessionScope, rt.sessionStore = "run", newSessionStore(1)
 	}
 	// The credential rides an Authorization header on every later call; one the
 	// client cannot send would make Complete retry a permanent failure.
@@ -485,20 +550,30 @@ func retryable(err error) bool {
 // the request carries no bearer.
 func (r *Runtime) redeem(ctx context.Context, ticket string) (redeemedCredential, error) {
 	var out struct {
-		Credential string `json:"credential"`
-		ExpiresIn  int    `json:"expires_in"`
-		RunID      string `json:"run_id"`
-		ActorHost  string `json:"actor_host"`
+		Credential   string `json:"credential"`
+		ExpiresIn    int    `json:"expires_in"`
+		RunID        string `json:"run_id"`
+		ActorHost    string `json:"actor_host"`
+		Session      string `json:"session"`
+		SessionScope string `json:"session_scope"`
 	}
 	if err := r.post(ctx, r.brokerURL+"/redeem", "", map[string]string{"ticket": ticket}, &out); err != nil {
 		return redeemedCredential{}, err
 	}
-	return redeemedCredential{Credential: Credential{Value: out.Credential, ExpiresIn: out.ExpiresIn}, RunID: out.RunID, ActorHost: out.ActorHost}, nil
+	return redeemedCredential{
+		Credential: Credential{Value: out.Credential, ExpiresIn: out.ExpiresIn},
+		RunID:      out.RunID, ActorHost: out.ActorHost,
+		Session: out.Session, SessionScope: out.SessionScope,
+	}, nil
 }
 
+// redeemedCredential is the /redeem answer: the run credential plus what the
+// broker attests about the run (its id, actor host, session and the session's
+// owner-bound scope).
 type redeemedCredential struct {
 	Credential
-	RunID, ActorHost string
+	RunID, ActorHost      string
+	Session, SessionScope string
 }
 
 // post sends a JSON body to url, optionally bearer-authed, and decodes a JSON

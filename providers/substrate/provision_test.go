@@ -354,6 +354,32 @@ func TestEnsureIsolatesSameNamedApps(t *testing.T) {
 	}
 }
 
+// TestWarmRefusesOwnerlessSession: eager provisioning applies the same owner check
+// as Dispatch, so a session with no owner under a {session} class creates no
+// atespace, actor, template or worker pool. An owned session still provisions.
+func TestWarmRefusesOwnerlessSession(t *testing.T) {
+	opts := optionsFromConfig(aei.Config{Params: map[string]string{
+		"actor": "{session}", "snapshotLocation": "gs://bucket/aei/", "controlURL": "http://control",
+	}})
+	l := New(&http.Client{}, opts)
+	dyn, ens := fakeDyn(), &fakeEnsurer{}
+	l.dyn, l.actors, l.entry = dyn, ens, &fakeResolver{cmd: []string{"/runtime"}}
+
+	ownerless := aei.RunSpec{ID: "warm-ownerless", Session: "thread", Image: "reg/gofer@sha256:abc"}
+	if err := l.Warm(context.Background(), ownerless); err == nil || !strings.Contains(err.Error(), "owner") {
+		t.Fatalf("warm of an ownerless session = %v, want an owner refusal", err)
+	}
+	if len(ens.atespaces) != 0 || len(ens.actors) != 0 || len(dyn.Actions()) != 0 {
+		t.Fatalf("refused warm provisioned: atespaces=%v actors=%v k8s actions=%d", ens.atespaces, ens.actors, len(dyn.Actions()))
+	}
+
+	owned := ownerless
+	owned.Identity.Subject = "alice"
+	if err := l.Warm(context.Background(), owned); err != nil || len(ens.actors) != 1 {
+		t.Fatalf("warm of an owned session: err=%v actors=%v", err, ens.actors)
+	}
+}
+
 func TestDispatchRejectsDifferentImageAfterWarm(t *testing.T) {
 	var sent atomic.Int32
 	router := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {

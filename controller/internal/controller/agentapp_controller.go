@@ -64,21 +64,24 @@ func (r *AgentAppReconciler) Reconcile(ctx context.Context, req ctrl.Request) (c
 		// The class is often applied after the app; retry rather than fail.
 		return ctrl.Result{RequeueAfter: warmRequeue}, nil
 	}
-	launcher, built, err := r.launcherFor(class)
+	launcher, built, err := r.launcherFor(ctx, class)
 	if err != nil {
 		return ctrl.Result{RequeueAfter: warmRequeue}, nil
 	}
 	// Resolve the class again, from the API server, before warming: one deleted,
 	// recreated, edited or terminating since it was resolved must not provision
 	// with the settings it had then. This runs for per-run providers too, so a
-	// launcher just cached for a class that has gone is retired again.
+	// launcher just cached for a class that has gone is retired again. The check
+	// holds the launcher open until Warm returns, so it is not closed under it.
 	reader := client.Reader(r.Client)
 	if r.APIReader != nil {
 		reader = r.APIReader
 	}
-	if err := r.launcherCache().Recheck(ctx, reader, app.Spec.ProviderClassName, built); err != nil {
+	release, err := r.launcherCache().Lease(ctx, reader, app.Spec.ProviderClassName, built)
+	if err != nil {
 		return ctrl.Result{}, err
 	}
+	defer release()
 	warmer, ok := launcher.(aei.Warmer)
 	if !ok {
 		return ctrl.Result{}, nil // a per-run provider: nothing to pre-provision
@@ -103,8 +106,8 @@ func (r *AgentAppReconciler) resolveClass(ctx context.Context, name string) (*ae
 // launcherFor returns the provider built from this exact class (its UID and spec,
 // so an edited or recreated class gets a new one) and the fingerprint it was
 // built from.
-func (r *AgentAppReconciler) launcherFor(class *aeiv1.AgentProviderClass) (aei.Launcher, launchercache.Fingerprint, error) {
-	return r.launcherCache().Get(class)
+func (r *AgentAppReconciler) launcherFor(ctx context.Context, class *aeiv1.AgentProviderClass) (aei.Launcher, launchercache.Fingerprint, error) {
+	return r.launcherCache().Get(ctx, class)
 }
 
 func (r *AgentAppReconciler) launcherCache() *launchercache.Cache {

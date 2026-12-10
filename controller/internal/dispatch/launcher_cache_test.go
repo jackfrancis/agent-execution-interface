@@ -13,6 +13,7 @@ import (
 	"testing"
 	"time"
 
+	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/runtime"
 	"k8s.io/apimachinery/pkg/types"
@@ -23,6 +24,7 @@ import (
 	"github.com/jackfrancis/agent-execution-interface/aei"
 	"github.com/jackfrancis/agent-execution-interface/control"
 	aeiv1 "github.com/jackfrancis/agent-execution-interface/controller/api/v1alpha1"
+	"github.com/jackfrancis/agent-execution-interface/controller/internal/launchercache"
 )
 
 // launchRecord is what a recordLauncher was built from, reported when it launches.
@@ -525,5 +527,148 @@ func TestDispatchAcceptedRunRechecksClassAtStart(t *testing.T) {
 			t.Fatalf("run phase %q, want Failed", st.Phase)
 		}
 		time.Sleep(10 * time.Millisecond)
+	}
+}
+
+// A request is denied (403 for identity, 422 for isolation) only over a class the
+// API server confirms. When the informer cache still holds a copy that denies an
+// authorized request (a grant already added, an isolation setting already
+// fixed), or the API server cannot be read, the caller gets the retryable 503
+// and nothing starts; once the API server has the same denying class, the denial
+// stands.
+func TestDispatchConfirmsCachedDenial(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		code int
+		edit func(*aeiv1.AgentProviderClass)
+	}{
+		{"identity not granted", http.StatusForbidden, func(c *aeiv1.AgentProviderClass) { c.Spec.IdentityGrants = nil }},
+		{"isolation not offered", http.StatusUnprocessableEntity, func(c *aeiv1.AgentProviderClass) {
+			c.Spec.DefaultIsolationClass, c.Spec.Capabilities = "gvisor", []string{"ISOLATION:kata"}
+		}},
+	} {
+		denying := recordClass("uid-1")
+		tc.edit(denying)
+		for _, api := range []struct {
+			name    string
+			objects []client.Object
+			funcs   interceptor.Funcs
+			code    int
+		}{
+			{"api has the fix", []client.Object{recordClass("uid-1")}, interceptor.Funcs{}, http.StatusServiceUnavailable},
+			{"api unreadable", []client.Object{recordClass("uid-1")}, interceptor.Funcs{
+				Get: func(context.Context, client.WithWatch, client.ObjectKey, client.Object, ...client.GetOption) error {
+					return apierrors.NewServiceUnavailable("overloaded")
+				},
+			}, http.StatusServiceUnavailable},
+			{"api agrees", []client.Object{denying.DeepCopy()}, interceptor.Funcs{}, tc.code},
+		} {
+			t.Run(tc.name+"/"+api.name, func(t *testing.T) {
+				reader := fake.NewClientBuilder().WithScheme(classScheme(t)).WithObjects(api.objects...).
+					WithInterceptorFuncs(api.funcs).Build()
+				srv, c := recordServerAPI(t, interceptor.Funcs{}, reader)
+				editClass(t, c, tc.edit)
+				if code := dispatchOnce(t, srv); code != api.code {
+					t.Fatalf("dispatch = %d, want %d", code, api.code)
+				}
+				noLaunch(t)
+			})
+		}
+	}
+}
+
+// leasedLauncher records whether the plane called Launch after it was closed.
+type leasedLauncher struct {
+	closed, launched, usedAfterClose atomic.Bool
+}
+
+func (l *leasedLauncher) Close() error { l.closed.Store(true); return nil }
+func (l *leasedLauncher) Launch(_ context.Context, s aei.RunSpec, _ aei.Credential) (aei.Handle, error) {
+	if l.closed.Load() {
+		l.usedAfterClose.Store(true)
+	}
+	l.launched.Store(true)
+	return aei.Handle{Provider: "leased", Ref: s.ID}, nil
+}
+
+// heldMint is a credential authority whose Mint waits for release.
+type heldMint struct{ entered, release chan struct{} }
+
+func (m *heldMint) Mint(control.Claims) (string, error) {
+	close(m.entered)
+	<-m.release
+	return "token", nil
+}
+func (*heldMint) Verify(string) (control.Claims, bool) { return control.Claims{}, false }
+
+// A launcher retired after a run's start check passed (the class was edited
+// while the run's credential was minted) stays open until the run's provider
+// calls are done: the plane's Launch never reaches a closed launcher, and the
+// launcher is closed once the run lets go of it.
+func TestDispatchKeepsLauncherOpenThroughLaunch(t *testing.T) {
+	drainLaunches()
+	scheme := classScheme(t)
+	app := &aeiv1.AgentApp{
+		ObjectMeta: metav1.ObjectMeta{Name: "pyfer", Namespace: "team"},
+		Spec: aeiv1.AgentAppSpec{
+			ProviderClassName: "standard", Dispatchers: []string{"pyfer"},
+			Identity: aeiv1.AgentAppIdentity{Audience: "pyfer-agent"},
+		},
+	}
+	c := fake.NewClientBuilder().WithScheme(scheme).WithObjects(app, recordClass("uid-1")).Build()
+	built := make(chan *leasedLauncher, 4)
+	cache := launchercache.New(func(*aeiv1.AgentProviderClass) (aei.Launcher, error) {
+		l := &leasedLauncher{}
+		built <- l
+		return l, nil
+	})
+	mint := &heldMint{make(chan struct{}), make(chan struct{})}
+	unblock := sync.OnceFunc(func() { close(mint.release) })
+	defer unblock()
+	plane := control.New(control.Config{Authority: mint})
+	h := NewHandler(plane, echoAuth{namespace: "team"}, c, WithLauncherCache(cache))
+	mux := http.NewServeMux()
+	plane.RegisterRoutes(mux)
+	h.RegisterRoutes(mux)
+	srv := httptest.NewServer(mux)
+	t.Cleanup(srv.Close)
+
+	if code := dispatchOnce(t, srv); code != http.StatusAccepted {
+		t.Fatalf("dispatch = %d, want 202", code)
+	}
+	fp, ok := cache.Cached("standard")
+	if !ok {
+		t.Fatal("no launcher cached")
+	}
+	l := <-built // the run's launcher
+	select {
+	case <-mint.entered: // the start check has passed
+	case <-time.After(5 * time.Second):
+		t.Fatal("the run's credential was never minted")
+	}
+	ctx := context.Background()
+	edited := editClass(t, c, func(cl *aeiv1.AgentProviderClass) { cl.Spec.Parameters["namespace"] = "edited" })
+	_, efp, err := cache.Get(ctx, edited)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := cache.Recheck(ctx, c, "standard", efp); err != nil {
+		t.Fatal(err)
+	}
+	if got, _ := cache.Cached("standard"); got == fp {
+		t.Fatal("the edit did not retire the run's launcher")
+	}
+	time.Sleep(50 * time.Millisecond) // give an eager Close the chance to run
+	unblock()
+
+	deadline := time.Now().Add(5 * time.Second)
+	for !l.launched.Load() || !l.closed.Load() {
+		if time.Now().After(deadline) {
+			t.Fatalf("launched=%v closed=%v; want the run launched, then its launcher closed", l.launched.Load(), l.closed.Load())
+		}
+		time.Sleep(5 * time.Millisecond)
+	}
+	if l.usedAfterClose.Load() {
+		t.Fatal("the plane called Launch on a launcher the cache had already closed")
 	}
 }

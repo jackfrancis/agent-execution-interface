@@ -96,8 +96,9 @@ make public-key KUBECONFIG=/path/to/kubeconfig
   still waiting for its create slot fails without starting (retry it). A class
   whose deletion has begun accepts no new runs. An AgentRun is only failed at
   admission (unknown provider, isolation, identity grant) for what the API
-  server's copy of the class says; if the controller's cache has not caught up
-  with a fix yet, the run is retried instead. Runs that have already started
+  server's copy of the class says, and for a missing class only once the API
+  server confirms it is gone; if the controller's cache has not caught up with a
+  fix yet, or the API server cannot be read, the run is retried instead. Runs that have already started
   keep the settings they started with: drain them if a change must reach them.
   This does not migrate state a provider already created. A durable actor's
   ActorTemplate is immutable, so a class edit that changes it (for example

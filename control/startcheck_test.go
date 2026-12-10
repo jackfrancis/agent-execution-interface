@@ -154,3 +154,237 @@ func TestStartCheckIsBoundedByCreateTimeout(t *testing.T) {
 		t.Fatalf("other provider's run = %v, %v (launched %d); want it to start", res.Err, err, other.launched)
 	}
 }
+
+// leaseProbe is a start lease that records when the plane releases it.
+type leaseProbe struct {
+	released chan struct{}
+	calls    atomic.Int32
+}
+
+func newLeaseProbe() *leaseProbe { return &leaseProbe{released: make(chan struct{})} }
+
+func (l *leaseProbe) release() {
+	if l.calls.Add(1) == 1 {
+		close(l.released)
+	}
+}
+
+func (l *leaseProbe) isReleased() bool {
+	select {
+	case <-l.released:
+		return true
+	default:
+		return false
+	}
+}
+
+func (l *leaseProbe) waitReleased(t *testing.T) {
+	t.Helper()
+	select {
+	case <-l.released:
+	case <-time.After(5 * time.Second):
+		t.Fatal("the plane never released the start lease")
+	}
+}
+
+// heldLaunch is a plain provider whose Launch returns when gate closes.
+type heldLaunch struct{ entered, gate chan struct{} }
+
+func (h *heldLaunch) Launch(_ context.Context, s aei.RunSpec, _ aei.Credential) (aei.Handle, error) {
+	close(h.entered)
+	<-h.gate
+	return aei.Handle{Provider: "held", Ref: s.ID}, nil
+}
+
+// heldAwait is an async provider whose Await returns when gate closes.
+type heldAwait struct{ entered, gate chan struct{} }
+
+func (h *heldAwait) Launch(context.Context, aei.RunSpec, aei.Credential) (aei.Handle, error) {
+	return aei.Handle{}, errors.New("not used")
+}
+func (h *heldAwait) Dispatch(_ context.Context, s aei.RunSpec, _ aei.Credential) (aei.Handle, error) {
+	return aei.Handle{Provider: "held", Ref: s.ID}, nil
+}
+func (h *heldAwait) Await(context.Context, aei.Handle) (aei.Result, error) {
+	close(h.entered)
+	<-h.gate
+	return aei.Result{}, nil
+}
+
+// A start lease is held until the plane's last provider call for the run has
+// returned: a plain provider's Launch, or an async provider's Await. What the
+// lease protects (the cached launcher) is therefore never closed under a call.
+func TestStartLeaseHeldUntilLastProviderCall(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		make func(entered, gate chan struct{}) aei.Launcher
+	}{
+		{"launch", func(e, g chan struct{}) aei.Launcher { return &heldLaunch{e, g} }},
+		{"await", func(e, g chan struct{}) aei.Launcher { return &heldAwait{e, g} }},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			entered, gate := make(chan struct{}), make(chan struct{})
+			p := New(Config{Secret: []byte("k"), Logger: quietLog})
+			lease := newLeaseProbe()
+			id, err := p.Submit(context.Background(), tc.make(entered, gate), aei.RunSpec{ID: "run-" + tc.name, Deadline: 10 * time.Second},
+				WithStartLease(func(context.Context) (func(), error) { return lease.release, nil }))
+			if err != nil {
+				t.Fatal(err)
+			}
+			select {
+			case <-entered:
+			case <-time.After(5 * time.Second):
+				t.Fatal("the provider was never called")
+			}
+			// The run's outcome can be decided elsewhere (the runtime's callback)
+			// while the provider call is still in progress; the lease must outlast
+			// the call, not the outcome.
+			p.fire(id, aei.Result{})
+			time.Sleep(50 * time.Millisecond)
+			if lease.isReleased() {
+				t.Fatal("start lease released while the provider call was still in progress")
+			}
+			close(gate)
+			lease.waitReleased(t)
+			time.Sleep(20 * time.Millisecond)
+			if n := lease.calls.Load(); n != 1 {
+				t.Fatalf("start lease released %d times, want once", n)
+			}
+		})
+	}
+}
+
+type refusingAuthority struct{}
+
+func (refusingAuthority) Mint(Claims) (string, error)  { return "", errors.New("issuer down") }
+func (refusingAuthority) Verify(string) (Claims, bool) { return Claims{}, false }
+
+// A run that fails after its start lease was taken, before reaching the
+// provider, releases the lease at once; so does a check that fails but returns a
+// release anyway.
+func TestStartLeaseReleasedWhenRunNeverReachesProvider(t *testing.T) {
+	t.Run("mint fails", func(t *testing.T) {
+		p := New(Config{Authority: refusingAuthority{}, Logger: quietLog})
+		l := &countingLauncher{}
+		lease := newLeaseProbe()
+		res, _ := p.RunWithOptions(context.Background(), l, aei.RunSpec{ID: "run-mint"},
+			WithStartLease(func(context.Context) (func(), error) { return lease.release, nil }))
+		if res.Err == nil || l.launched != 0 {
+			t.Fatalf("run = %v, launched %d; want a failed run that never launched", res.Err, l.launched)
+		}
+		lease.waitReleased(t)
+	})
+	t.Run("check fails", func(t *testing.T) {
+		p := New(Config{Secret: []byte("k"), Logger: quietLog})
+		l := &countingLauncher{}
+		lease := newLeaseProbe()
+		res, _ := p.RunWithOptions(context.Background(), l, aei.RunSpec{ID: "run-check"},
+			WithStartLease(func(context.Context) (func(), error) { return lease.release, errChanged }))
+		if !errors.Is(res.Err, errChanged) || l.launched != 0 {
+			t.Fatalf("run = %v, launched %d; want the check's error and no launch", res.Err, l.launched)
+		}
+		lease.waitReleased(t)
+	})
+}
+
+// A start lease that arrives after the create budget ended is released at once:
+// the run has already failed and will make no provider call.
+func TestLateStartLeaseIsReleased(t *testing.T) {
+	p := New(Config{Secret: []byte("k"), Logger: quietLog, CreateTimeout: 50 * time.Millisecond})
+	l := &countingLauncher{}
+	lease := newLeaseProbe()
+	slow := make(chan struct{})
+	id, err := p.Submit(context.Background(), l, aei.RunSpec{ID: "run-late", Deadline: 10 * time.Second},
+		WithStartLease(func(context.Context) (func(), error) {
+			<-slow // ignores ctx
+			return lease.release, nil
+		}))
+	if err != nil {
+		t.Fatal(err)
+	}
+	waitFailed(t, p, id)
+	close(slow)
+	lease.waitReleased(t)
+	if l.launched != 0 {
+		t.Fatalf("launched %d after a late start lease; want 0", l.launched)
+	}
+}
+
+// slowCapability is a provider whose PullsCredential, which takes no context,
+// returns when gate closes.
+type slowCapability struct {
+	countingLauncher
+	entered, gate    chan struct{}
+	released         func() bool // whether the run's lease was released
+	hostCalled       atomic.Bool
+	hostAfterRelease atomic.Bool
+}
+
+func (s *slowCapability) PullsCredential() bool { close(s.entered); <-s.gate; return true }
+func (s *slowCapability) TicketActorHost(aei.RunSpec) string {
+	s.hostCalled.Store(true)
+	s.hostAfterRelease.Store(s.released())
+	return "actor"
+}
+
+// A credential capability call that outlives the create timeout keeps the run's
+// start lease until it returns: the run fails at the timeout and gives back its
+// create slot, but the lease (the launcher) is released only after the provider
+// call, and the calls it makes after, have returned.
+func TestStartLeaseOutlivesCapabilityCall(t *testing.T) {
+	p := New(Config{Secret: []byte("k"), Logger: quietLog, MaxConcurrentCreates: 1, CreateTimeout: 50 * time.Millisecond})
+	lease := newLeaseProbe()
+	l := &slowCapability{entered: make(chan struct{}), gate: make(chan struct{}), released: lease.isReleased}
+	id, err := p.Submit(context.Background(), l, aei.RunSpec{ID: "run-capability", Deadline: 10 * time.Second},
+		WithStartLease(func(context.Context) (func(), error) { return lease.release, nil }))
+	if err != nil {
+		t.Fatal(err)
+	}
+	<-l.entered
+	waitFailed(t, p, id)
+	// The create slot is free for another run while the capability call goes on.
+	other := &countingLauncher{}
+	if res, err := p.RunWithOptions(context.Background(), other, aei.RunSpec{ID: "other", Deadline: 5 * time.Second}, WithProviderClass("other")); err != nil || res.Err != nil {
+		t.Fatalf("another run with the slot freed = %v, %v", res.Err, err)
+	}
+	time.Sleep(50 * time.Millisecond)
+	if lease.isReleased() {
+		t.Fatal("start lease released while PullsCredential was still running")
+	}
+	close(l.gate)
+	lease.waitReleased(t)
+	if !l.hostCalled.Load() || l.hostAfterRelease.Load() {
+		t.Fatalf("TicketActorHost called=%v, after the lease was released=%v; want called, before", l.hostCalled.Load(), l.hostAfterRelease.Load())
+	}
+	if l.launched != 0 {
+		t.Fatalf("a run that timed out was launched %d times", l.launched)
+	}
+}
+
+// A start lease release that panics is contained wherever the last reference is
+// given back, including on a credential capability worker that outlived the run.
+func TestPanickingStartLeaseReleaseIsContained(t *testing.T) {
+	p := New(Config{Secret: []byte("k"), Logger: quietLog, CreateTimeout: 50 * time.Millisecond})
+	attempted := make(chan struct{})
+	l := &slowCapability{entered: make(chan struct{}), gate: make(chan struct{}), released: func() bool { return false }}
+	id, err := p.Submit(context.Background(), l, aei.RunSpec{ID: "run-panicking-release", Deadline: 10 * time.Second},
+		WithStartLease(func(context.Context) (func(), error) {
+			return func() { close(attempted); panic("caller cleanup bug") }, nil
+		}))
+	if err != nil {
+		t.Fatal(err)
+	}
+	<-l.entered
+	waitFailed(t, p, id) // the run has let go; the capability worker holds the last reference
+	close(l.gate)
+	select {
+	case <-attempted:
+	case <-time.After(5 * time.Second):
+		t.Fatal("the lease was never released")
+	}
+	time.Sleep(50 * time.Millisecond) // an unrecovered panic would end the test binary here
+	// The plane still serves runs.
+	if res, err := p.RunWithOptions(context.Background(), &countingLauncher{}, aei.RunSpec{ID: "after", Deadline: 5 * time.Second}); err != nil || res.Err != nil {
+		t.Fatalf("run after the panicking release = %v, %v", res.Err, err)
+	}
+}

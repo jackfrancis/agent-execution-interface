@@ -414,6 +414,12 @@ func (p *Plane) RunWithOptions(ctx context.Context, launcher aei.Launcher, spec 
 	if launcher == nil {
 		return aei.Result{}, errors.New("control: no launcher")
 	}
+	// A refused run is a failed run: the outcome carries the refusal too, so a
+	// caller that reads only the Result (the AgentRun reconciler) records Failed.
+	if err := aei.ValidateSession(spec.Session); err != nil {
+		err = fmt.Errorf("control: %w", err)
+		return aei.Result{Err: err}, err
+	}
 	if spec.ID == "" {
 		spec.ID = randID()
 	}
@@ -497,6 +503,11 @@ func (p *Plane) Submit(_ context.Context, launcher aei.Launcher, spec aei.RunSpe
 	if launcher == nil {
 		return "", errors.New("control: no launcher")
 	}
+	// The session rides the run credential and the /redeem answer; refuse one too
+	// large for either before anything is minted.
+	if err := aei.ValidateSession(spec.Session); err != nil {
+		return "", fmt.Errorf("control: %w", err)
+	}
 	var o submitOptions
 	for _, opt := range opts {
 		opt(&o)
@@ -566,7 +577,7 @@ type SubmitOption func(*submitOptions)
 type submitOptions struct {
 	provider   string
 	class      string
-	startCheck func(context.Context) error
+	startCheck func(context.Context) (release func(), err error)
 }
 
 // WithProvider names the provider the caller resolved for the run (e.g. the
@@ -601,6 +612,22 @@ func WithProviderClass(name string) SubmitOption {
 // admitted against (for example its provider class) still holds when the
 // workload is about to start, not only when the run was accepted.
 func WithStartCheck(check func(ctx context.Context) error) SubmitOption {
+	return WithStartLease(func(ctx context.Context) (func(), error) { return nil, check(ctx) })
+}
+
+// WithStartLease is WithStartCheck for a check that, when it passes, holds
+// something the run's provider calls need (the cached launcher, which must not be
+// closed under them) and returns a release for it. The plane calls release once
+// every call it made to the provider for the run has returned: after Launch or
+// Await returns, or as soon as the run fails before reaching the provider, but
+// never before a credential capability call (PullsCredential, TicketActorHost)
+// that outlived the create timeout has returned. A check
+// whose result arrives after the create budget ended is released at once, since
+// the run will not use it. A failed check should return a nil release; one it
+// returns anyway is called at once. release may run on any of the run's
+// goroutines; a panic in it is recovered and logged. It replaces any start check
+// set before it.
+func WithStartLease(check func(ctx context.Context) (release func(), err error)) SubmitOption {
 	return func(o *submitOptions) { o.startCheck = check }
 }
 
@@ -820,7 +847,7 @@ func (p *Plane) winner(runID string) (RunState, bool) {
 // run instead of being dropped. clock, when non-nil, is stamped when the run gets
 // its create slot and when an async Dispatch returns (queue wait and dispatch
 // latency metrics).
-func (p *Plane) race(ctx context.Context, launcher aei.Launcher, spec aei.RunSpec, done chan aei.Result, created func(), provKey any, clock *runClock, startCheck func(context.Context) error) (aei.Result, aei.Handle, error) {
+func (p *Plane) race(ctx context.Context, launcher aei.Launcher, spec aei.RunSpec, done chan aei.Result, created func(), provKey any, clock *runClock, startCheck func(context.Context) (func(), error)) (aei.Result, aei.Handle, error) {
 	type outcome struct {
 		res         aei.Result
 		dispatchErr error
@@ -915,10 +942,43 @@ func (p *Plane) race(ctx context.Context, launcher aei.Launcher, spec aei.RunSpe
 		// and at most twice MaxConcurrentCreates checks per provider are
 		// outstanding: a check that hangs costs this run its slot at the create
 		// timeout, never another provider's runs, and its late result is dropped.
+		// A lease the check takes (WithStartLease) is released once this goroutine
+		// and every provider call it started have returned (refs), or at once if
+		// it came too late.
+		var refs leaseRefs
 		if startCheck != nil {
 			permits, donePermits := p.providerPermits("StartCheck", provKey)
-			var checkErr error
-			err := p.bounded(createCtx, permits, donePermits, spec.ID, "start check", func() { checkErr = startCheck(createCtx) })
+			var (
+				mu        sync.Mutex
+				abandoned bool
+				checkErr  error
+				lease     func()
+			)
+			err := p.bounded(createCtx, permits, donePermits, spec.ID, "start check", func() {
+				rel, cerr := startCheck(createCtx)
+				rel = p.guardRelease(spec.ID, rel)
+				mu.Lock()
+				late := abandoned
+				if !late {
+					lease, checkErr = rel, cerr
+				}
+				mu.Unlock()
+				if late && rel != nil {
+					rel()
+				}
+			})
+			mu.Lock()
+			abandoned = err != nil
+			rel := lease
+			mu.Unlock()
+			if rel != nil {
+				if err != nil {
+					rel() // passed just as the budget ended: the run will not use it
+				} else {
+					refs.start(rel)
+					defer refs.leave()
+				}
+			}
 			if err == nil && checkErr != nil {
 				err = fmt.Errorf("control: run not started: %w", checkErr)
 			}
@@ -936,7 +996,7 @@ func (p *Plane) race(ctx context.Context, launcher aei.Launcher, spec aei.RunSpe
 		// Minting runs under the deadline too: a slow credential issuer cannot
 		// hold the run open, and a run whose deadline passed while its credential
 		// was minted is never handed to the provider.
-		cred, err := p.mintWithin(createCtx, launcher, spec, provKey)
+		cred, err := p.mintWithin(createCtx, launcher, spec, provKey, refs.hold)
 		if ctx.Err() != nil {
 			err = context.Cause(ctx)
 		} else if err != nil {
@@ -1025,6 +1085,68 @@ func (p *Plane) race(ctx context.Context, launcher aei.Launcher, spec aei.RunSpe
 		default:
 			return aei.Result{Err: cause}, getHandle(), cause // Dispatch never accepted the run
 		}
+	}
+}
+
+// guardRelease wraps a start lease's release (WithStartLease) so a panic in it is
+// recovered and logged. The last reference can be given back on any goroutine,
+// including a credential capability worker that outlived the run, where nothing
+// else would recover it. A nil release stays nil.
+func (p *Plane) guardRelease(runID string, release func()) func() {
+	if release == nil {
+		return nil
+	}
+	return func() {
+		defer func() {
+			if rec := recover(); rec != nil {
+				p.log.Error("start lease release panicked", "run_id", runID, "panic", fmt.Sprint(rec), "stack", string(debug.Stack()))
+			}
+		}()
+		release()
+	}
+}
+
+// leaseRefs counts the references to a run's start lease (WithStartLease): the
+// run's own goroutine, and each provider call it started that can outlive it (a
+// credential capability call past the create timeout). The lease is released
+// when the last of them lets go. The zero value holds no lease, and hold on it
+// takes nothing.
+type leaseRefs struct {
+	mu      sync.Mutex
+	n       int
+	release func()
+}
+
+// start makes release the lease, with one reference, the caller's, which it gives
+// back with leave.
+func (l *leaseRefs) start(release func()) {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	l.n, l.release = 1, release
+}
+
+// hold takes another reference for a call that may outlive the caller, and
+// returns the func that gives it back. The caller must still hold its own.
+func (l *leaseRefs) hold() func() {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	if l.release == nil {
+		return func() {}
+	}
+	l.n++
+	return sync.OnceFunc(l.leave)
+}
+
+// leave gives back one reference, releasing the lease if it was the last.
+func (l *leaseRefs) leave() {
+	l.mu.Lock()
+	var release func()
+	if l.n--; l.n == 0 {
+		release, l.release = l.release, nil
+	}
+	l.mu.Unlock()
+	if release != nil {
+		release()
 	}
 }
 
@@ -1173,11 +1295,18 @@ func resultOf(st RunState) aei.Result {
 //
 // The claims, including their expiry, are computed inside each step once it holds
 // its permit, so waiting for capacity does not shorten the credential's life.
-func (p *Plane) mintWithin(ctx context.Context, launcher aei.Launcher, spec aei.RunSpec, provKey any) (aei.Credential, error) {
+func (p *Plane) mintWithin(ctx context.Context, launcher aei.Launcher, spec aei.RunSpec, provKey any, hold func() func()) (aei.Credential, error) {
 	pulls := false
 	var actorHost string
 	if pl, ok := launcher.(aei.PullCredentialLauncher); ok {
 		permits, done := p.providerPermits("PullsCredential", provKey)
+		// These provider calls can outlive ctx on bounded's goroutine; they hold
+		// the run's start lease (hold) until they return, so the launcher is not
+		// closed under them.
+		if hold != nil {
+			unhold, givePermit := hold(), done
+			done = func() { givePermit(); unhold() }
+		}
 		if err := p.bounded(ctx, permits, done, spec.ID, "PullsCredential", func() {
 			pulls = pl.PullsCredential()
 			if pulls {
@@ -1390,7 +1519,22 @@ type Claims struct {
 	ActorHost string   `json:"actor_host,omitempty"`
 	Namespace string   `json:"namespace,omitempty"`
 	App       string   `json:"app,omitempty"`
-	Exp       int64    `json:"exp"` // unix seconds
+	// Session is the run's durable session key, bound into the credential so the
+	// broker can attest it (with its scope) at /redeem; see WorkingSetScope.
+	Session string `json:"ses,omitempty"`
+	Exp     int64  `json:"exp"` // unix seconds
+}
+
+// WorkingSetScope is the key a runtime may reuse session state under: the
+// session bound to its verified owner (namespace, app, subject) and to the run's
+// effective authority (audience, scopes); see aei.WorkingSetScope. It is "" when
+// the run has no session, or no verified owner at all (no namespace, app or
+// subject), since then the session key alone would decide who shares the state.
+func (c Claims) WorkingSetScope() string {
+	if c.Namespace == "" && c.App == "" && c.Subject == "" {
+		return ""
+	}
+	return aei.WorkingSetScope(c.Namespace, c.App, c.Subject, c.Audience, c.Scopes, c.Session)
 }
 
 // mint produces the credential handed to the provider: a pushed token, or (for a
@@ -1423,6 +1567,7 @@ func (p *Plane) claims(spec aei.RunSpec) Claims {
 		Audience:  spec.Identity.Audience,
 		Namespace: spec.AppNamespace,
 		App:       spec.App,
+		Session:   spec.Session,
 		Exp:       p.now().Add(p.tokenTTL).Unix(),
 	}
 }
@@ -1727,7 +1872,18 @@ func (p *Plane) handleRedeem(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, "credential unavailable", http.StatusInternalServerError)
 		return
 	}
-	writeJSON(w, map[string]any{"credential": tok, "expires_in": ttl, "run_id": claims.RunID, "actor_host": claims.ActorHost})
+	out := map[string]any{"credential": tok, "expires_in": ttl, "run_id": claims.RunID, "actor_host": claims.ActorHost}
+	// Attest the run's session and the scope a runtime may reuse its state under
+	// (owner and effective authority), so session state is never keyed by the
+	// caller-chosen key alone. The scope is omitted when the run has no verified
+	// owner; both are omitted for a session-less run.
+	if claims.Session != "" {
+		out["session"] = claims.Session
+		if scope := claims.WorkingSetScope(); scope != "" {
+			out["session_scope"] = scope
+		}
+	}
+	writeJSON(w, out)
 }
 
 func (p *Plane) handleVend(w http.ResponseWriter, r *http.Request) {

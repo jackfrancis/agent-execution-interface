@@ -140,7 +140,9 @@ func handleTask(w http.ResponseWriter, r *http.Request, getenv func(string) stri
 
 	// Decode the task (metadata-first) and redeem its ticket now, so a bad request
 	// is rejected synchronously — we never accept a task we cannot run.
-	run, err := Load(r.Context(), func(string) string { return "" }, metadata)
+	// The broker and control URLs in metadata are pinned to the actor's trusted
+	// environment above.
+	run, err := load(r.Context(), func(string) string { return "" }, metadata, metadata[EnvBrokerURL], metadata[EnvControlURL])
 	if err != nil {
 		sem.release() // never ran; hand the slot back
 		writeTask(w, req.ID, metadata[EnvRunID], stateFailed, err.Error())
