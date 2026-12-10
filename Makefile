@@ -116,16 +116,14 @@ AUTHORITY     = KUBECTL="$(KUBECTL)" hack/authority/authority.sh
 # with no tenants refuses every run): ALLOW_TENANT <class> <namespace> [<app>].
 ALLOW_TENANT  = KUBECTL="$(KUBECTL)" hack/allowtenant/allow.sh
 # Checks what the provider-class policy would refuse on the target cluster: every
-# AgentApp and pending AgentRun against its class's tenants and placement, with the
-# controller's own checks (controller/cmd/aei-preflight). Read-only. It exits 1 when
-# something in use would be refused, and passes a cluster with no AEI CRDs yet.
-# deploy and dev-up run it before changing anything; PREFLIGHT=skip skips it there.
-PREFLIGHT_RUN = if ! $(KUBECTL) get crd agentproviderclasses.agents.x-k8s.io >/dev/null 2>&1; then \
-		echo "preflight: no AEI CRDs on $(TARGET), so nothing to check (a fresh install)."; \
-	else \
-		$(KUBECTL) get agentproviderclasses,agentapps,agentruns,namespaces -A -o json \
-			| go -C controller run ./cmd/aei-preflight -manager-namespace aei-system; \
-	fi
+# AgentApp and unfinished AgentRun against its class's tenants and placement, with
+# the controller's own checks (controller/cmd/aei-preflight). Read-only. It exits 1
+# when something in use would be refused, or when it cannot read the cluster in
+# full; only a cluster confirmed to have no AEI CRDs passes unchecked
+# (hack/preflight). The fixes it prints target the cluster it checked. deploy and
+# dev-up run it before changing anything; PREFLIGHT=skip skips it there.
+PREFLIGHT_RUN = KUBECTL="$(KUBECTL)" $(if $(KUBECONFIG_GIVEN),PREFLIGHT_KUBECONFIG="$(abspath $(KUBECONFIG))" \
+	PREFLIGHT_CONTEXT="$(KUBE_CONTEXT)",PREFLIGHT_KIND_CLUSTER="$(KIND_CLUSTER)") hack/preflight/preflight.sh
 PREFLIGHT_GATE = [ "$(PREFLIGHT)" = skip ] || { echo "preflight: checking what the provider-class policy would refuse..."; \
 	( $(PREFLIGHT_RUN) ) || { echo; \
 		echo "Stopped before changing $(TARGET). Fix the BLOCK lines above, then re-run;"; \
@@ -358,7 +356,7 @@ deploy: check-cluster ## preflight, provision/reuse the signing key, install CRD
 # reports nothing refused. It reads the cluster and changes nothing.
 #     make preflight KUBECONFIG=<file>
 .PHONY: preflight
-preflight: check-cluster ## read-only: list every AgentApp/pending AgentRun its provider class's tenants or placement would refuse
+preflight: check-cluster ## read-only: list every AgentApp/unfinished AgentRun its provider class's tenants or placement would refuse
 	@$(PREFLIGHT_RUN)
 
 .PHONY: undeploy
@@ -376,8 +374,14 @@ undeploy: ## remove the operator (leaves the cluster running)
 # down deletes the whole cluster.
 
 .PHONY: dev-up
-dev-up: require-kind kind-up image load ## create the cluster if needed, preflight, provision/reuse the signing key, build+load+deploy AEI
-	@$(PREFLIGHT_GATE)
+# On an existing cluster the preflight gate runs first, before kind-up retunes its
+# nodes or load replaces the node-local manager image (which a restarted controller
+# pod would pick up even if the gate then stopped). A cluster that does not exist
+# yet is a fresh install, with nothing to check.
+dev-up: require-kind ## create the cluster if needed, preflight, provision/reuse the signing key, build+load+deploy AEI
+	@clusters=$$($(KIND) get clusters) || { echo "ERROR: could not list kind clusters, so dev-up did not check or change anything."; exit 1; }; \
+	if printf '%s\n' "$$clusters" | grep -qx -- '$(KIND_CLUSTER)'; then $(PREFLIGHT_GATE); fi
+	@$(MAKE) --no-print-directory kind-up image load KIND_CLUSTER="$(KIND_CLUSTER)"
 	@$(AUTHORITY_NS)
 	@$(AUTHORITY) provision
 	$(APPLY_INSTALL)

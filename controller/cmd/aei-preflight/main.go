@@ -6,10 +6,12 @@
 // or that AEI cannot verify, unless its spec.placement allows it. An existing class
 // lists none of that, so an upgrade with no preparation stops every app. This reads
 // the cluster's classes, AgentApps, AgentRuns and namespaces, as one JSON list on
-// stdin, and applies the controller's own checks to each app and pending run:
+// stdin, and applies the controller's own checks to each app and unfinished run.
+// A Running AgentRun counts: a replacement controller admits it again.
 //
-//	kubectl get agentproviderclasses,agentapps,agentruns,namespaces -A -o json \
-//	  | go -C controller run ./cmd/aei-preflight
+// hack/preflight/preflight.sh does the read (and refuses a partial one); run it
+// through `make preflight`, which also tells this which cluster the printed fixes
+// must target (-kubeconfig and -context, or -kind-cluster).
 //
 // It prints one line per finding and exits 1 when anything in use would be
 // refused (BLOCK), 0 otherwise. WARN lines need an administrator's look but do not
@@ -39,9 +41,57 @@ import (
 )
 
 func main() {
-	managerNS := flag.String("manager-namespace", "aei-system", "the namespace the controller runs in (protected like aei-system)")
+	var o options
+	flag.StringVar(&o.managerNS, "manager-namespace", "aei-system", "the namespace the controller runs in (protected like aei-system)")
+	flag.StringVar(&o.kubeconfig, "kubeconfig", "", "the kubeconfig file of the checked cluster, for the fixes this prints")
+	flag.StringVar(&o.context, "context", "", "the context within -kubeconfig, for the fixes this prints")
+	flag.StringVar(&o.kindCluster, "kind-cluster", "", "the kind cluster checked, for the fixes this prints (instead of -kubeconfig)")
 	flag.Parse()
-	os.Exit(run(os.Stdin, os.Stdout, *managerNS))
+	os.Exit(run(os.Stdin, os.Stdout, o))
+}
+
+type options struct {
+	managerNS, kubeconfig, context, kindCluster string
+}
+
+// makeArgs selects the checked cluster on a make command line; unknown, it is a
+// placeholder the operator must fill in.
+func (o options) makeArgs() string {
+	switch {
+	case o.kubeconfig != "":
+		s := "KUBECONFIG=" + shellQuote(o.kubeconfig)
+		if o.context != "" {
+			s += " KUBE_CONTEXT=" + shellQuote(o.context)
+		}
+		return s
+	case o.kindCluster != "":
+		return "KIND_CLUSTER=" + shellQuote(o.kindCluster)
+	}
+	return "KUBECONFIG=<the checked cluster's kubeconfig>"
+}
+
+// kubectl is kubectl aimed at the checked cluster.
+func (o options) kubectl() string {
+	switch {
+	case o.kubeconfig != "":
+		s := "kubectl --kubeconfig " + shellQuote(o.kubeconfig)
+		if o.context != "" {
+			s += " --context " + shellQuote(o.context)
+		}
+		return s
+	case o.kindCluster != "":
+		return "kubectl --context " + shellQuote("kind-"+o.kindCluster)
+	}
+	return "kubectl --kubeconfig <the checked cluster's kubeconfig>"
+}
+
+var shellSafe = regexp.MustCompile(`^[A-Za-z0-9_./:@%+=,-]+$`)
+
+func shellQuote(s string) string {
+	if shellSafe.MatchString(s) {
+		return s
+	}
+	return "'" + strings.ReplaceAll(s, "'", `'\''`) + "'"
 }
 
 // Severities, in the order findings print.
@@ -63,39 +113,37 @@ const runtimeOwnerLabel = "agents.x-k8s.io/runtime-owner"
 const legacyPool = "aei-runtime"
 
 // user is something that dispatches through a class: an AgentApp (app set) or a
-// declarative AgentRun still waiting to start (app "").
+// declarative AgentRun that is not finished (app "").
 type user struct {
 	namespace, app, class, what string
 }
 
-func run(in io.Reader, out io.Writer, managerNS string) int {
-	if managerNS != "" {
+func run(in io.Reader, out io.Writer, o options) int {
+	if o.managerNS != "" {
 		// classpolicy protects the controller's own namespace, which it learns from
 		// POD_NAMESPACE; outside the cluster that is the only way to tell it.
-		os.Setenv("POD_NAMESPACE", managerNS)
+		os.Setenv("POD_NAMESPACE", o.managerNS)
 	}
 	state, err := decode(in)
 	if err != nil {
 		fmt.Fprintf(out, "aei-preflight: %v\n", err)
 		return 2
 	}
-	findings := check(state)
+	findings := check(state, o)
 	sort.SliceStable(findings, func(i, j int) bool { return rank(findings[i].severity) < rank(findings[j].severity) })
-	blocked := 0
+	count := map[string]int{}
 	for _, f := range findings {
 		fmt.Fprintf(out, "%-5s %s\n", f.severity, f.text)
-		if f.severity == block {
-			blocked++
-		}
+		count[f.severity]++
 	}
 	switch {
-	case blocked > 0:
-		fmt.Fprintf(out, "\n%d use(s) of a provider class would be refused after the upgrade. Fix them (the lines above say how) before upgrading the controller.\n", blocked)
+	case count[block] > 0:
+		fmt.Fprintf(out, "\n%d use(s) of a provider class would be refused after the upgrade. Resolve each before upgrading the controller.\n", count[block])
 		return 1
-	case len(findings) == 0:
-		fmt.Fprintln(out, "OK    nothing in use would be refused by the provider-class policy.")
-	default:
+	case count[warn] > 0:
 		fmt.Fprintln(out, "\nNothing in use would be refused; review the WARN lines before upgrading.")
+	default:
+		fmt.Fprintln(out, "OK    nothing in use would be refused by the provider-class policy.")
 	}
 	return 0
 }
@@ -163,7 +211,7 @@ func decode(in io.Reader) (*cluster, error) {
 	return c, nil
 }
 
-func check(c *cluster) []finding {
+func check(c *cluster, o options) []finding {
 	var fs []finding
 	add := func(sev, format string, a ...any) { fs = append(fs, finding{sev, fmt.Sprintf(format, a...)}) }
 
@@ -173,9 +221,9 @@ func check(c *cluster) []finding {
 		users = append(users, user{a.Namespace, a.Name, a.Spec.ProviderClassName, "AgentApp " + a.Namespace + "/" + a.Name})
 	}
 	for _, r := range c.runs {
-		// A run already dispatched keeps the settings it started with; only one
-		// still to be admitted meets the new policy.
-		if p := r.Status.Phase; p == "" || p == aeiv1.PhasePending {
+		// The controller skips only finished runs: a Running one is admitted again
+		// by a replacement controller, under the new policy, and can be failed by it.
+		if p := r.Status.Phase; p != aeiv1.PhaseSucceeded && p != aeiv1.PhaseFailed {
 			users = append(users, user{r.Namespace, "", r.Spec.ProviderClassName, "AgentRun " + r.Namespace + "/" + r.Name})
 		}
 	}
@@ -203,12 +251,13 @@ func check(c *cluster) []finding {
 		}
 		spec := aei.RunSpec{App: u.app, AppNamespace: u.namespace}
 		if err := classpolicy.Admit(class, launcher, u.namespace, u.app, spec); err != nil {
-			add(block, "%s would be refused by class %q: %s. %s", u.what, class.Name, detail(err), fix(class, u, err))
+			add(block, "%s would be refused by class %q: %s. %s", u.what, class.Name, detail(err), fix(class, u, err, o))
 		}
-		if p, ok := launcher.(aei.Placer); ok {
-			checkLegacyNamespace(c, class, u, p.Placement(spec), legacySeen, add)
+		if p, ok := launcher.(aei.Placer); ok && u.app != "" {
+			checkLegacyAppNamespace(c, class, u, p.Placement(spec), legacySeen, add)
 		}
 	}
+	checkLegacyPool(c, add)
 
 	names := make([]string, 0, len(c.classes))
 	for n := range c.classes {
@@ -255,42 +304,84 @@ func detail(err error) string {
 	return err.Error()
 }
 
-func fix(class *aeiv1.AgentProviderClass, u user, err error) string {
+// fix says how to resolve a refusal on the checked cluster. A class reference is
+// the tenant's choice, not the administrator's, so a grant is offered only for an
+// app or namespace that is meant to use the class; the alternative is to correct
+// or remove the reference.
+func fix(class *aeiv1.AgentProviderClass, u user, err error, o options) string {
 	switch {
 	case errors.Is(err, classpolicy.ErrClassNotPermitted):
-		cmd := fmt.Sprintf("make allow-tenant CLASS=%s TENANT_NS=%s", class.Name, u.namespace)
+		cmd := fmt.Sprintf("make allow-tenant %s CLASS=%s TENANT_NS=%s", o.makeArgs(), class.Name, u.namespace)
+		who := "namespace " + u.namespace + "'s AgentRuns are"
 		if u.app != "" {
 			cmd += " TENANT_APP=" + u.app
+			who = u.namespace + "/" + u.app + " is"
 		}
-		return "Fix: " + cmd
+		return fmt.Sprintf("If %s meant to use this class: %s. If not, correct or remove its providerClassName instead of granting it.", who, cmd)
 	case errors.Is(err, classpolicy.ErrPlacementNotPermitted):
-		return fmt.Sprintf("Fix: move the class's placement, or allow it in spec.placement (kubectl edit agentproviderclass %s).", class.Name)
+		return fmt.Sprintf("Move the class's placement, or allow it in spec.placement (%s edit agentproviderclass %s).", o.kubectl(), class.Name)
 	}
 	return ""
 }
 
-// checkLegacyNamespace warns when an older AEI's runtime namespace for this use
+// checkLegacyAppNamespace warns when an older AEI's runtime namespace for this app
 // exists: the new controller does not reuse it (it carries no owner), so policies,
 // ServiceAccounts or secrets added to it must be recreated in the new one first.
-func checkLegacyNamespace(c *cluster, class *aeiv1.AgentProviderClass, u user, p aei.Placement, seen map[string]bool, add func(string, string, ...any)) {
+func checkLegacyAppNamespace(c *cluster, class *aeiv1.AgentProviderClass, u user, p aei.Placement, seen map[string]bool, add func(string, string, ...any)) {
 	param := class.Spec.Parameters["namespace"]
 	if !strings.Contains(param, "{app}") || !p.Known {
 		return
 	}
-	old := legacyPool
-	if u.app != "" {
-		old = legacySanitize(strings.ReplaceAll(param, "{app}", legacySanitize(u.app)))
-	}
-	ns := c.namespaces[old]
-	if ns == nil || ns.Labels[runtimeOwnerLabel] != "" || old == p.Namespace || seen[old+"\x00"+p.Namespace] {
+	old := legacySanitize(strings.ReplaceAll(param, "{app}", legacySanitize(u.app)))
+	if !unowned(c, old) || old == p.Namespace || seen[old+"\x00"+p.Namespace] {
 		return
 	}
 	seen[old+"\x00"+p.Namespace] = true
-	who := u.what
-	if u.app == "" {
-		who = "app-less AgentRuns"
+	add(warn, "%s will run in namespace %q, not the old %q. Recreate anything you added to the old one (egress policies, ServiceAccounts, secrets) in the new one before upgrading: README, \"Upgrading from an AEI that named these <app>-runtime\".", u.what, p.Namespace, old)
+}
+
+// checkLegacyPool warns about an older AEI's shared pool whether or not any run
+// is waiting: the next declarative run on a per-app class lands in the new pool,
+// without what an operator installed in the old one.
+func checkLegacyPool(c *cluster, add func(string, string, ...any)) {
+	if !unowned(c, legacyPool) {
+		return
 	}
-	add(warn, "%s will run in namespace %q, not the old %q. Recreate anything you added to the old one (egress policies, ServiceAccounts, secrets) in the new one before upgrading: README, \"Upgrading from an AEI that named these <app>-runtime\".", who, p.Namespace, old)
+	var classes []string
+	newPool := ""
+	for name, class := range c.classes {
+		if !strings.Contains(class.Spec.Parameters["namespace"], "{app}") {
+			continue
+		}
+		launcher, _ := placer(class)
+		p, ok := launcher.(aei.Placer)
+		if !ok {
+			continue
+		}
+		if pl := p.Placement(aei.RunSpec{}); pl.Known && pl.Namespace != legacyPool {
+			classes = append(classes, name)
+			newPool = pl.Namespace
+		}
+	}
+	if len(classes) == 0 {
+		return
+	}
+	sort.Strings(classes)
+	add(warn, "app-less AgentRuns on class %s will run in namespace %q, not the old %q. Recreate anything you added to the old one (egress policies, ServiceAccounts, secrets) in the new one before upgrading: README, \"Upgrading from an AEI that named these <app>-runtime\".",
+		strings.Join(quoted(classes), ", "), newPool, legacyPool)
+}
+
+func unowned(c *cluster, name string) bool {
+	ns := c.namespaces[name]
+	return ns != nil && ns.Labels[runtimeOwnerLabel] == ""
+}
+
+func quoted(ss []string) []string {
+	out := make([]string, len(ss))
+	for i, s := range ss {
+		out[i] = fmt.Sprintf("%q", s)
+	}
+	return out
 }
 
 var nonDNS = regexp.MustCompile(`[^a-z0-9-]+`)

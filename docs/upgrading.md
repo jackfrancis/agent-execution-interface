@@ -15,13 +15,16 @@ done.
 make preflight KUBECONFIG=<file>
 ```
 
-`preflight` reads the cluster's provider classes, AgentApps, pending AgentRuns and
-namespaces, and applies the new controller's class checks to each app and run. It
-changes nothing. Every `BLOCK` line is something in use that the new controller
-would refuse, with the command or edit that fixes it. Re-run it after each fix,
-until it reports nothing refused. `make deploy` and `make dev-up` run the same check
-first and stop before changing the cluster while any `BLOCK` remains
-(`PREFLIGHT=skip` overrides that, and those uses are then refused).
+`preflight` reads the cluster's provider classes, AgentApps, AgentRuns and
+namespaces, and applies the new controller's class checks to each app and each
+unfinished run. A Running AgentRun counts: the new controller admits it again, and
+can fail it. It changes nothing. Every `BLOCK` line is something in use that the new
+controller would refuse, with how to resolve it on the cluster you checked. Re-run
+it after each fix, until it reports nothing refused. It needs `get` on CRDs and
+`list` on all four kinds cluster-wide, and it fails, rather than passing, when any
+read is incomplete. `make deploy` and `make dev-up` run the same check first and stop
+before changing the cluster while any `BLOCK` remains, or the cluster cannot be
+read (`PREFLIGHT=skip` overrides that, and those uses are then refused).
 
 ## 2. Say who may use each class, and where it may place runs
 
@@ -34,14 +37,19 @@ ignores the new fields:
 make install KUBECONFIG=<file>
 ```
 
-Then, for each app the preflight names (`allow-tenant` stops with an error if the
-cluster's CRD still drops the field):
+Then decide each app and namespace the preflight names. A class reference is the
+tenant's choice, not yours: an app may name a class by mistake, or one it was meant
+to be denied, and granting it makes that access permanent. So first confirm that
+it is meant to use the class. If it is, grant it (`allow-tenant` stops with an error
+if the cluster's CRD still drops the field):
 
 ```sh
 make allow-tenant KUBECONFIG=<file> CLASS=<class> TENANT_NS=<namespace> TENANT_APP=<app>
 ```
 
-Leave `TENANT_APP` out for a namespace's declarative AgentRuns. Then fix the
+Leave `TENANT_APP` out for a namespace's declarative AgentRuns. If it is not meant
+to use the class, have its owner correct or remove the `providerClassName` instead,
+and leave the class as it is. Then fix the
 placements the preflight reports, in each class's `spec.placement`:
 
 - a class that names a `serviceAccount` parameter lists it in
@@ -77,6 +85,17 @@ actor migration", which pause dispatch to the class across the upgrade. A durabl
 app image must now be pinned to a `sha256` or `sha512` digest: the controller
 verifies the registry's manifest, index and config against it, and refuses a tag.
 
+Stage each durable app's rebuilt runtime (step 7) inside this pause, BEFORE
+upgrading the controller, not after. The new controller warms an app's actor as
+soon as it starts, even with dispatch paused, and an actor's template is
+immutable: an actor warmed from the old digest cannot simply be moved to the new
+one afterwards. So, while dispatch is paused, rebuild the runtime on the new SDK,
+and point each durable AgentApp at the new digest together with a new, versioned
+actor (`{app}-v2`, say), as [hello-world.md](hello-world.md), "Changing an app
+image digest", describes. The old controller may warm that actor too, under its old
+naming; retire whatever it leaves once the upgrade is done. Resume dispatch only
+after step 8 shows both the new controller and the new runtime working.
+
 ## 5. Check run requirements
 
 An AgentRun whose `requirements.runtimeLifecycle` or
@@ -100,7 +119,9 @@ runs already going keep the settings they started with.
 ## 7. Then rebuild the apps' runtimes
 
 Rebuild each app's runtime image on the new `aeiruntime` SDK and redeploy it AFTER
-the controller. The new runtime caches a session's working set only under the
+the controller, for apps on pod-shaped classes (k8s-job, agent-sandbox), whose every
+run starts from the image the app names then. Durable apps were staged in step 4.
+The new runtime caches a session's working set only under the
 owner the controller attests, which an older controller does not send (it then
 just rebuilds each turn); an older runtime under the new controller still keys its
 cache by session alone.

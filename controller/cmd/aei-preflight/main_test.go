@@ -17,13 +17,22 @@ const (
 	isolatedNoTenants = `{"kind":"AgentProviderClass","metadata":{"name":"isolated"},"spec":{"provider":"agent-sandbox","parameters":{"namespace":"{app}-runtime"}}}`
 	isolatedGofer     = `{"kind":"AgentProviderClass","metadata":{"name":"isolated"},"spec":{"provider":"agent-sandbox","parameters":{"namespace":"{app}-runtime"},"tenants":[{"namespace":"gofer","app":"gofer"}]}}`
 	goferApp          = `{"kind":"AgentApp","metadata":{"namespace":"gofer","name":"gofer"},"spec":{"providerClassName":"isolated"}}`
+	k8sJobClass       = `{"kind":"AgentProviderClass","metadata":{"name":"k8s-job"},"spec":{"provider":"k8s-job","parameters":{"namespace":"aei-jobs"}}}`
 )
+
+// prod is how `make preflight KUBECONFIG=...` describes the checked cluster.
+var prod = options{managerNS: "aei-system", kubeconfig: "/home/me/.kube/prod"}
+
+func preflightOn(t *testing.T, o options, input string) (string, int) {
+	t.Helper()
+	var out bytes.Buffer
+	code := run(strings.NewReader(input), &out, o)
+	return out.String(), code
+}
 
 func preflight(t *testing.T, input string) (string, int) {
 	t.Helper()
-	var out bytes.Buffer
-	code := run(strings.NewReader(input), &out, "aei-system")
-	return out.String(), code
+	return preflightOn(t, prod, input)
 }
 
 func TestAppWithoutTenantIsBlocked(t *testing.T) {
@@ -31,9 +40,42 @@ func TestAppWithoutTenantIsBlocked(t *testing.T) {
 	if code != 1 {
 		t.Fatalf("exit = %d, want 1\n%s", code, out)
 	}
-	if !strings.Contains(out, "BLOCK AgentApp gofer/gofer would be refused by class \"isolated\"") ||
-		!strings.Contains(out, "make allow-tenant CLASS=isolated TENANT_NS=gofer TENANT_APP=gofer") {
-		t.Errorf("missing the refusal or its fix:\n%s", out)
+	for _, want := range []string{
+		`BLOCK AgentApp gofer/gofer would be refused by class "isolated"`,
+		"If gofer/gofer is meant to use this class: make allow-tenant KUBECONFIG=/home/me/.kube/prod CLASS=isolated TENANT_NS=gofer TENANT_APP=gofer.",
+		"If not, correct or remove its providerClassName instead of granting it.",
+	} {
+		if !strings.Contains(out, want) {
+			t.Errorf("missing %q:\n%s", want, out)
+		}
+	}
+}
+
+// TestFixesTargetTheCheckedCluster: a fix copied from the output acts on the
+// cluster that was checked, never on make's or kubectl's default.
+func TestFixesTargetTheCheckedCluster(t *testing.T) {
+	sa := `{"kind":"AgentProviderClass","metadata":{"name":"isolated"},"spec":{"provider":"agent-sandbox","parameters":{"namespace":"{app}-runtime","serviceAccount":"runner"},"tenants":[{"namespace":"gofer","app":"gofer"}]}}`
+	for _, tc := range []struct {
+		o          options
+		make, kctl string
+	}{
+		{options{kubeconfig: "/k/prod config", context: "admin"},
+			"make allow-tenant KUBECONFIG='/k/prod config' KUBE_CONTEXT=admin CLASS=isolated",
+			"kubectl --kubeconfig '/k/prod config' --context admin edit agentproviderclass isolated"},
+		{options{kindCluster: "gofer"},
+			"make allow-tenant KIND_CLUSTER=gofer CLASS=isolated",
+			"kubectl --context kind-gofer edit agentproviderclass isolated"},
+		{options{},
+			"make allow-tenant KUBECONFIG=<the checked cluster's kubeconfig> CLASS=isolated",
+			"kubectl --kubeconfig <the checked cluster's kubeconfig> edit agentproviderclass isolated"},
+	} {
+		tc.o.managerNS = "aei-system"
+		if out, _ := preflightOn(t, tc.o, list(isolatedNoTenants, goferApp)); !strings.Contains(out, tc.make) {
+			t.Errorf("%+v: missing %q:\n%s", tc.o, tc.make, out)
+		}
+		if out, _ := preflightOn(t, tc.o, list(sa, goferApp)); !strings.Contains(out, tc.kctl) {
+			t.Errorf("%+v: missing %q:\n%s", tc.o, tc.kctl, out)
+		}
 	}
 }
 
@@ -87,17 +129,21 @@ func TestSubstrateNeedsAllowUnverified(t *testing.T) {
 	}
 }
 
-func TestOnlyPendingRunsAreChecked(t *testing.T) {
-	class := `{"kind":"AgentProviderClass","metadata":{"name":"k8s-job"},"spec":{"provider":"k8s-job","parameters":{"namespace":"aei-jobs"}}}`
-	done := `{"kind":"AgentRun","metadata":{"namespace":"default","name":"old"},"spec":{"providerClassName":"k8s-job"},"status":{"phase":"Succeeded"}}`
-	running := `{"kind":"AgentRun","metadata":{"namespace":"default","name":"busy"},"spec":{"providerClassName":"k8s-job"},"status":{"phase":"Running"}}`
-	if out, code := preflight(t, list(class, done, running)); code != 0 {
-		t.Fatalf("finished and running runs: exit = %d, want 0\n%s", code, out)
+// TestUnfinishedRunsAreChecked: a replacement controller admits every run that is
+// not Succeeded or Failed again, Running ones included.
+func TestUnfinishedRunsAreChecked(t *testing.T) {
+	for _, phase := range []string{"Succeeded", "Failed"} {
+		done := `{"kind":"AgentRun","metadata":{"namespace":"default","name":"old"},"spec":{"providerClassName":"k8s-job"},"status":{"phase":"` + phase + `"}}`
+		if out, code := preflight(t, list(k8sJobClass, done)); code != 0 {
+			t.Fatalf("%s run: exit = %d, want 0\n%s", phase, code, out)
+		}
 	}
-	pending := `{"kind":"AgentRun","metadata":{"namespace":"default","name":"next"},"spec":{"providerClassName":"k8s-job"}}`
-	out, code := preflight(t, list(class, pending))
-	if code != 1 || !strings.Contains(out, "make allow-tenant CLASS=k8s-job TENANT_NS=default\n") {
-		t.Fatalf("pending run: exit = %d, want 1 with a namespace-only grant\n%s", code, out)
+	for _, status := range []string{``, `,"status":{"phase":"Pending"}`, `,"status":{"phase":"Running"}`} {
+		r := `{"kind":"AgentRun","metadata":{"namespace":"default","name":"next"},"spec":{"providerClassName":"k8s-job"}` + status + `}`
+		out, code := preflight(t, list(k8sJobClass, r))
+		if code != 1 || !strings.Contains(out, "If namespace default's AgentRuns are meant to use this class: make allow-tenant KUBECONFIG=/home/me/.kube/prod CLASS=k8s-job TENANT_NS=default.") {
+			t.Fatalf("status %q: exit = %d, want 1 with a namespace-only grant\n%s", status, code, out)
+		}
 	}
 }
 
@@ -122,6 +168,25 @@ func TestLegacyRuntimeNamespaceWarns(t *testing.T) {
 	owned := `{"kind":"Namespace","metadata":{"name":"gofer-runtime","labels":{"agents.x-k8s.io/runtime-owner":"app"}}}`
 	if out, _ := preflight(t, list(isolatedGofer, goferApp, owned)); strings.Contains(out, "WARN") {
 		t.Errorf("owned namespace flagged:\n%s", out)
+	}
+}
+
+// TestLegacyPoolWarnsWhenDrained: the old shared pool is reported even when no
+// run is waiting, since the next declarative run lands in the new pool.
+func TestLegacyPoolWarnsWhenDrained(t *testing.T) {
+	pool := `{"kind":"Namespace","metadata":{"name":"aei-runtime"}}`
+	done := `{"kind":"AgentRun","metadata":{"namespace":"default","name":"old"},"spec":{"providerClassName":"isolated"},"status":{"phase":"Succeeded"}}`
+	out, code := preflight(t, list(isolatedGofer, pool, done))
+	if code != 0 || !strings.Contains(out, `WARN  app-less AgentRuns on class "isolated" will run in namespace "aei-runtime-pool", not the old "aei-runtime"`) {
+		t.Fatalf("exit = %d, want 0 with the pool warning\n%s", code, out)
+	}
+	// Not for a class without per-app placement, nor for a pool the new AEI owns.
+	if out, _ := preflight(t, list(k8sJobClass, pool)); strings.Contains(out, "WARN") {
+		t.Errorf("literal-namespace class flagged:\n%s", out)
+	}
+	owned := `{"kind":"Namespace","metadata":{"name":"aei-runtime","labels":{"agents.x-k8s.io/runtime-owner":"pool"}}}`
+	if out, _ := preflight(t, list(isolatedGofer, owned)); strings.Contains(out, "WARN") {
+		t.Errorf("owned pool flagged:\n%s", out)
 	}
 }
 

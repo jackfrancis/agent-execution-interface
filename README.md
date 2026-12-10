@@ -89,10 +89,11 @@ make public-key KUBECONFIG=/path/to/kubeconfig
   for a new class only), so the administrator's policy is kept. See
   [docs/dispatch-plane.md](docs/dispatch-plane.md#class-use-and-placement).
 - Upgrading a running install: follow [docs/upgrading.md](docs/upgrading.md).
-  `make preflight KUBECONFIG=<file>` lists every app and pending run the new
+  `make preflight KUBECONFIG=<file>` lists every app and unfinished run the new
   controller's class policy would refuse, with the fix for each. `make deploy` and
   `make dev-up` run it first and stop before changing the cluster while anything
-  would be refused (`PREFLIGHT=skip` overrides that).
+  would be refused, or while it cannot read the cluster in full (`PREFLIGHT=skip`
+  overrides that).
 - `make test` runs every Go module's tests, the controller's envtest suite, the
   generated-code check and the AKS script tests. It finds the envtest binaries for
   `ENVTEST_K8S_VERSION` (default 1.37.0) itself, or takes `KUBEBUILDER_ASSETS`.
