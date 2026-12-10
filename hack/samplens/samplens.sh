@@ -134,11 +134,21 @@ delete)
 		exit 1
 	fi
 	# A deleted namespace is Terminating until Kubernetes has removed its
-	# contents. Wait until the namespace seen above (by UID) is gone.
+	# contents. Wait until a successful read shows the namespace seen above (by
+	# UID) is gone; a failed read proves nothing, so it is retried.
 	deadline=$((SECONDS + ${SAMPLENS_WAIT_SECONDS:-300}))
-	while [ "$($KUBECTL get namespace --ignore-not-found -o "jsonpath={.metadata.uid}" -- "$ns")" = "$uid" ]; do
+	errf=$(mktemp)
+	trap 'rm -f "$errf"' EXIT
+	while :; do
+		# Only stdout is the UID: a warning on stderr must not read as "gone".
+		if now=$($KUBECTL get namespace --ignore-not-found -o "jsonpath={.metadata.uid}" -- "$ns" 2>"$errf"); then
+			[ "$now" = "$uid" ] || break
+			why="it is still terminating"
+		else
+			why="it could not be read: $(cat "$errf")"
+		fi
 		if [ "$SECONDS" -ge "$deadline" ]; then
-			die "namespace '$ns' is still terminating after ${SAMPLENS_WAIT_SECONDS:-300}s; check it with: kubectl get namespace $ns -o yaml"
+			die "namespace '$ns' was not confirmed gone after ${SAMPLENS_WAIT_SECONDS:-300}s ($why); check it with: kubectl get namespace $ns -o yaml"
 		fi
 		sleep "${SAMPLENS_POLL_SECONDS:-2}"
 	done

@@ -17,7 +17,8 @@ import (
 // restricted enforcement), "ours-unenforced" (owner label only), "admin"
 // (exists, unlabeled) or "terminating" (ours, being deleted, with "polls" UID
 // reads left before it is gone). "conflict" makes a conditional delete fail its
-// precondition; "deletebody" saves the delete's body.
+// precondition; "deletebody" saves the delete's body. "readfail" makes that many
+// UID reads fail; every UID read also warns on stderr.
 const fakeKubectl = `#!/usr/bin/env bash
 d=$FAKE_DIR
 state=$(cat "$d/state")
@@ -37,6 +38,11 @@ case "$*" in
     case $state in ours) printf aei-samples/restricted/Active;; ours-unenforced) printf aei-samples//Active;; admin) printf //Active;;
       terminating) printf aei-samples/restricted/Terminating;; esac; exit 0;;
   "get namespace --ignore-not-found -o jsonpath={.metadata.uid} -- aei-jobs")
+    echo "Warning: a deprecation notice on stderr" >&2
+    if [ -f "$d/readfail" ]; then
+      n=$(cat "$d/readfail"); if [ "$n" -gt 0 ]; then echo $((n-1)) > "$d/readfail"
+        echo 'Error from server (ServiceUnavailable): the server is currently unable to handle the request' >&2; exit 1; fi
+    fi
     if [ "$state" = terminating ]; then
       n=$(cat "$d/polls" 2>/dev/null || echo 0)
       if [ "$n" -gt 0 ]; then echo $((n-1)) > "$d/polls"; printf uid-1; else echo absent > "$d/state"; fi
@@ -268,7 +274,7 @@ func TestDeleteFailsIfStillTerminating(t *testing.T) {
 	r := samplensWith(t, "ours", good(), []string{"SAMPLENS_POLL_SECONDS=0", "SAMPLENS_WAIT_SECONDS=0"}, func(dir string) {
 		_ = os.WriteFile(filepath.Join(dir, "polls"), []byte("1000"), 0o644)
 	}, "delete", "ns.yaml")
-	if r.err == nil || strings.Contains(r.out, "deleted\"") || !strings.Contains(r.out, "still terminating") {
+	if r.err == nil || strings.Contains(r.out, `"aei-jobs" deleted`) || !strings.Contains(r.out, "still terminating") {
 		t.Fatalf("err=%v\n%s", r.err, r.out)
 	}
 }
@@ -279,5 +285,24 @@ func TestEnsureRefusesTerminatingNamespace(t *testing.T) {
 	r := samplens(t, "terminating", ensure...)
 	if r.err == nil || policiesApplied(r) || !strings.Contains(r.out, "being deleted") {
 		t.Fatalf("err=%v policies=%v\n%s", r.err, policiesApplied(r), r.out)
+	}
+}
+
+// TestDeleteRetriesFailedReads: a UID read that fails proves nothing, so delete
+// retries it, and reports the namespace deleted only once a successful read shows
+// it gone. One that never succeeds is a failure, not a deletion.
+func TestDeleteRetriesFailedReads(t *testing.T) {
+	r := samplensWith(t, "ours", good(), []string{"SAMPLENS_POLL_SECONDS=0"}, func(dir string) {
+		_ = os.WriteFile(filepath.Join(dir, "readfail"), []byte("2"), 0o644)
+		_ = os.WriteFile(filepath.Join(dir, "polls"), []byte("1"), 0o644)
+	}, "delete", "ns.yaml")
+	if r.err != nil || r.state != "absent" || !strings.Contains(r.out, "deleted") {
+		t.Fatalf("transient read errors: err=%v state=%s\n%s", r.err, r.state, r.out)
+	}
+	r = samplensWith(t, "ours", good(), []string{"SAMPLENS_POLL_SECONDS=0", "SAMPLENS_WAIT_SECONDS=0"}, func(dir string) {
+		_ = os.WriteFile(filepath.Join(dir, "readfail"), []byte("1000"), 0o644)
+	}, "delete", "ns.yaml")
+	if r.err == nil || strings.Contains(r.out, `"aei-jobs" deleted`) || !strings.Contains(r.out, "could not be read") {
+		t.Fatalf("persistent read errors: err=%v state=%s\n%s", r.err, r.state, r.out)
 	}
 }

@@ -442,7 +442,9 @@ k8s-job-smoke: smoke ## alias for smoke (the k8s-job round-trip to Succeeded)
 samples-delete: ## remove the sample run + k8s-job class, and the aei-jobs namespace if the samples created it
 	-$(KUBECTL) -n $(SAMPLE_NS) delete agentrun $(SAMPLE_RUN) --ignore-not-found
 	-$(KUBECTL) delete -f $(SAMPLES)/agentproviderclass-k8s-job.yaml --ignore-not-found
-	-@$(SAMPLE_NS_SCRIPT) delete $(SAMPLE_RUNTIME_NS_FILE)
+	@# Not ignored: an absent or administrator-owned namespace already succeeds,
+	@# so a failure here means the cleanup is incomplete.
+	@$(SAMPLE_NS_SCRIPT) delete $(SAMPLE_RUNTIME_NS_FILE)
 
 # allow-tenant lets a namespace (and, with TENANT_APP, one AgentApp in it) use a
 # provider class. A class refuses every run from a namespace/app its spec.tenants
