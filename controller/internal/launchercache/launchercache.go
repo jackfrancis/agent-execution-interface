@@ -23,6 +23,7 @@ import (
 	"reflect"
 	"sync"
 
+	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	"k8s.io/apimachinery/pkg/types"
 	toolscache "k8s.io/client-go/tools/cache"
 	crcache "sigs.k8s.io/controller-runtime/pkg/cache"
@@ -43,6 +44,18 @@ var ErrClassChanged = errors.New("provider class changed during dispatch; nothin
 // finalizer is removed; it is unavailable for new runs from the moment deletion
 // begins.
 var ErrClassTerminating = errors.New("provider class is being deleted")
+
+// ErrNoDefaultClass reports that a run names no provider class and no live class
+// is annotated as the cluster default.
+var ErrNoDefaultClass = errors.New("no providerClassName and no default AgentProviderClass")
+
+// Unavailable reports whether err, from Resolve or ResolveConfirmed, says the class
+// is absent (not found, or no default) or being deleted, as opposed to unreadable
+// (the API server unreachable or overloaded, a canceled context). Only the former
+// is grounds to fail a run for good; the latter is worth retrying.
+func Unavailable(err error) bool {
+	return apierrors.IsNotFound(err) || errors.Is(err, ErrClassTerminating) || errors.Is(err, ErrNoDefaultClass)
+}
 
 // Fingerprint identifies one incarnation of a provider class (its UID) and the
 // exact spec content a launcher was built from (a SHA-256 of the spec).
@@ -108,7 +121,7 @@ func Resolve(ctx context.Context, r client.Reader, name string) (*aeiv1.AgentPro
 			return &list.Items[i], nil
 		}
 	}
-	return nil, errors.New("no providerClassName and no default AgentProviderClass")
+	return nil, ErrNoDefaultClass
 }
 
 // ResolveConfirmed is Resolve from cache, where a failed lookup is confirmed
@@ -172,9 +185,9 @@ func DefaultBuild(class *aeiv1.AgentProviderClass) (aei.Launcher, error) {
 // io.Closer and no other entry holds the same launcher, closes it. A factory may
 // hand the same launcher to several classes; it is closed only once the last
 // class holding it lets go, and while it is being closed no class is given it: a
-// lookup that builds it again waits for Close to return and builds again. A
-// launcher whose value cannot be compared (so sharing cannot be ruled out) is
-// never closed. Runs already dispatched through a retired launcher keep their
+// lookup that builds it again waits for Close to return (or its context to end)
+// and builds again. A launcher whose value cannot be compared, or does not equal
+// itself (so sharing cannot be ruled out), is never closed. Runs already dispatched through a retired launcher keep their
 // reference, so Close must not cut them off: a provider that holds a resource
 // (the agent-substrate provider's ate-api connection) keeps serving the calls in
 // flight and releases it once the last of them finishes. aei.Launcher itself has
@@ -208,8 +221,10 @@ func New(build Builder) *Cache {
 // this class's UID and spec, and the fingerprint the launcher was built from.
 // Pass that fingerprint to Recheck immediately before dispatching, so a class
 // edited or deleted since it was resolved is not used. A build error is returned
-// and nothing is cached, so the next call tries again.
-func (c *Cache) Get(class *aeiv1.AgentProviderClass) (aei.Launcher, Fingerprint, error) {
+// and nothing is cached, so the next call tries again. Get waits only if the
+// builder hands back a launcher that is being closed; it gives up when ctx is
+// done, returning ctx's error.
+func (c *Cache) Get(ctx context.Context, class *aeiv1.AgentProviderClass) (aei.Launcher, Fingerprint, error) {
 	fp, err := Of(class)
 	if err != nil {
 		return nil, Fingerprint{}, err
@@ -221,7 +236,11 @@ func (c *Cache) Get(class *aeiv1.AgentProviderClass) (aei.Launcher, Fingerprint,
 		}
 		// The builder handed back a launcher that is being closed (a singleton
 		// another class just let go): wait for that to finish, then build again.
-		<-closing
+		select {
+		case <-closing:
+		case <-ctx.Done():
+			return nil, Fingerprint{}, context.Cause(ctx)
+		}
 	}
 }
 
@@ -340,7 +359,7 @@ func (c *Cache) finishRetire(ls []aei.Launcher) {
 // retiringLocked returns the channel closed when l has finished closing, or nil
 // if l is not being closed. c.mu must be held.
 func (c *Cache) retiringLocked(l aei.Launcher) <-chan struct{} {
-	if l == nil || !reflect.ValueOf(l).Comparable() {
+	if !keyable(l) {
 		return nil // never retired, so never a key (and indexing could panic)
 	}
 	if done, ok := c.retiring[l]; ok {
@@ -349,12 +368,10 @@ func (c *Cache) retiringLocked(l aei.Launcher) <-chan struct{} {
 	return nil
 }
 
-// unheldLocked returns l if it may be closed: no entry still holds it, and its
-// value is comparable, so that could be checked. Comparability is checked on the
-// value (including what its interface fields hold), not its type, so the
-// comparison can never panic. c.mu must be held.
+// unheldLocked returns l if it may be closed: no entry still holds it, and l is
+// keyable, so that could be checked. c.mu must be held.
 func (c *Cache) unheldLocked(l aei.Launcher) aei.Launcher {
-	if l == nil || !reflect.ValueOf(l).Comparable() {
+	if !keyable(l) {
 		return nil
 	}
 	for _, e := range c.entries {
@@ -363,6 +380,19 @@ func (c *Cache) unheldLocked(l aei.Launcher) aei.Launcher {
 		}
 	}
 	return l
+}
+
+// keyable reports whether l can be compared and used as a map key reliably: its
+// value (including what its interface fields hold, not just its type) is
+// comparable, so == cannot panic, and it equals itself, which a value holding a
+// NaN does not, so a map entry under it could never be found again. The same
+// guard as control's providerKey.
+func keyable(l aei.Launcher) bool {
+	if l == nil {
+		return false
+	}
+	v := reflect.ValueOf(l)
+	return v.Comparable() && v.Equal(v)
 }
 
 // retire closes a launcher that supports it (see Cache).

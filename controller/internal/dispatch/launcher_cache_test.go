@@ -13,6 +13,7 @@ import (
 	"testing"
 	"time"
 
+	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/runtime"
 	"k8s.io/apimachinery/pkg/types"
@@ -525,5 +526,52 @@ func TestDispatchAcceptedRunRechecksClassAtStart(t *testing.T) {
 			t.Fatalf("run phase %q, want Failed", st.Phase)
 		}
 		time.Sleep(10 * time.Millisecond)
+	}
+}
+
+// A request is denied (403 for identity, 422 for isolation) only over a class the
+// API server confirms. When the informer cache still holds a copy that denies an
+// authorized request (a grant already added, an isolation setting already
+// fixed), or the API server cannot be read, the caller gets the retryable 503
+// and nothing starts; once the API server has the same denying class, the denial
+// stands.
+func TestDispatchConfirmsCachedDenial(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		code int
+		edit func(*aeiv1.AgentProviderClass)
+	}{
+		{"identity not granted", http.StatusForbidden, func(c *aeiv1.AgentProviderClass) { c.Spec.IdentityGrants = nil }},
+		{"isolation not offered", http.StatusUnprocessableEntity, func(c *aeiv1.AgentProviderClass) {
+			c.Spec.DefaultIsolationClass, c.Spec.Capabilities = "gvisor", []string{"ISOLATION:kata"}
+		}},
+	} {
+		denying := recordClass("uid-1")
+		tc.edit(denying)
+		for _, api := range []struct {
+			name    string
+			objects []client.Object
+			funcs   interceptor.Funcs
+			code    int
+		}{
+			{"api has the fix", []client.Object{recordClass("uid-1")}, interceptor.Funcs{}, http.StatusServiceUnavailable},
+			{"api unreadable", []client.Object{recordClass("uid-1")}, interceptor.Funcs{
+				Get: func(context.Context, client.WithWatch, client.ObjectKey, client.Object, ...client.GetOption) error {
+					return apierrors.NewServiceUnavailable("overloaded")
+				},
+			}, http.StatusServiceUnavailable},
+			{"api agrees", []client.Object{denying.DeepCopy()}, interceptor.Funcs{}, tc.code},
+		} {
+			t.Run(tc.name+"/"+api.name, func(t *testing.T) {
+				reader := fake.NewClientBuilder().WithScheme(classScheme(t)).WithObjects(api.objects...).
+					WithInterceptorFuncs(api.funcs).Build()
+				srv, c := recordServerAPI(t, interceptor.Funcs{}, reader)
+				editClass(t, c, tc.edit)
+				if code := dispatchOnce(t, srv); code != api.code {
+					t.Fatalf("dispatch = %d, want %d", code, api.code)
+				}
+				noLaunch(t)
+			})
+		}
 	}
 }

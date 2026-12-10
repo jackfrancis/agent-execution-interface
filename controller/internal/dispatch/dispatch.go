@@ -190,6 +190,9 @@ func (h *Handler) dispatch(w http.ResponseWriter, r *http.Request) {
 		Subject: req.Identity.Subject, Scopes: scopes, Audience: app.Spec.Identity.Audience,
 	}
 	if err := identity.Authorize(class, caller.Namespace, req.App, requestedIdentity); err != nil {
+		if h.denialStale(w, r, app.Spec.ProviderClassName, class) {
+			return
+		}
 		if errors.Is(err, identity.ErrMalformedGrant) {
 			ctrl.LoggerFrom(r.Context()).WithName("dispatch").Error(err, "invalid provider class identity grant", "class", class.Name, "namespace", caller.Namespace, "app", req.App)
 			http.Error(w, "identity not authorized", http.StatusForbidden)
@@ -203,11 +206,17 @@ func (h *Handler) dispatch(w http.ResponseWriter, r *http.Request) {
 	// default runtime while its class advertises isolation.
 	isolation := class.ResolveIsolation("")
 	if err := class.CheckIsolation(isolation, ""); err != nil {
+		if h.denialStale(w, r, app.Spec.ProviderClassName, class) {
+			return
+		}
 		http.Error(w, err.Error(), http.StatusUnprocessableEntity)
 		return
 	}
-	launcher, built, err := h.launcherForClass(class)
+	launcher, built, err := h.launcherForClass(r.Context(), class)
 	if err != nil {
+		if timedOut(w, r) {
+			return
+		}
 		http.Error(w, "provider unavailable", http.StatusBadGateway)
 		return
 	}
@@ -343,8 +352,29 @@ func timedOut(w http.ResponseWriter, r *http.Request) bool {
 // built from. Mirrors the reconciler's launcherFor — the two dispatch ingresses
 // share the same providers, just reached from a watch vs a request. The launcher
 // is built from class.Spec.Provider, so runs are attributed to that driver.
-func (h *Handler) launcherForClass(class *aeiv1.AgentProviderClass) (aei.Launcher, launchercache.Fingerprint, error) {
-	return h.launchers.Get(class)
+func (h *Handler) launcherForClass(ctx context.Context, class *aeiv1.AgentProviderClass) (aei.Launcher, launchercache.Fingerprint, error) {
+	return h.launchers.Get(ctx, class)
+}
+
+// denialStale confirms, against the API server, the class a request is about to
+// be denied over (403 for identity, 422 for isolation). The class came from the
+// informer cache, which can briefly hold an obsolete copy (a grant already added,
+// an isolation setting already fixed), and an authorized caller must not be told
+// no over it. If the class has changed, or cannot be read, it answers the
+// documented retryable 503 and returns true; if the API server has the same class,
+// it returns false and the denial stands.
+func (h *Handler) denialStale(w http.ResponseWriter, r *http.Request, name string, class *aeiv1.AgentProviderClass) bool {
+	fp, err := launchercache.Of(class)
+	if err == nil {
+		err = launchercache.Recheck(r.Context(), h.classReader(), name, fp)
+	}
+	if err == nil {
+		return false
+	}
+	if !timedOut(w, r) {
+		http.Error(w, launchercache.ErrClassChanged.Error(), http.StatusServiceUnavailable)
+	}
+	return true
 }
 
 func (h *Handler) resolveClass(ctx context.Context, name string) (*aeiv1.AgentProviderClass, error) {

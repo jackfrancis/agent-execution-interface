@@ -64,7 +64,7 @@ func (r *AgentAppReconciler) Reconcile(ctx context.Context, req ctrl.Request) (c
 		// The class is often applied after the app; retry rather than fail.
 		return ctrl.Result{RequeueAfter: warmRequeue}, nil
 	}
-	launcher, built, err := r.launcherFor(class)
+	launcher, built, err := r.launcherFor(ctx, class)
 	if err != nil {
 		return ctrl.Result{RequeueAfter: warmRequeue}, nil
 	}
@@ -103,8 +103,8 @@ func (r *AgentAppReconciler) resolveClass(ctx context.Context, name string) (*ae
 // launcherFor returns the provider built from this exact class (its UID and spec,
 // so an edited or recreated class gets a new one) and the fingerprint it was
 // built from.
-func (r *AgentAppReconciler) launcherFor(class *aeiv1.AgentProviderClass) (aei.Launcher, launchercache.Fingerprint, error) {
-	return r.launcherCache().Get(class)
+func (r *AgentAppReconciler) launcherFor(ctx context.Context, class *aeiv1.AgentProviderClass) (aei.Launcher, launchercache.Fingerprint, error) {
+	return r.launcherCache().Get(ctx, class)
 }
 
 func (r *AgentAppReconciler) launcherCache() *launchercache.Cache {

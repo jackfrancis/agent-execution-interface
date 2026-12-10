@@ -77,6 +77,11 @@ func (r *AgentRunReconciler) Reconcile(ctx context.Context, req ctrl.Request) (c
 
 	class, err := r.resolveClass(ctx, run.Spec.ProviderClassName)
 	if err != nil {
+		if !launchercache.Unavailable(err) {
+			// The class could not be read (the API server unreachable or
+			// overloaded): retry, rather than fail the run over it.
+			return ctrl.Result{}, err
+		}
 		return ctrl.Result{}, r.fail(ctx, &run, "ClassResolutionFailed", err)
 	}
 	spec := toRunSpec(&run, class)
@@ -92,8 +97,11 @@ func (r *AgentRunReconciler) Reconcile(ctx context.Context, req ctrl.Request) (c
 		}
 		return ctrl.Result{}, r.reject(ctx, &run, class, "IdentityNotAuthorized", err)
 	}
-	launcher, built, err := r.launcherFor(class)
+	launcher, built, err := r.launcherFor(ctx, class)
 	if err != nil {
+		if ctx.Err() != nil {
+			return ctrl.Result{}, err // canceled while waiting on a retiring launcher
+		}
 		return ctrl.Result{}, r.reject(ctx, &run, class, "ProviderBuildFailed", err)
 	}
 	// Resolve the class again, from the API server, before dispatching: one
@@ -159,7 +167,9 @@ func (r *AgentRunReconciler) runAndReport(nn types.NamespacedName, launcher aei.
 
 // resolveClass fetches the named AgentProviderClass, or the cluster default when
 // the name is empty. A class being deleted is unavailable. A lookup the cache
-// fails is confirmed against the API server before the run is failed for it.
+// fails is confirmed against the API server before the run is failed for it, and
+// the run is failed only if that says the class is absent or being deleted
+// (launchercache.Unavailable).
 func (r *AgentRunReconciler) resolveClass(ctx context.Context, name string) (*aeiv1.AgentProviderClass, error) {
 	c, err := launchercache.ResolveConfirmed(ctx, r.Client, r.APIReader, name)
 	if err != nil && name != "" {
@@ -179,8 +189,8 @@ func (r *AgentRunReconciler) classReader() client.Reader {
 // launcherFor returns the provider built from this exact class (its UID and spec,
 // so an edited or recreated class gets a new one) and the fingerprint it was
 // built from.
-func (r *AgentRunReconciler) launcherFor(class *aeiv1.AgentProviderClass) (aei.Launcher, launchercache.Fingerprint, error) {
-	return r.launcherCache().Get(class)
+func (r *AgentRunReconciler) launcherFor(ctx context.Context, class *aeiv1.AgentProviderClass) (aei.Launcher, launchercache.Fingerprint, error) {
+	return r.launcherCache().Get(ctx, class)
 }
 
 func (r *AgentRunReconciler) launcherCache() *launchercache.Cache {

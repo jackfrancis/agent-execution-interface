@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"maps"
+	"math"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -57,7 +58,7 @@ func baseClass() *aeiv1.AgentProviderClass {
 func TestUnchangedClassReusesLauncher(t *testing.T) {
 	var builds atomic.Int64
 	c := New(recordingBuilder(&builds))
-	first, fp1, err := c.Get(baseClass())
+	first, fp1, err := c.Get(context.Background(), baseClass())
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -66,7 +67,7 @@ func TestUnchangedClassReusesLauncher(t *testing.T) {
 	again := baseClass()
 	again.ResourceVersion = "42"
 	again.Annotations = map[string]string{aeiv1.IsDefaultClassAnnotation: "true"}
-	second, fp2, err := c.Get(again)
+	second, fp2, err := c.Get(context.Background(), again)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -97,7 +98,7 @@ func TestChangedClassGetsNewLauncher(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			var builds atomic.Int64
 			c := New(recordingBuilder(&builds))
-			old, oldFP, err := c.Get(baseClass())
+			old, oldFP, err := c.Get(context.Background(), baseClass())
 			if err != nil {
 				t.Fatal(err)
 			}
@@ -106,7 +107,7 @@ func TestChangedClassGetsNewLauncher(t *testing.T) {
 			if oldFP.Matches(edited) {
 				t.Fatal("fingerprint of the old class matches the edited class")
 			}
-			got, fp, err := c.Get(edited)
+			got, fp, err := c.Get(context.Background(), edited)
 			if err != nil {
 				t.Fatal(err)
 			}
@@ -118,11 +119,11 @@ func TestChangedClassGetsNewLauncher(t *testing.T) {
 				t.Fatalf("launcher built from %s %v, want %s %v", bl.provider, bl.params, edited.Spec.Provider, edited.Spec.Parameters)
 			}
 			// The new launcher is reused while the class stays as edited.
-			if again, _, _ := c.Get(edited); again != got || builds.Load() != 2 {
+			if again, _, _ := c.Get(context.Background(), edited); again != got || builds.Load() != 2 {
 				t.Fatal("edited class did not reuse its own launcher")
 			}
 			// Reverting is another change: the superseded launcher is gone for good.
-			if back, _, _ := c.Get(baseClass()); back == old {
+			if back, _, _ := c.Get(context.Background(), baseClass()); back == old {
 				t.Fatal("superseded launcher was handed out again")
 			}
 		})
@@ -140,18 +141,18 @@ func TestBuildErrorIsNotCachedAndDropsStale(t *testing.T) {
 		}
 		return ok(cl)
 	})
-	old, _, err := c.Get(baseClass())
+	old, _, err := c.Get(context.Background(), baseClass())
 	if err != nil {
 		t.Fatal(err)
 	}
 	failing = true
 	edited := baseClass()
 	edited.Spec.Parameters["endpoint"] = "::bad"
-	if _, _, err := c.Get(edited); !errors.Is(err, fail) {
+	if _, _, err := c.Get(context.Background(), edited); !errors.Is(err, fail) {
 		t.Fatalf("Get(edited) = %v, want the build error", err)
 	}
 	failing = false
-	if got, _, _ := c.Get(baseClass()); got == old {
+	if got, _, _ := c.Get(context.Background(), baseClass()); got == old {
 		t.Fatal("a failed rebuild left the superseded launcher in the cache")
 	}
 }
@@ -182,7 +183,7 @@ func TestConcurrentGetDuringEdits(t *testing.T) {
 			for i := range 200 {
 				cl := baseClass()
 				cl.Spec.Parameters["namespace"] = fmt.Sprintf("ns-%d", (g+i)%3)
-				l, fp, err := c.Get(cl)
+				l, fp, err := c.Get(context.Background(), cl)
 				if err != nil {
 					t.Error(err)
 					return
@@ -298,10 +299,10 @@ func TestSupersededLauncherIsRetired(t *testing.T) {
 		built = append(built, l)
 		return l, nil
 	})
-	if _, _, err := c.Get(baseClass()); err != nil {
+	if _, _, err := c.Get(context.Background(), baseClass()); err != nil {
 		t.Fatal(err)
 	}
-	if _, _, err := c.Get(baseClass()); err != nil { // unchanged: reused, not retired
+	if _, _, err := c.Get(context.Background(), baseClass()); err != nil { // unchanged: reused, not retired
 		t.Fatal(err)
 	}
 	if built[0].closed.Load() != 0 {
@@ -309,7 +310,7 @@ func TestSupersededLauncherIsRetired(t *testing.T) {
 	}
 	edited := baseClass()
 	edited.Spec.Parameters["endpoint"] = "https://new.router"
-	if _, _, err := c.Get(edited); err != nil {
+	if _, _, err := c.Get(context.Background(), edited); err != nil {
 		t.Fatal(err)
 	}
 	if built[0].closed.Load() != 1 || built[1].closed.Load() != 0 {
@@ -322,12 +323,12 @@ func TestSupersededLauncherIsRetired(t *testing.T) {
 func TestSameLauncherIsNotRetired(t *testing.T) {
 	shared := &closingLauncher{}
 	c := New(func(*aeiv1.AgentProviderClass) (aei.Launcher, error) { return shared, nil })
-	if _, _, err := c.Get(baseClass()); err != nil {
+	if _, _, err := c.Get(context.Background(), baseClass()); err != nil {
 		t.Fatal(err)
 	}
 	edited := baseClass()
 	edited.Spec.Provider = "agent-sandbox"
-	if _, _, err := c.Get(edited); err != nil {
+	if _, _, err := c.Get(context.Background(), edited); err != nil {
 		t.Fatal(err)
 	}
 	if shared.closed.Load() != 0 {
@@ -349,19 +350,19 @@ func TestSharedLauncherClosedOnlyAfterLastHolder(t *testing.T) {
 	a, b := baseClass(), baseClass()
 	b.Name, b.UID = "other", "uid-other"
 	for _, cl := range []*aeiv1.AgentProviderClass{a, b} {
-		if _, _, err := c.Get(cl); err != nil {
+		if _, _, err := c.Get(context.Background(), cl); err != nil {
 			t.Fatal(err)
 		}
 	}
 	a.Spec.Provider = "agent-sandbox"
-	if _, _, err := c.Get(a); err != nil {
+	if _, _, err := c.Get(context.Background(), a); err != nil {
 		t.Fatal(err)
 	}
 	if shared.closed.Load() != 0 {
 		t.Fatal("closed a launcher another class still holds")
 	}
 	b.Spec.Provider = "agent-sandbox"
-	if _, _, err := c.Get(b); err != nil {
+	if _, _, err := c.Get(context.Background(), b); err != nil {
 		t.Fatal(err)
 	}
 	if shared.closed.Load() != 1 {
@@ -387,12 +388,12 @@ func (sliceHolder) Close() error { sliceHolderCloses.Add(1); return nil }
 func TestUncomparableLauncherValue(t *testing.T) {
 	sliceHolderCloses.Store(0)
 	c := New(func(*aeiv1.AgentProviderClass) (aei.Launcher, error) { return sliceHolder{v: []int{1}}, nil })
-	if _, _, err := c.Get(baseClass()); err != nil {
+	if _, _, err := c.Get(context.Background(), baseClass()); err != nil {
 		t.Fatal(err)
 	}
 	edited := baseClass()
 	edited.Spec.Parameters["endpoint"] = "https://new.router"
-	if _, _, err := c.Get(edited); err != nil {
+	if _, _, err := c.Get(context.Background(), edited); err != nil {
 		t.Fatal(err)
 	}
 	c.Evict(edited.UID)
@@ -411,12 +412,12 @@ func TestEvictByUID(t *testing.T) {
 		return l, nil
 	})
 	old := baseClass()
-	if _, _, err := c.Get(old); err != nil {
+	if _, _, err := c.Get(context.Background(), old); err != nil {
 		t.Fatal(err)
 	}
 	recreated := baseClass()
 	recreated.UID = "uid-2"
-	if _, _, err := c.Get(recreated); err != nil {
+	if _, _, err := c.Get(context.Background(), recreated); err != nil {
 		t.Fatal(err)
 	}
 	c.Evict(old.UID) // a late deletion event for the old incarnation
@@ -451,7 +452,7 @@ func TestEvictOnDeletion(t *testing.T) {
 	deleted, held := baseClass(), baseClass()
 	held.Name, held.UID = "held", "uid-held"
 	for _, cl := range []*aeiv1.AgentProviderClass{deleted, held} {
-		if _, _, err := c.Get(cl); err != nil {
+		if _, _, err := c.Get(context.Background(), cl); err != nil {
 			t.Fatal(err)
 		}
 	}
@@ -488,7 +489,7 @@ func TestEvictOnDeletionRecreateAsUpdate(t *testing.T) {
 		t.Fatal(err)
 	}
 	old := baseClass()
-	if _, _, err := c.Get(old); err != nil {
+	if _, _, err := c.Get(context.Background(), old); err != nil {
 		t.Fatal(err)
 	}
 	recreated := baseClass()
@@ -499,7 +500,7 @@ func TestEvictOnDeletionRecreateAsUpdate(t *testing.T) {
 	}
 
 	// And it never evicts the new incarnation's launcher.
-	if _, _, err := c.Get(recreated); err != nil {
+	if _, _, err := c.Get(context.Background(), recreated); err != nil {
 		t.Fatal(err)
 	}
 	inf.Update(old, recreated) // a repeat of the same transition
@@ -526,7 +527,7 @@ func TestCacheRecheckRetiresRejectedEntry(t *testing.T) {
 	// The delete event is handled first; the lookup still holding the class
 	// inserts its launcher after.
 	c.Evict(baseClass().UID)
-	_, fp, err := c.Get(baseClass())
+	_, fp, err := c.Get(context.Background(), baseClass())
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -544,10 +545,10 @@ func TestCacheRecheckRetiresRejectedEntry(t *testing.T) {
 	}
 
 	// A late failing check for an old spec leaves the current entry alone.
-	_, oldFP, _ := c.Get(baseClass())
+	_, oldFP, _ := c.Get(context.Background(), baseClass())
 	edited := baseClass()
 	edited.Spec.Parameters["endpoint"] = "https://new.router"
-	if _, _, err := c.Get(edited); err != nil {
+	if _, _, err := c.Get(context.Background(), edited); err != nil {
 		t.Fatal(err)
 	}
 	_ = c.Recheck(ctx, gone, "standard", oldFP)
@@ -586,7 +587,7 @@ func TestRetiringLauncherIsNotHandedOut(t *testing.T) {
 			})
 			a, b := baseClass(), baseClass()
 			b.Name, b.UID = "other", "uid-other"
-			if _, _, err := c.Get(a); err != nil {
+			if _, _, err := c.Get(context.Background(), a); err != nil {
 				t.Fatal(err)
 			}
 			retired := make(chan struct{})
@@ -598,13 +599,13 @@ func TestRetiringLauncherIsNotHandedOut(t *testing.T) {
 				}
 				edited := baseClass()
 				edited.Spec.Provider = "agent-sandbox"
-				_, _, _ = c.Get(edited)
+				_, _, _ = c.Get(context.Background(), edited)
 			}()
 			<-shared.closing
 
 			got := make(chan aei.Launcher, 1)
 			go func() {
-				l, _, err := c.Get(b)
+				l, _, err := c.Get(context.Background(), b)
 				if err != nil {
 					t.Error(err)
 				}
@@ -646,5 +647,67 @@ func TestResolveConfirmed(t *testing.T) {
 	empty := fake.NewClientBuilder().WithScheme(classScheme(t)).Build()
 	if _, err := ResolveConfirmed(ctx, cache, empty, "standard"); err == nil {
 		t.Fatal("ResolveConfirmed resolved a class neither reader has")
+	}
+}
+
+// A lookup waiting for a launcher to finish closing gives up when its context
+// ends, returning the context's error and caching nothing.
+func TestGetWaitIsCancelable(t *testing.T) {
+	shared := &slowCloser{closing: make(chan struct{}), release: make(chan struct{})}
+	c := New(func(*aeiv1.AgentProviderClass) (aei.Launcher, error) { return shared, nil })
+	a, b := baseClass(), baseClass()
+	b.Name, b.UID = "other", "uid-other"
+	if _, _, err := c.Get(context.Background(), a); err != nil {
+		t.Fatal(err)
+	}
+	retired := make(chan struct{})
+	go func() { defer close(retired); c.Evict(a.UID) }()
+	<-shared.closing
+	defer func() { close(shared.release); <-retired }()
+
+	ctx, cancel := context.WithTimeout(context.Background(), 50*time.Millisecond)
+	defer cancel()
+	if l, _, err := c.Get(ctx, b); !errors.Is(err, context.DeadlineExceeded) || l != nil {
+		t.Fatalf("Get while the launcher closes = %v, %v; want the context's error", l, err)
+	}
+	if _, ok := c.Cached(b.Name); ok {
+		t.Fatal("a canceled lookup cached the closing launcher")
+	}
+}
+
+// nanLauncher is comparable but, holding a NaN, not equal to itself, so it could
+// never be found again as a map key.
+type nanLauncher struct{ ratio float64 }
+
+func (nanLauncher) Launch(context.Context, aei.RunSpec, aei.Credential) (aei.Handle, error) {
+	return aei.Handle{}, nil
+}
+
+var nanLauncherCloses atomic.Int32
+
+func (nanLauncher) Close() error { nanLauncherCloses.Add(1); return nil }
+
+// A launcher that does not equal itself is treated like one that cannot be
+// compared: editing or evicting its class neither panics nor closes it, and no
+// lookup ever waits on it.
+func TestSelfUnequalLauncherValue(t *testing.T) {
+	nanLauncherCloses.Store(0)
+	c := New(func(*aeiv1.AgentProviderClass) (aei.Launcher, error) { return nanLauncher{ratio: math.NaN()}, nil })
+	if _, _, err := c.Get(context.Background(), baseClass()); err != nil {
+		t.Fatal(err)
+	}
+	edited := baseClass()
+	edited.Spec.Parameters["endpoint"] = "https://new.router"
+	if _, _, err := c.Get(context.Background(), edited); err != nil {
+		t.Fatal(err)
+	}
+	c.Evict(edited.UID)
+	if n := nanLauncherCloses.Load(); n != 0 {
+		t.Fatalf("a launcher that does not equal itself was closed %d times", n)
+	}
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if len(c.retiring) != 0 {
+		t.Fatalf("%d launchers left marked as retiring", len(c.retiring))
 	}
 }
