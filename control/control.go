@@ -414,6 +414,12 @@ func (p *Plane) RunWithOptions(ctx context.Context, launcher aei.Launcher, spec 
 	if launcher == nil {
 		return aei.Result{}, errors.New("control: no launcher")
 	}
+	// A refused run is a failed run: the outcome carries the refusal too, so a
+	// caller that reads only the Result (the AgentRun reconciler) records Failed.
+	if err := aei.ValidateSession(spec.Session); err != nil {
+		err = fmt.Errorf("control: %w", err)
+		return aei.Result{Err: err}, err
+	}
 	if spec.ID == "" {
 		spec.ID = randID()
 	}
@@ -496,6 +502,11 @@ type RunState struct {
 func (p *Plane) Submit(_ context.Context, launcher aei.Launcher, spec aei.RunSpec, opts ...SubmitOption) (string, error) {
 	if launcher == nil {
 		return "", errors.New("control: no launcher")
+	}
+	// The session rides the run credential and the /redeem answer; refuse one too
+	// large for either before anything is minted.
+	if err := aei.ValidateSession(spec.Session); err != nil {
+		return "", fmt.Errorf("control: %w", err)
 	}
 	var o submitOptions
 	for _, opt := range opts {
@@ -1349,7 +1360,22 @@ type Claims struct {
 	ActorHost string   `json:"actor_host,omitempty"`
 	Namespace string   `json:"namespace,omitempty"`
 	App       string   `json:"app,omitempty"`
-	Exp       int64    `json:"exp"` // unix seconds
+	// Session is the run's durable session key, bound into the credential so the
+	// broker can attest it (with its scope) at /redeem; see WorkingSetScope.
+	Session string `json:"ses,omitempty"`
+	Exp     int64  `json:"exp"` // unix seconds
+}
+
+// WorkingSetScope is the key a runtime may reuse session state under: the
+// session bound to its verified owner (namespace, app, subject) and to the run's
+// effective authority (audience, scopes); see aei.WorkingSetScope. It is "" when
+// the run has no session, or no verified owner at all (no namespace, app or
+// subject), since then the session key alone would decide who shares the state.
+func (c Claims) WorkingSetScope() string {
+	if c.Namespace == "" && c.App == "" && c.Subject == "" {
+		return ""
+	}
+	return aei.WorkingSetScope(c.Namespace, c.App, c.Subject, c.Audience, c.Scopes, c.Session)
 }
 
 // mint produces the credential handed to the provider: a pushed token, or (for a
@@ -1382,6 +1408,7 @@ func (p *Plane) claims(spec aei.RunSpec) Claims {
 		Audience:  spec.Identity.Audience,
 		Namespace: spec.AppNamespace,
 		App:       spec.App,
+		Session:   spec.Session,
 		Exp:       p.now().Add(p.tokenTTL).Unix(),
 	}
 }
@@ -1686,7 +1713,18 @@ func (p *Plane) handleRedeem(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, "credential unavailable", http.StatusInternalServerError)
 		return
 	}
-	writeJSON(w, map[string]any{"credential": tok, "expires_in": ttl, "run_id": claims.RunID, "actor_host": claims.ActorHost})
+	out := map[string]any{"credential": tok, "expires_in": ttl, "run_id": claims.RunID, "actor_host": claims.ActorHost}
+	// Attest the run's session and the scope a runtime may reuse its state under
+	// (owner and effective authority), so session state is never keyed by the
+	// caller-chosen key alone. The scope is omitted when the run has no verified
+	// owner; both are omitted for a session-less run.
+	if claims.Session != "" {
+		out["session"] = claims.Session
+		if scope := claims.WorkingSetScope(); scope != "" {
+			out["session_scope"] = scope
+		}
+	}
+	writeJSON(w, out)
 }
 
 func (p *Plane) handleVend(w http.ResponseWriter, r *http.Request) {

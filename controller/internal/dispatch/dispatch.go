@@ -126,6 +126,10 @@ func (h *Handler) dispatch(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, "bad request", http.StatusBadRequest)
 		return
 	}
+	if err := aei.ValidateSession(req.Session); err != nil {
+		http.Error(w, err.Error(), http.StatusBadRequest)
+		return
+	}
 	if req.App == "" {
 		http.Error(w, "bad request", http.StatusBadRequest)
 		return
