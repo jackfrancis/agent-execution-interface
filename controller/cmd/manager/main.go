@@ -26,6 +26,7 @@ import (
 	aeiv1 "github.com/jackfrancis/agent-execution-interface/controller/api/v1alpha1"
 	ctrlpkg "github.com/jackfrancis/agent-execution-interface/controller/internal/controller"
 	"github.com/jackfrancis/agent-execution-interface/controller/internal/dispatch"
+	"github.com/jackfrancis/agent-execution-interface/controller/internal/launchercache"
 	"github.com/jackfrancis/agent-execution-interface/controller/internal/metrics"
 
 	// Register the providers this operator supports.
@@ -106,7 +107,19 @@ func main() {
 		os.Exit(1)
 	}
 	auth := buildAuthenticator(clientset, dispatchAudience, log)
-	disp := dispatch.NewHandler(plane, auth, mgr.GetClient())
+	// Class checks right before a run is accepted or started read the API server,
+	// not the informer cache, so a committed class edit or deletion is never missed.
+	// One launcher cache for every path that builds providers from classes, so a
+	// class has one launcher, and a deleted class's launcher is retired (and its
+	// connections closed) without waiting for a restart.
+	ctx := ctrl.SetupSignalHandler()
+	launchers := launchercache.New(nil)
+	if err := launchercache.EvictOnDeletion(ctx, mgr.GetCache(), launchers); err != nil {
+		log.Error(err, "unable to watch provider class deletions")
+		os.Exit(1)
+	}
+	disp := dispatch.NewHandler(plane, auth, mgr.GetClient(),
+		dispatch.WithAPIReader(mgr.GetAPIReader()), dispatch.WithLauncherCache(launchers))
 	// Uncached, so pinning a caller's namespace UID and checking its ServiceAccount
 	// need only get on namespaces and serviceaccounts, and the AgentApp is read as the
 	// API server has it. Used only once some provider class binds runs to their origin
@@ -134,7 +147,7 @@ func main() {
 		}
 	}
 
-	r := &ctrlpkg.AgentRunReconciler{Client: mgr.GetClient(), Scheme: mgr.GetScheme(), Plane: plane}
+	r := &ctrlpkg.AgentRunReconciler{Client: mgr.GetClient(), APIReader: mgr.GetAPIReader(), Scheme: mgr.GetScheme(), Plane: plane, Launchers: launchers}
 	if err := r.SetupWithManager(mgr); err != nil {
 		log.Error(err, "unable to set up reconciler")
 		os.Exit(1)
@@ -142,7 +155,7 @@ func main() {
 
 	// Eagerly warm durable apps' actors (a no-op for per-run providers) so the first
 	// dispatch does not pay the golden-snapshot cold start.
-	appWarmer := &ctrlpkg.AgentAppReconciler{Client: mgr.GetClient(), Scheme: mgr.GetScheme()}
+	appWarmer := &ctrlpkg.AgentAppReconciler{Client: mgr.GetClient(), APIReader: mgr.GetAPIReader(), Scheme: mgr.GetScheme(), Launchers: launchers}
 	if err := appWarmer.SetupWithManager(mgr); err != nil {
 		log.Error(err, "unable to set up agentapp warming reconciler")
 		os.Exit(1)
@@ -150,7 +163,7 @@ func main() {
 
 	log.Info("starting AEI controller", "abiAddr", abiAddr, "dispatchAddr", dispatchAddr,
 		"dispatchAudience", dispatchAudience, "providers", aei.Names())
-	if err := mgr.Start(ctrl.SetupSignalHandler()); err != nil {
+	if err := mgr.Start(ctx); err != nil {
 		log.Error(err, "manager exited")
 		os.Exit(1)
 	}

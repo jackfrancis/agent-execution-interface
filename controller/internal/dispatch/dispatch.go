@@ -35,6 +35,7 @@ import (
 	"github.com/jackfrancis/agent-execution-interface/control"
 	aeiv1 "github.com/jackfrancis/agent-execution-interface/controller/api/v1alpha1"
 	"github.com/jackfrancis/agent-execution-interface/controller/internal/identity"
+	"github.com/jackfrancis/agent-execution-interface/controller/internal/launchercache"
 )
 
 // Caller is the authenticated workload identity of a dispatch request.
@@ -60,16 +61,18 @@ type Authenticator interface {
 // Handler serves the data-plane dispatch API. It holds the shared control plane
 // (so /complete callbacks correlate) and resolves a launcher per provider class.
 type Handler struct {
-	plane  *control.Plane
-	auth   Authenticator
-	client client.Client
+	plane     *control.Plane
+	auth      Authenticator
+	client    client.Client
+	apiReader client.Reader // uncached reads for the final class checks; nil uses client
 	// live reads, uncached, a caller's namespace and AgentApp for runs whose provider
 	// binds them to their origin (see SetLiveReader); nil refuses such runs.
 	live client.Reader
 
-	mu        sync.Mutex
-	launchers map[string]cachedLauncher // provider class name -> resolved launcher
-	owners    map[string]owner          // runID -> owning app (for status authorization)
+	launchers *launchercache.Cache // launcher per provider class incarnation and spec
+
+	mu     sync.Mutex
+	owners map[string]owner // runID -> owning app (for status authorization)
 	// pinAll is set once any provider class is seen to bind runs to their origin;
 	// from then on every dispatch is admitted through the live reads.
 	pinAll bool
@@ -77,29 +80,52 @@ type Handler struct {
 
 type owner struct{ Namespace, App string }
 
-// cachedLauncher is a resolved launcher and the provider driver it was built
-// from. The driver is kept with the launcher so a run is attributed to the driver
-// that actually dispatches it, even if the class has since been edited.
-type cachedLauncher struct {
-	launcher aei.Launcher
-	driver   string
-}
-
 // overloadRetryAfter is the Retry-After (seconds) sent with a 429 when the control
 // plane's dispatch queue is full. Creates take well under a second each, so a
 // short back-off is enough for the queue to drain.
 const overloadRetryAfter = "1"
 
+// Option configures a Handler.
+type Option func(*Handler)
+
+// WithAPIReader sets the uncached reader (the manager's GetAPIReader) the handler
+// uses to confirm, right before a run is accepted and again right before it
+// starts, that its provider class is unchanged. Without it those checks read
+// through the handler's client, which in a manager is the informer cache and can
+// briefly miss a class edit or deletion the API server has already committed.
+func WithAPIReader(r client.Reader) Option {
+	return func(h *Handler) { h.apiReader = r }
+}
+
+// WithLauncherCache shares c, the manager's launcher cache, with the handler, so
+// the dispatch API and the reconcilers use one launcher per class. Without it the
+// handler keeps a cache of its own.
+func WithLauncherCache(c *launchercache.Cache) Option {
+	return func(h *Handler) { h.launchers = c }
+}
+
 // NewHandler builds a dispatch handler over the shared plane, an authenticator,
 // and a Kubernetes client (used to read AgentApp / AgentProviderClass).
-func NewHandler(plane *control.Plane, auth Authenticator, c client.Client) *Handler {
-	return &Handler{
+func NewHandler(plane *control.Plane, auth Authenticator, c client.Client, opts ...Option) *Handler {
+	h := &Handler{
 		plane:     plane,
 		auth:      auth,
 		client:    c,
-		launchers: map[string]cachedLauncher{},
+		launchers: launchercache.New(nil),
 		owners:    map[string]owner{},
 	}
+	for _, opt := range opts {
+		opt(h)
+	}
+	return h
+}
+
+// classReader is where the final class checks read: the API server when set.
+func (h *Handler) classReader() client.Reader {
+	if h.apiReader != nil {
+		return h.apiReader
+	}
+	return h.client
 }
 
 // SetLiveReader gives the handler an uncached reader (the manager's API reader), so
@@ -284,6 +310,10 @@ func (h *Handler) dispatch(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, "bad request", http.StatusBadRequest)
 		return
 	}
+	if err := aei.ValidateSession(req.Session); err != nil {
+		http.Error(w, err.Error(), http.StatusBadRequest)
+		return
+	}
 	if req.App == "" {
 		http.Error(w, "bad request", http.StatusBadRequest)
 		return
@@ -309,11 +339,6 @@ func (h *Handler) dispatch(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 		http.Error(w, "provider class unavailable", http.StatusBadGateway)
-		return
-	}
-	launcher, driver, err := h.launcherForClass(class)
-	if err != nil {
-		http.Error(w, "provider unavailable", http.StatusBadGateway)
 		return
 	}
 
@@ -351,6 +376,9 @@ func (h *Handler) dispatch(w http.ResponseWriter, r *http.Request) {
 		Subject: req.Identity.Subject, Scopes: scopes, Audience: app.Spec.Identity.Audience,
 	}
 	if err := identity.Authorize(class, caller.Namespace, req.App, requestedIdentity); err != nil {
+		if h.denialStale(w, r, app.Spec.ProviderClassName, class) {
+			return
+		}
 		if errors.Is(err, identity.ErrMalformedGrant) {
 			ctrl.LoggerFrom(r.Context()).WithName("dispatch").Error(err, "invalid provider class identity grant", "class", class.Name, "namespace", caller.Namespace, "app", req.App)
 			http.Error(w, "identity not authorized", http.StatusForbidden)
@@ -364,7 +392,18 @@ func (h *Handler) dispatch(w http.ResponseWriter, r *http.Request) {
 	// default runtime while its class advertises isolation.
 	isolation := class.ResolveIsolation("")
 	if err := class.CheckIsolation(isolation, ""); err != nil {
+		if h.denialStale(w, r, app.Spec.ProviderClassName, class) {
+			return
+		}
 		http.Error(w, err.Error(), http.StatusUnprocessableEntity)
+		return
+	}
+	launcher, built, err := h.launcherForClass(r.Context(), class)
+	if err != nil {
+		if timedOut(w, r) {
+			return
+		}
+		http.Error(w, "provider unavailable", http.StatusBadGateway)
 		return
 	}
 
@@ -381,13 +420,34 @@ func (h *Handler) dispatch(w http.ResponseWriter, r *http.Request) {
 
 		AppNamespaceUID: namespaceUID,
 	}
+	// Resolve the class again, from the API server, right before accepting the
+	// run: one deleted, recreated, edited or terminating since the checks above (a
+	// revoked grant, another namespace, endpoint or provider) must not be
+	// dispatched with the settings it had when admitted. The same check runs again
+	// when the run leaves the plane's queue to start (WithStartLease), so a run
+	// accepted before a change but not yet started never starts with the old
+	// settings either; that check also holds the launcher open until the run's
+	// last provider call.
+	recheck := func(ctx context.Context) error {
+		return h.launchers.Recheck(ctx, h.classReader(), app.Spec.ProviderClassName, built)
+	}
+	startLease := func(ctx context.Context) (func(), error) {
+		return h.launchers.Lease(ctx, h.classReader(), app.Spec.ProviderClassName, built)
+	}
+	if err := recheck(r.Context()); err != nil {
+		if timedOut(w, r) {
+			return
+		}
+		http.Error(w, launchercache.ErrClassChanged.Error(), http.StatusServiceUnavailable)
+		return
+	}
 	// The 202 and its run id must reach the caller, or the caller's retry launches
 	// a second run. If the lookups above used up the request's deadline (the
 	// listener sets one shorter than its write timeout), refuse before launching.
 	if timedOut(w, r) {
 		return
 	}
-	runID, err := h.plane.Submit(r.Context(), launcher, spec, control.WithProvider(driver), control.WithProviderClass(class.Name))
+	runID, err := h.plane.Submit(r.Context(), launcher, spec, control.WithProvider(class.Spec.Provider), control.WithProviderClass(class.Name), control.WithStartLease(startLease))
 	if errors.Is(err, control.ErrOverloaded) {
 		// At the dispatch bound: refuse at once so the caller can back off and
 		// retry, rather than queueing without limit. Nothing was recorded.
@@ -479,42 +539,38 @@ func timedOut(w http.ResponseWriter, r *http.Request) bool {
 	return true
 }
 
-// launcherForClass builds (and caches) the launcher bound to a resolved provider
-// class, and returns the provider driver it was built from. Mirrors the
-// reconciler's launcherFor — the two dispatch ingresses share the same providers,
-// just reached from a watch vs a request.
-func (h *Handler) launcherForClass(class *aeiv1.AgentProviderClass) (aei.Launcher, string, error) {
-	h.mu.Lock()
-	defer h.mu.Unlock()
-	if c, ok := h.launchers[class.Name]; ok {
-		return c.launcher, c.driver, nil
+// launcherForClass returns the launcher built from this exact class (its UID and
+// spec, so an edited or recreated class gets a new one) and the fingerprint it was
+// built from. Mirrors the reconciler's launcherFor — the two dispatch ingresses
+// share the same providers, just reached from a watch vs a request. The launcher
+// is built from class.Spec.Provider, so runs are attributed to that driver.
+func (h *Handler) launcherForClass(ctx context.Context, class *aeiv1.AgentProviderClass) (aei.Launcher, launchercache.Fingerprint, error) {
+	return h.launchers.Get(ctx, class)
+}
+
+// denialStale confirms, against the API server, the class a request is about to
+// be denied over (403 for identity, 422 for isolation). The class came from the
+// informer cache, which can briefly hold an obsolete copy (a grant already added,
+// an isolation setting already fixed), and an authorized caller must not be told
+// no over it. If the class has changed, or cannot be read, it answers the
+// documented retryable 503 and returns true; if the API server has the same class,
+// it returns false and the denial stands.
+func (h *Handler) denialStale(w http.ResponseWriter, r *http.Request, name string, class *aeiv1.AgentProviderClass) bool {
+	fp, err := launchercache.Of(class)
+	if err == nil {
+		err = launchercache.Recheck(r.Context(), h.classReader(), name, fp)
 	}
-	l, err := aei.Build(class.Spec.Provider, aei.Config{Params: class.Spec.Parameters})
-	if err != nil {
-		return nil, "", err
+	if err == nil {
+		return false
 	}
-	h.launchers[class.Name] = cachedLauncher{launcher: l, driver: class.Spec.Provider}
-	return l, class.Spec.Provider, nil
+	if !timedOut(w, r) {
+		http.Error(w, launchercache.ErrClassChanged.Error(), http.StatusServiceUnavailable)
+	}
+	return true
 }
 
 func (h *Handler) resolveClass(ctx context.Context, name string) (*aeiv1.AgentProviderClass, error) {
-	if name != "" {
-		var c aeiv1.AgentProviderClass
-		if err := h.client.Get(ctx, types.NamespacedName{Name: name}, &c); err != nil {
-			return nil, err
-		}
-		return &c, nil
-	}
-	var list aeiv1.AgentProviderClassList
-	if err := h.client.List(ctx, &list); err != nil {
-		return nil, err
-	}
-	for i := range list.Items {
-		if list.Items[i].Annotations[aeiv1.IsDefaultClassAnnotation] == "true" {
-			return &list.Items[i], nil
-		}
-	}
-	return nil, errors.New("no providerClassName and no default AgentProviderClass")
+	return launchercache.ResolveConfirmed(ctx, h.client, h.apiReader, name)
 }
 
 func (h *Handler) setOwner(runID string, o owner) {

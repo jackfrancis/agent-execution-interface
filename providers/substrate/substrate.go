@@ -16,6 +16,7 @@ import (
 	"crypto/sha256"
 	"encoding/hex"
 	"fmt"
+	"io"
 	"log/slog"
 	"net/http"
 	"os"
@@ -59,8 +60,10 @@ const (
 	// sessionToken is the placeholder the "actor"/"actorHost" param uses to opt into a
 	// per-SESSION actor: a class whose actor is "{app}-{session}" gives each conversation
 	// (RunSpec.Session) its OWN standing actor, so the runtime's per-session working set
-	// is isolated and warm across turns. A session-less run collapses {session} to the
-	// shared pool (defaultActor).
+	// is isolated and warm across turns. For a namespaced run the actor is keyed by the
+	// session's owner (RunSpec.SessionScope), so a different namespace, app or subject
+	// reusing the session key gets a different actor. A session-less run collapses
+	// {session} to the shared pool (defaultActor).
 	sessionToken = "{session}"
 
 	// Defaults for AEI-managed actor provisioning (materializing the ActorTemplate
@@ -179,12 +182,13 @@ func optionsFromConfig(cfg aei.Config) Options {
 }
 
 // resolveActorHost builds the A2A actor host for one run. Namespaced runs get a
-// tenant-scoped first label even for a literal actorHost; namespace-free direct
-// runs keep the original host. A literal actor is shared only within one namespace.
+// tenant-scoped first label even for a literal actorHost, and so does any run
+// with a session under a {session} template; other namespace-free direct runs
+// keep the original host. A literal actor is shared only within one namespace.
 func (o Options) resolveActorHost(spec aei.RunSpec) string {
 	if o.ActorHost != "" {
 		host := expandTokens(o.ActorHost, spec)
-		if spec.AppNamespace == "" {
+		if !needsScopedLabel(o.ActorHost, spec) {
 			return host
 		}
 		label, suffix, hasSuffix := strings.Cut(host, ".")
@@ -210,22 +214,46 @@ func (o Options) resolveActor(spec aei.RunSpec) (actor, atespace string) {
 	if actor == "" {
 		actor = defaultActor
 	}
-	if spec.AppNamespace != "" {
+	if needsScopedLabel(template, spec) {
 		actor = scopedActorLabel(template, actor, spec)
 	}
 	return actor, o.Atespace
 }
 
+// needsScopedLabel reports whether a run's actor label carries the scoping hash:
+// every namespaced run, and any run with a session under a {session} template, so
+// a per-session actor is bound to its session's owner even for a namespace-free
+// direct run. Other namespace-free runs keep their unhashed legacy names; that
+// mode pools by template alone and is meant for a single trust domain.
+func needsScopedLabel(template string, spec aei.RunSpec) bool {
+	return spec.AppNamespace != "" || (spec.Session != "" && strings.Contains(template, sessionToken))
+}
+
+// ownerSessionKeyPrefix domain-separates owner-scoped per-session actor keys
+// from every key format used before them.
+const ownerSessionKeyPrefix = "\x01aei-owner-session-v1\x00"
+
 // scopedActorLabel gives namespaced runs distinct actors even when their app or
-// session values normalize to the same DNS label. Literal actor names still pool
-// apps within one namespace, but never across namespaces.
+// session values normalize to the same DNS label, and gives each session owner
+// its own {session} actor. Literal actor names still pool apps within one
+// namespace, but never across namespaces.
 func scopedActorLabel(template, expanded string, spec aei.RunSpec) string {
 	key := spec.AppNamespace + "\x00" + template
 	if strings.Contains(template, appToken) {
 		key += "\x00" + spec.App
 	}
 	if strings.Contains(template, sessionToken) {
-		key += "\x00" + spec.Session
+		if spec.Session == "" {
+			key += "\x00" // session-less: the unchanged shared-pool name
+		} else {
+			// A session key is caller-chosen, so a per-session actor is keyed by the
+			// session's owner-bound scope (origin namespace, app and delegated
+			// subject), never the raw key: two principals that pick the same session
+			// get distinct actors. The leading \x01 can never begin an older key
+			// (which began with a namespace), so no raw session string can make a
+			// new name equal a pre-upgrade one and reuse its snapshot.
+			key = ownerSessionKeyPrefix + key + "\x00" + spec.SessionScope()
+		}
 	}
 	sum := sha256.Sum256([]byte(key))
 	const suffixLen = 24 // 96-bit suffix; leave room for the readable DNS label
@@ -250,6 +278,21 @@ func (o Options) checkIsolation(isolation string) error {
 		return nil
 	}
 	return fmt.Errorf("isolation class %q: this class's actors run under sandboxClass %q; a durable actor's isolation is fixed at provisioning, not per run", isolation, o.SandboxClass)
+}
+
+// checkSessionOwner refuses per-session routing for a run with a session but no
+// verified owner (no namespace, app or subject). Its {session} actor would be
+// derived from the caller-chosen session alone, so unrelated direct callers
+// picking the same key would share one standing actor and its snapshot; such a
+// run must dispatch without a session or under a class without {session}.
+func (o Options) checkSessionOwner(spec aei.RunSpec) error {
+	if spec.Session == "" || spec.AppNamespace != "" || spec.App != "" || spec.Identity.Subject != "" {
+		return nil
+	}
+	if !strings.Contains(o.actorIdentity(), sessionToken) {
+		return nil
+	}
+	return fmt.Errorf("per-session actor %q needs a run owner (namespace, app or subject); a session alone cannot select a shared actor", o.actorIdentity())
 }
 
 // actorIdentity is the actor template for logging: the actorHost override if set,
@@ -326,6 +369,7 @@ var (
 	_ aei.ActorBoundPullCredentialLauncher = (*Launcher)(nil)
 	_ aei.Warmer                           = (*Launcher)(nil)
 	_ aei.SessionWarmable                  = (*Launcher)(nil)
+	_ io.Closer                            = (*Launcher)(nil)
 )
 
 // warmupBackoffStart/Max bound the dispatch retry when the router reports the actor
@@ -375,13 +419,36 @@ func build(cfg aei.Config) (aei.Launcher, error) {
 	return l, nil
 }
 
+// Close retires the launcher when the controller replaces it (its provider class
+// was edited or recreated). It is safe to call while runs started through the
+// launcher are still under way: the ate-api connection is closed once the last
+// call using it finishes, and only idle registry connections are dropped. A run
+// that provisions after Close still works, on a connection of its own that is
+// closed when it is done.
+func (l *Launcher) Close() error {
+	var err error
+	if c, ok := l.actors.(io.Closer); ok {
+		err = c.Close()
+	}
+	if c, ok := l.entry.(interface{ closeIdleConnections() }); ok {
+		c.closeIdleConnections()
+	}
+	return err
+}
+
 // PullsCredential is true: a durable actor's RAM is snapshotted, so a live token
 // must never ride the dispatch. The platform mints a single-use ticket instead,
 // which the runtime redeems for the token before working (rule R2).
 func (l *Launcher) PullsCredential() bool { return true }
 
-// TicketActorHost is the router target bound into the single-use pull ticket.
-func (l *Launcher) TicketActorHost(spec aei.RunSpec) string { return l.opts.resolveActorHost(spec) }
+// TicketActorHost is the router target bound into the single-use pull ticket. It
+// is empty (so no ticket is issued) for a run checkSessionOwner refuses.
+func (l *Launcher) TicketActorHost(spec aei.RunSpec) string {
+	if l.opts.checkSessionOwner(spec) != nil {
+		return ""
+	}
+	return l.opts.resolveActorHost(spec)
+}
 
 // WarmsSession is true: agent-substrate is a durable serve-loop actor, so the runtime
 // SDK's per-session working-set cache survives across a session's turns (warm). A
@@ -395,7 +462,12 @@ func (l *Launcher) WarmsSession() bool { return true }
 // of the first run, so the first dispatch does not pay the cold start. It is the same
 // idempotent provisioning the dispatch path runs, without the A2A send, and satisfies
 // aei.Warmer — which the platform calls when an app binds this provider's class.
+// A run Dispatch would refuse (checkSessionOwner) is refused here too, so no actor
+// or snapshot is provisioned that no dispatch could use.
 func (l *Launcher) Warm(ctx context.Context, spec aei.RunSpec) error {
+	if err := l.opts.checkSessionOwner(spec); err != nil {
+		return fmt.Errorf("agent-substrate: %w", err)
+	}
 	return l.ensure(ctx, spec)
 }
 
@@ -405,6 +477,9 @@ func (l *Launcher) Warm(ctx context.Context, spec aei.RunSpec) error {
 // env is frozen in its golden snapshot, so per-run values cannot ride env (rule R1).
 func (l *Launcher) Dispatch(ctx context.Context, spec aei.RunSpec, cred aei.Credential) (aei.Handle, error) {
 	if err := l.opts.checkIsolation(spec.Isolation); err != nil {
+		return aei.Handle{Provider: providerName}, fmt.Errorf("agent-substrate: %w", err)
+	}
+	if err := l.opts.checkSessionOwner(spec); err != nil {
 		return aei.Handle{Provider: providerName}, fmt.Errorf("agent-substrate: %w", err)
 	}
 	actorHost := l.opts.resolveActorHost(spec)
