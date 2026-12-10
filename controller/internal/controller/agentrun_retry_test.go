@@ -17,7 +17,6 @@ import (
 	"sigs.k8s.io/controller-runtime/pkg/client/interceptor"
 	"sigs.k8s.io/controller-runtime/pkg/log"
 
-	"github.com/jackfrancis/agent-execution-interface/aei"
 	"github.com/jackfrancis/agent-execution-interface/control"
 	aeiv1 "github.com/jackfrancis/agent-execution-interface/controller/api/v1alpha1"
 )
@@ -59,7 +58,7 @@ func TestRejectedAgentRunRetriesFailedStatusWrite(t *testing.T) {
 	}).Build()
 	reconciler = &AgentRunReconciler{
 		Client: c, Scheme: scheme, Plane: control.New(control.Config{Secret: []byte("test-key")}),
-		inflight: map[types.UID]bool{}, launchers: map[string]aei.Launcher{},
+		inflight: map[types.UID]bool{},
 	}
 	req := ctrl.Request{NamespacedName: types.NamespacedName{Name: run.Name, Namespace: run.Namespace}}
 	if _, err := reconciler.Reconcile(context.Background(), req); !errors.Is(err, transient) {
@@ -97,7 +96,7 @@ func TestDeclarativeMalformedGrantHidesDetails(t *testing.T) {
 	c := fake.NewClientBuilder().WithScheme(scheme).WithStatusSubresource(&aeiv1.AgentRun{}).WithObjects(class, run).Build()
 	reconciler := &AgentRunReconciler{
 		Client: c, Scheme: scheme, Plane: control.New(control.Config{Secret: []byte("test-key")}),
-		inflight: map[types.UID]bool{}, launchers: map[string]aei.Launcher{},
+		inflight: map[types.UID]bool{},
 	}
 	var logged strings.Builder
 	ctx := log.IntoContext(context.Background(), funcr.New(func(prefix, args string) { logged.WriteString(prefix + args) }, funcr.Options{}))
@@ -138,7 +137,7 @@ func TestDeclarativeMissingGrantHidesDefaultClass(t *testing.T) {
 	c := fake.NewClientBuilder().WithScheme(scheme).WithStatusSubresource(&aeiv1.AgentRun{}).WithObjects(class, run).Build()
 	reconciler := &AgentRunReconciler{
 		Client: c, Scheme: scheme, Plane: control.New(control.Config{Secret: []byte("test-key")}),
-		inflight: map[types.UID]bool{}, launchers: map[string]aei.Launcher{},
+		inflight: map[types.UID]bool{},
 	}
 	key := types.NamespacedName{Name: run.Name, Namespace: run.Namespace}
 	if _, err := reconciler.Reconcile(context.Background(), ctrl.Request{NamespacedName: key}); err != nil {

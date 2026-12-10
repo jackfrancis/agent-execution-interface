@@ -36,13 +36,22 @@ const (
 // is dialed lazily and reused; each RPC carries a freshly minted ServiceAccount
 // bearer token bound to the ate-api audience, so a long-lived connection never
 // carries a stale token.
+//
+// The client owns its connection. Close retires it: the connection is closed as
+// soon as no call is using it, never under a call in flight, and a call made after
+// Close (a run that was already under way on the retired launcher) dials its own
+// connection, which is closed again when that call finishes.
 type ateClient struct {
 	opts Options
 	kube kubernetes.Interface
+	// dial opens the ate-api connection; nil uses dialAPI. Replaced in tests.
+	dial func(context.Context) (*grpc.ClientConn, error)
 
-	mu   sync.Mutex
-	conn *grpc.ClientConn
-	ctrl ateapipb.ControlClient // set on first use, or injected in tests
+	mu      sync.Mutex
+	conn    *grpc.ClientConn       // owned: dialed on first use, closed once retired and idle
+	ctrl    ateapipb.ControlClient // set on first use, or injected in tests
+	inUse   int                    // calls currently using ctrl
+	retired bool                   // Close was called: release conn when inUse reaches 0
 }
 
 // newAteClient returns the ate-api client. It never dials here — the first Ensure*
@@ -52,14 +61,58 @@ func newAteClient(opts Options, kube kubernetes.Interface) actorEnsurer {
 	return &ateClient{opts: opts, kube: kube}
 }
 
-// control lazily dials ate-api, verifying its service certificate before any
-// per-RPC ServiceAccount bearer is sent.
-func (a *ateClient) control(ctx context.Context) (ateapipb.ControlClient, error) {
+// control returns the ate-api client for one call, dialing it lazily, and a done
+// function the call must invoke when it has finished with it, so a retired
+// client knows when its connection is free to close.
+func (a *ateClient) control(ctx context.Context) (ateapipb.ControlClient, func(), error) {
 	a.mu.Lock()
 	defer a.mu.Unlock()
-	if a.ctrl != nil {
-		return a.ctrl, nil
+	if a.ctrl == nil {
+		dial := a.dial
+		if dial == nil {
+			dial = a.dialAPI
+		}
+		conn, err := dial(ctx)
+		if err != nil {
+			return nil, nil, err
+		}
+		a.conn, a.ctrl = conn, ateapipb.NewControlClient(conn)
 	}
+	a.inUse++
+	return a.ctrl, sync.OnceFunc(a.done), nil
+}
+
+func (a *ateClient) done() {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	a.inUse--
+	_ = a.releaseIfIdle()
+}
+
+// Close retires the client: its connection is closed now if no call is using it,
+// otherwise when the last call using it finishes. It is safe to call while runs
+// are still provisioning through the client.
+func (a *ateClient) Close() error {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	a.retired = true
+	return a.releaseIfIdle()
+}
+
+// releaseIfIdle closes the owned connection of a retired client that no call is
+// using. a.mu must be held.
+func (a *ateClient) releaseIfIdle() error {
+	if !a.retired || a.inUse > 0 || a.conn == nil {
+		return nil
+	}
+	conn := a.conn
+	a.conn, a.ctrl = nil, nil
+	return conn.Close()
+}
+
+// dialAPI dials ate-api, verifying its service certificate before any per-RPC
+// ServiceAccount bearer is sent.
+func (a *ateClient) dialAPI(ctx context.Context) (*grpc.ClientConn, error) {
 	config, err := a.serverTLSConfig(ctx)
 	if err != nil {
 		return nil, fmt.Errorf("ate-api TLS trust: %w", err)
@@ -76,9 +129,7 @@ func (a *ateClient) control(ctx context.Context) (ateapipb.ControlClient, error)
 	if err != nil {
 		return nil, fmt.Errorf("dial ate-api %s: %w", a.opts.APIEndpoint, err)
 	}
-	a.conn = conn
-	a.ctrl = ateapipb.NewControlClient(conn)
-	return a.ctrl, nil
+	return conn, nil
 }
 
 // reloadingTLSCredentials uses native TLS verification with a fresh CA pool on
@@ -180,10 +231,11 @@ func (a *ateClient) addServiceDNSRoots(ctx context.Context, roots *x509.CertPool
 
 // EnsureAtespace creates the atespace, tolerating an existing one (idempotent).
 func (a *ateClient) EnsureAtespace(ctx context.Context, name string) error {
-	ctrl, err := a.control(ctx)
+	ctrl, done, err := a.control(ctx)
 	if err != nil {
 		return err
 	}
+	defer done()
 	_, err = ctrl.CreateAtespace(ctx, &ateapipb.CreateAtespaceRequest{
 		Atespace: &ateapipb.Atespace{Metadata: &ateapipb.ResourceMetadata{Name: name}},
 	})
@@ -193,10 +245,11 @@ func (a *ateClient) EnsureAtespace(ctx context.Context, name string) error {
 // EnsureActor creates the actor from its template, verifying any existing actor
 // rather than trusting an AlreadyExists response for the requested name alone.
 func (a *ateClient) EnsureActor(ctx context.Context, atespace, name, templateNamespace, templateName string) error {
-	ctrl, err := a.control(ctx)
+	ctrl, done, err := a.control(ctx)
 	if err != nil {
 		return err
 	}
+	defer done()
 	actor, err := ctrl.CreateActor(ctx, &ateapipb.CreateActorRequest{
 		Actor: &ateapipb.Actor{
 			Metadata:               &ateapipb.ResourceMetadata{Atespace: atespace, Name: name},
@@ -214,10 +267,11 @@ func (a *ateClient) EnsureActor(ctx context.Context, atespace, name, templateNam
 }
 
 func (a *ateClient) VerifyActor(ctx context.Context, atespace, name, templateNamespace, templateName string) error {
-	ctrl, err := a.control(ctx)
+	ctrl, done, err := a.control(ctx)
 	if err != nil {
 		return err
 	}
+	defer done()
 	actor, err := ctrl.GetActor(ctx, &ateapipb.GetActorRequest{
 		Actor: &ateapipb.ObjectRef{Atespace: atespace, Name: name},
 	})

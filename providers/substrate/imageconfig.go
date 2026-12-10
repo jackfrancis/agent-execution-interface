@@ -107,6 +107,10 @@ func newRegistryResolver(rewrites map[string]registryEndpoint) (*registryResolve
 	return r, nil
 }
 
+// closeIdleConnections drops the resolver's idle registry connections; requests
+// in flight are unaffected.
+func (r *registryResolver) closeIdleConnections() { r.hc.CloseIdleConnections() }
+
 func asciiRegistryHost(host string) bool {
 	for i := 0; i < len(host); i++ {
 		if host[i] > 0x7f {
