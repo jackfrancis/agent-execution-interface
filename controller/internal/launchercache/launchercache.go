@@ -28,6 +28,7 @@ import (
 	toolscache "k8s.io/client-go/tools/cache"
 	crcache "sigs.k8s.io/controller-runtime/pkg/cache"
 	"sigs.k8s.io/controller-runtime/pkg/client"
+	"sigs.k8s.io/controller-runtime/pkg/log"
 
 	"github.com/jackfrancis/agent-execution-interface/aei"
 	aeiv1 "github.com/jackfrancis/agent-execution-interface/controller/api/v1alpha1"
@@ -173,42 +174,50 @@ func DefaultBuild(class *aeiv1.AgentProviderClass) (aei.Launcher, error) {
 	return aei.Build(class.Spec.Provider, aei.Config{Params: class.Spec.Parameters})
 }
 
-// Cache maps a class name to the launcher built from that class's current
-// incarnation and spec. It is safe for concurrent use. It holds at most one entry
-// per class name. One Cache is meant to be shared by every path in a manager that
-// builds launchers from classes (the dispatch handler and both reconcilers), so
-// one class has one launcher and EvictOnDeletion keeps one cache clean.
+// Cache holds the launchers built from provider classes, one per class
+// incarnation and spec (Fingerprint). It is safe for concurrent use. One Cache is
+// meant to be shared by every path in a manager that builds launchers from
+// classes (the dispatch handler and both reconcilers), so one class has one
+// launcher and EvictOnDeletion keeps one cache clean.
 //
-// A launcher is retired when its entry goes: superseded by an edit or recreate
-// (Get), its class deleted (Evict), or its class found changed when it was about
-// to be used (Recheck). Retiring drops it from the cache and, if it implements
-// io.Closer and no other entry holds the same launcher, closes it, on a goroutine
-// of its own, so whatever retired it does not wait for Close. A factory may
-// hand the same launcher to several classes; it is closed only once the last
-// class holding it lets go, and while it is being closed no class is given it: a
-// lookup that builds it again waits for Close to return (or its context to end)
-// and builds again. A launcher whose value cannot be compared, or does not equal
-// itself (so sharing cannot be ruled out), is never closed. Runs already dispatched through a retired launcher keep their
-// reference, so Close must not cut them off: a provider that holds a resource
-// (the agent-substrate provider's ate-api connection) keeps serving the calls in
-// flight and releases it once the last of them finishes. aei.Launcher itself has
-// no close hook; a launcher without Close is left to the garbage collector once
-// its last run ends.
+// A lookup (Get) never displaces another entry: requests can finish out of order,
+// and one still holding an older copy of a class must not retire the launcher a
+// newer request has already dispatched runs through. An entry is retired only
+// when the API server confirms the class it was built from is stale (gone,
+// recreated, edited or terminating): when a check (Recheck) reads the class and
+// finds a different incarnation or spec, or none, and when the class is deleted
+// (Evict). Retiring drops the entry and, if the launcher implements io.Closer
+// and no other entry holds the same launcher, closes it on a goroutine of its
+// own, so whatever retired it does not wait for Close; a panicking Close is
+// recovered and logged. A factory may hand the same launcher to several classes;
+// it is closed only once the last class holding it lets go, and while it is
+// being closed no class is given it: a lookup that builds it again waits for
+// Close to return (or its context to end) and builds again. A launcher whose
+// value cannot be compared, or does not equal itself (so sharing cannot be ruled
+// out), is never closed. A check on a launcher that has been retired fails, so a
+// run admitted through it never starts on it. Runs already started through a
+// retired launcher keep their reference, so Close must not cut them off: a
+// provider that holds a resource (the agent-substrate provider's ate-api
+// connection) keeps serving the calls in flight and releases it once the last of
+// them finishes. aei.Launcher itself has no close hook; a launcher without Close
+// is left to the garbage collector once its last run ends.
 type Cache struct {
 	build Builder
 
 	mu      sync.Mutex
-	entries map[string]entry
+	entries map[Fingerprint]entry
+	seq     uint64 // insertion counter, so Cached reports the newest entry
 	// retiring holds the launchers being closed, each with a channel closed once
-	// Close has returned. Only comparable launchers are ever retired, so only they
+	// Close has returned. Only keyable launchers are ever retired, so only they
 	// are keys.
 	retiring map[aei.Launcher]chan struct{}
 	closers  sync.WaitGroup // Close calls in progress
 }
 
 type entry struct {
-	fp       Fingerprint
+	name     string // the class name
 	launcher aei.Launcher
+	seq      uint64
 }
 
 // New returns an empty cache that builds launchers with build (nil: DefaultBuild).
@@ -216,16 +225,16 @@ func New(build Builder) *Cache {
 	if build == nil {
 		build = DefaultBuild
 	}
-	return &Cache{build: build, entries: map[string]entry{}, retiring: map[aei.Launcher]chan struct{}{}}
+	return &Cache{build: build, entries: map[Fingerprint]entry{}, retiring: map[aei.Launcher]chan struct{}{}}
 }
 
 // Get returns the launcher for class, building it when the cache holds none for
 // this class's UID and spec, and the fingerprint the launcher was built from.
 // Pass that fingerprint to Recheck immediately before dispatching, so a class
-// edited or deleted since it was resolved is not used. A build error is returned
-// and nothing is cached, so the next call tries again. Get waits only if the
-// builder hands back a launcher that is being closed; it gives up when ctx is
-// done, returning ctx's error.
+// edited or deleted since it was resolved is not used. Get retires nothing. A
+// build error is returned and nothing is cached, so the next call tries again.
+// Get waits only if the builder hands back a launcher that is being closed; it
+// gives up when ctx is done, returning ctx's error.
 func (c *Cache) Get(ctx context.Context, class *aeiv1.AgentProviderClass) (aei.Launcher, Fingerprint, error) {
 	fp, err := Of(class)
 	if err != nil {
@@ -249,22 +258,10 @@ func (c *Cache) Get(ctx context.Context, class *aeiv1.AgentProviderClass) (aei.L
 // get is one attempt of Get. It returns a non-nil closing channel, and caches
 // nothing, when the launcher it built is being retired.
 func (c *Cache) get(class *aeiv1.AgentProviderClass, fp Fingerprint) (_ aei.Launcher, closing <-chan struct{}, _ error) {
-	var superseded aei.Launcher
 	c.mu.Lock()
-	defer func() {
-		// Decided once the cache holds its new state, so a launcher the builder
-		// handed back again, or one another class still holds, is not closed.
-		retiring := c.beginRetireLocked(superseded)
-		c.mu.Unlock()
-		c.finishRetire(retiring)
-	}()
-	if e, ok := c.entries[class.Name]; ok {
-		if e.fp == fp {
-			return e.launcher, nil, nil
-		}
-		// Superseded: drop it now, so a failed rebuild cannot leave it reachable.
-		delete(c.entries, class.Name)
-		superseded = e.launcher
+	defer c.mu.Unlock()
+	if e, ok := c.entries[fp]; ok {
+		return e.launcher, nil, nil
 	}
 	l, err := c.build(class)
 	if err != nil {
@@ -273,69 +270,106 @@ func (c *Cache) get(class *aeiv1.AgentProviderClass, fp Fingerprint) (_ aei.Laun
 	if done := c.retiringLocked(l); done != nil {
 		return nil, done, nil
 	}
-	c.entries[class.Name] = entry{fp: fp, launcher: l}
+	c.seq++
+	c.entries[fp] = entry{name: class.Name, launcher: l, seq: c.seq}
 	return l, nil, nil
 }
 
-// Recheck is the package-level Recheck. When the check fails, it also retires
-// the launcher built from fp, but only if the API server confirms that the class
-// that launcher was built from is itself stale: deleted, recreated, edited or
-// terminating. That removes an entry a lookup inserted after EvictOnDeletion had
-// already handled its class's deletion, which no later event would remove.
+// Recheck is the package-level Recheck, which also keeps the cache in step with
+// what the API server says:
+//   - When the check passes, fp is the class as it is now, so every other
+//     launcher of that class name is stale and is retired. A check on a launcher
+//     that has already been retired fails with ErrClassChanged instead, so a run
+//     never starts on a closed launcher.
+//   - When the check fails, the request is rejected. The launcher built from fp
+//     is retired too, but only if the API server confirms that launcher's own
+//     class is stale. For a named check the read the check already made decides:
+//     the class is not found, terminating, or a different incarnation or spec.
+//     For a check of the default class that resolved another class (the default
+//     moved) or none, the class is read again by its own name.
 //
-// A check can fail while the launcher's class is unchanged: the API server could
-// not be read, or the request named the default class and the default moved to
-// another class. The request is still rejected, but the launcher stays, because
-// runs already holding it (queued runs that name the class) are still valid.
+// A check can fail while the launcher's class is unchanged (the API server could
+// not be read, or the default moved to another class). Then only the request is
+// rejected; runs already holding the launcher are still valid, and it stays. A
+// failed check also removes an entry a lookup inserted after EvictOnDeletion had
+// already handled its class's deletion, which no later event would remove.
 func (c *Cache) Recheck(ctx context.Context, r client.Reader, name string, fp Fingerprint) error {
-	err := Recheck(ctx, r, name, fp)
-	if err != nil && c.confirmedStale(ctx, r, fp) {
-		c.remove(func(e entry) bool { return e.fp == fp })
+	fresh, err := Resolve(ctx, r, name)
+	if err == nil && fp.Matches(fresh) {
+		if !c.retireOthers(fresh.Name, fp) {
+			return fmt.Errorf("%w: its launcher was retired", ErrClassChanged)
+		}
+		return nil
 	}
-	return err
+	if c.staleAfter(ctx, r, name, fp, fresh, err) {
+		c.remove(func(efp Fingerprint, _ entry) bool { return efp == fp })
+	}
+	if err != nil {
+		if ctx.Err() != nil {
+			return err
+		}
+		return fmt.Errorf("%w: %v", ErrClassChanged, err)
+	}
+	return ErrClassChanged
 }
 
-// confirmedStale reports whether r confirms that the class the entry built from
-// fp came from is no longer that incarnation with that spec, or is terminating.
-// The class is read by the entry's own name, whatever name the failed check
-// resolved. A read that fails confirms nothing.
-func (c *Cache) confirmedStale(ctx context.Context, r client.Reader, fp Fingerprint) bool {
-	c.mu.Lock()
-	var name string
-	for n, e := range c.entries {
-		if e.fp == fp { // fp includes the UID, so at most one entry matches
-			name = n
+// retireOthers retires every entry for the class name other than fp, which the
+// API server has just confirmed current, and reports whether fp is still cached.
+func (c *Cache) retireOthers(name string, fp Fingerprint) bool {
+	cached := false
+	c.remove(func(efp Fingerprint, e entry) bool {
+		if efp == fp {
+			cached = true
 		}
-	}
+		return e.name == name && efp != fp
+	})
+	return cached
+}
+
+// staleAfter reports whether a failed check (its resolved class fresh, or its
+// error err) confirms that the class the entry for fp was built from is stale.
+// A read that fails confirms nothing.
+func (c *Cache) staleAfter(ctx context.Context, r client.Reader, name string, fp Fingerprint, fresh *aeiv1.AgentProviderClass, err error) bool {
+	c.mu.Lock()
+	e, ok := c.entries[fp]
 	c.mu.Unlock()
-	if name == "" {
+	if !ok {
 		return false
 	}
+	switch {
+	case err == nil && fresh.Name == e.name:
+		return true // the same class, but not fp (Matches failed)
+	case name != "" && (apierrors.IsNotFound(err) || errors.Is(err, ErrClassTerminating)):
+		return true // the named read already found the class gone or terminating
+	case name != "":
+		return false // the named read failed: unconfirmed
+	}
+	// The default resolved to another class, or to none: read this one.
 	var cl aeiv1.AgentProviderClass
-	err := r.Get(ctx, types.NamespacedName{Name: name}, &cl)
-	if apierrors.IsNotFound(err) {
+	gerr := r.Get(ctx, types.NamespacedName{Name: e.name}, &cl)
+	if apierrors.IsNotFound(gerr) {
 		return true
 	}
-	return err == nil && !fp.Matches(&cl)
+	return gerr == nil && !fp.Matches(&cl)
 }
 
-// Evict retires the launcher built from the class incarnation uid, if the cache
-// holds one. It keys on the UID, not the name, so a late deletion of an old
-// incarnation never evicts the launcher of a class recreated under its name.
+// Evict retires every launcher built from the class incarnation uid. It keys on
+// the UID, not the name, so a late deletion of an old incarnation never evicts the
+// launcher of a class recreated under its name.
 func (c *Cache) Evict(uid types.UID) {
 	if uid == "" {
 		return
 	}
-	c.remove(func(e entry) bool { return e.fp.UID == uid })
+	c.remove(func(fp Fingerprint, _ entry) bool { return fp.UID == uid })
 }
 
 // remove retires every entry match selects.
-func (c *Cache) remove(match func(entry) bool) {
+func (c *Cache) remove(match func(Fingerprint, entry) bool) {
 	var removed []aei.Launcher
 	c.mu.Lock()
-	for name, e := range c.entries {
-		if match(e) {
-			delete(c.entries, name)
+	for fp, e := range c.entries {
+		if match(fp, e) {
+			delete(c.entries, fp)
 			removed = append(removed, e.launcher)
 		}
 	}
@@ -344,12 +378,21 @@ func (c *Cache) remove(match func(entry) bool) {
 	c.finishRetire(retiring)
 }
 
-// Cached reports the fingerprint of the launcher cached for the class name.
+// Cached reports the fingerprint of the newest launcher cached for the class
+// name.
 func (c *Cache) Cached(name string) (Fingerprint, bool) {
 	c.mu.Lock()
 	defer c.mu.Unlock()
-	e, ok := c.entries[name]
-	return e.fp, ok
+	var (
+		newest Fingerprint
+		seq    uint64
+	)
+	for fp, e := range c.entries {
+		if e.name == name && e.seq > seq {
+			newest, seq = fp, e.seq
+		}
+	}
+	return newest, seq > 0
 }
 
 // beginRetireLocked marks each launcher in ls that may be closed (see
@@ -373,9 +416,9 @@ func (c *Cache) beginRetireLocked(ls ...aei.Launcher) []aei.Launcher {
 }
 
 // finishRetire closes the launchers beginRetireLocked returned on a goroutine of
-// its own, then lets lookups waiting on them go on. The lookup, eviction or check
-// that retired them does not wait, so a slow Close never holds a request, a
-// reconcile or the informer. c.mu must not be held.
+// its own, then lets lookups waiting on them go on. Whatever retired them does
+// not wait, so a slow Close never holds a request, a reconcile or the informer.
+// c.mu must not be held.
 func (c *Cache) finishRetire(ls []aei.Launcher) {
 	if len(ls) == 0 {
 		return
@@ -436,10 +479,23 @@ func keyable(l aei.Launcher) bool {
 	return v.Comparable() && v.Equal(v)
 }
 
-// retire closes a launcher that supports it (see Cache).
+// retire closes a launcher that supports it (see Cache). Close is provider code
+// running on the cache's own goroutine, so a panic in it is recovered and
+// logged rather than taking the manager down, and the caller goes on to release
+// lookups waiting on the launcher either way.
 func retire(l aei.Launcher) {
-	if c, ok := l.(io.Closer); ok {
-		_ = c.Close()
+	c, ok := l.(io.Closer)
+	if !ok {
+		return
+	}
+	logger := log.Log.WithName("launchercache")
+	defer func() {
+		if p := recover(); p != nil {
+			logger.Error(fmt.Errorf("panic: %v", p), "provider launcher Close panicked", "launcher", fmt.Sprintf("%T", l))
+		}
+	}()
+	if err := c.Close(); err != nil {
+		logger.Error(err, "provider launcher Close failed", "launcher", fmt.Sprintf("%T", l))
 	}
 }
 

@@ -124,7 +124,9 @@ func TestChangedClassGetsNewLauncher(t *testing.T) {
 			if again, _, _ := c.Get(context.Background(), edited); again != got || builds.Load() != 2 {
 				t.Fatal("edited class did not reuse its own launcher")
 			}
-			// Reverting is another change: the superseded launcher is gone for good.
+			// Once a check confirms the edit, the old launcher is retired: a lookup
+			// with the old copy of the class builds afresh.
+			confirm(t, c, edited)
 			if back, _, _ := c.Get(context.Background(), baseClass()); back == old {
 				t.Fatal("superseded launcher was handed out again")
 			}
@@ -132,7 +134,9 @@ func TestChangedClassGetsNewLauncher(t *testing.T) {
 	}
 }
 
-func TestBuildErrorIsNotCachedAndDropsStale(t *testing.T) {
+// A build error is not cached: the next lookup builds again. The launcher of the
+// class as it was stays until a check confirms the class changed.
+func TestBuildErrorIsNotCached(t *testing.T) {
 	fail := errors.New("bad endpoint")
 	var builds atomic.Int64
 	ok := recordingBuilder(&builds)
@@ -154,8 +158,36 @@ func TestBuildErrorIsNotCachedAndDropsStale(t *testing.T) {
 		t.Fatalf("Get(edited) = %v, want the build error", err)
 	}
 	failing = false
-	if got, _, _ := c.Get(context.Background(), baseClass()); got == old {
-		t.Fatal("a failed rebuild left the superseded launcher in the cache")
+	got, fp, err := c.Get(context.Background(), edited)
+	if err != nil || builds.Load() != 2 || !fp.Matches(edited) {
+		t.Fatalf("Get(edited) after the failure = %v (builds %d); want a fresh build", err, builds.Load())
+	}
+	confirm(t, c, edited)
+	if again, _, _ := c.Get(context.Background(), baseClass()); again == old || again == got {
+		t.Fatal("the launcher of the class as it was outlived a check confirming the edit")
+	}
+}
+
+// confirmErr runs Cache.Recheck for class against an API server that has it, as
+// a dispatch does right before using its launcher: a passing check retires every
+// other launcher of the class name.
+func confirmErr(c *Cache, class *aeiv1.AgentProviderClass) error {
+	fp, err := Of(class)
+	if err != nil {
+		return err
+	}
+	s := runtime.NewScheme()
+	if err := aeiv1.AddToScheme(s); err != nil {
+		return err
+	}
+	api := fake.NewClientBuilder().WithScheme(s).WithObjects(class.DeepCopy()).Build()
+	return c.Recheck(context.Background(), api, class.Name, fp)
+}
+
+func confirm(t *testing.T, c *Cache, class *aeiv1.AgentProviderClass) {
+	t.Helper()
+	if err := confirmErr(c, class); err != nil {
+		t.Fatalf("check of the current class: %v", err)
 	}
 }
 
@@ -292,8 +324,8 @@ type closingLauncher struct {
 
 func (c *closingLauncher) Close() error { c.closed.Add(1); return nil }
 
-// A launcher superseded by a class change is retired (closed once); the launcher
-// still in use is not.
+// A launcher superseded by a class change is retired (closed once) when a check
+// confirms the change, not on the lookup alone; the current launcher is not.
 func TestSupersededLauncherIsRetired(t *testing.T) {
 	var built []*closingLauncher
 	c := New(func(*aeiv1.AgentProviderClass) (aei.Launcher, error) {
@@ -317,6 +349,11 @@ func TestSupersededLauncherIsRetired(t *testing.T) {
 		t.Fatal(err)
 	}
 	c.waitRetired()
+	if built[0].closed.Load() != 0 {
+		t.Fatal("a lookup alone retired another launcher")
+	}
+	confirm(t, c, edited)
+	c.waitRetired()
 	if built[0].closed.Load() != 1 || built[1].closed.Load() != 0 {
 		t.Fatalf("closes: superseded %d, current %d; want 1 and 0", built[0].closed.Load(), built[1].closed.Load())
 	}
@@ -335,6 +372,7 @@ func TestSameLauncherIsNotRetired(t *testing.T) {
 	if _, _, err := c.Get(context.Background(), edited); err != nil {
 		t.Fatal(err)
 	}
+	confirm(t, c, edited)
 	c.waitRetired()
 	if shared.closed.Load() != 0 {
 		t.Fatal("the launcher handed back again was closed")
@@ -363,6 +401,7 @@ func TestSharedLauncherClosedOnlyAfterLastHolder(t *testing.T) {
 	if _, _, err := c.Get(context.Background(), a); err != nil {
 		t.Fatal(err)
 	}
+	confirm(t, c, a)
 	c.waitRetired()
 	if shared.closed.Load() != 0 {
 		t.Fatal("closed a launcher another class still holds")
@@ -371,6 +410,7 @@ func TestSharedLauncherClosedOnlyAfterLastHolder(t *testing.T) {
 	if _, _, err := c.Get(context.Background(), b); err != nil {
 		t.Fatal(err)
 	}
+	confirm(t, c, b)
 	c.waitRetired()
 	if shared.closed.Load() != 1 {
 		t.Fatalf("shared launcher closed %d times after its last holder let go, want 1", shared.closed.Load())
@@ -617,6 +657,9 @@ func TestRetiringLauncherIsNotHandedOut(t *testing.T) {
 				edited := baseClass()
 				edited.Spec.Provider = "agent-sandbox"
 				_, _, _ = c.Get(context.Background(), edited)
+				if err := confirmErr(c, edited); err != nil {
+					t.Error(err)
+				}
 			}()
 			<-shared.closing
 
@@ -792,8 +835,8 @@ func TestCacheRecheckRetiresOnlyConfirmedStale(t *testing.T) {
 	}
 }
 
-// Whatever retires a launcher does not wait for its Close: the lookup that
-// replaces it returns the new launcher, and an eviction returns, while the old
+// Whatever retires a launcher does not wait for its Close: the check that
+// confirms its replacement returns, and so does an eviction, while the old
 // launcher's Close is still running.
 func TestRetirementDoesNotWaitForClose(t *testing.T) {
 	for _, how := range []string{"superseded", "evicted"} {
@@ -819,6 +862,9 @@ func TestRetirementDoesNotWaitForClose(t *testing.T) {
 				edited := baseClass()
 				edited.Spec.Provider = "agent-sandbox"
 				l, _, _ := c.Get(context.Background(), edited)
+				if err := confirmErr(c, edited); err != nil {
+					t.Error(err)
+				}
 				returned <- l
 			}()
 			<-old.closing
@@ -836,5 +882,136 @@ func TestRetirementDoesNotWaitForClose(t *testing.T) {
 				t.Fatalf("old launcher closed %d times, want 1", n)
 			}
 		})
+	}
+}
+
+// Requests can finish out of order. One still holding the class as it was before
+// an edit gets a launcher of its own and is rejected at its check, but never
+// retires the launcher a newer request has already been admitted with.
+func TestOlderSnapshotDoesNotRetireCurrentLauncher(t *testing.T) {
+	ctx := context.Background()
+	var built []*closingLauncher
+	c := New(func(*aeiv1.AgentProviderClass) (aei.Launcher, error) {
+		l := &closingLauncher{}
+		built = append(built, l)
+		return l, nil
+	})
+	latest := baseClass()
+	latest.Spec.Parameters["namespace"] = "latest"
+	current, latestFP, err := c.Get(ctx, latest)
+	if err != nil {
+		t.Fatal(err)
+	}
+	confirm(t, c, latest)
+	api := fake.NewClientBuilder().WithScheme(classScheme(t)).WithObjects(latest.DeepCopy()).Build()
+
+	// The older request resumes now, with its copy from before the edit.
+	older, olderFP, err := c.Get(ctx, baseClass())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if older == current {
+		t.Fatal("the older copy of the class was handed the current launcher")
+	}
+	if err := c.Recheck(ctx, api, "standard", olderFP); !errors.Is(err, ErrClassChanged) {
+		t.Fatalf("check of the older copy = %v, want ErrClassChanged", err)
+	}
+	c.waitRetired()
+	if built[0].closed.Load() != 0 {
+		t.Fatal("the older request closed the current launcher")
+	}
+	if built[1].closed.Load() != 1 {
+		t.Fatalf("the older request's own launcher closed %d times, want 1", built[1].closed.Load())
+	}
+	if err := c.Recheck(ctx, api, "standard", latestFP); err != nil {
+		t.Fatalf("check of a run admitted on the current class: %v", err)
+	}
+	if fp, ok := c.Cached("standard"); !ok || fp != latestFP {
+		t.Fatalf("cached %v %v, want the current launcher", fp, ok)
+	}
+}
+
+// A check on a launcher that has been retired fails, even if the class has
+// since gone back to exactly that spec, so a run admitted through it never starts
+// on a closed launcher. A new lookup builds a fresh one that passes.
+func TestRecheckOfRetiredLauncherFails(t *testing.T) {
+	ctx := context.Background()
+	c := New(func(*aeiv1.AgentProviderClass) (aei.Launcher, error) { return &closingLauncher{}, nil })
+	_, fp, err := c.Get(ctx, baseClass())
+	if err != nil {
+		t.Fatal(err)
+	}
+	edited := baseClass()
+	edited.Spec.Parameters["endpoint"] = "https://new.router"
+	if _, _, err := c.Get(ctx, edited); err != nil {
+		t.Fatal(err)
+	}
+	confirm(t, c, edited) // retires the launcher built from fp
+	reverted := fake.NewClientBuilder().WithScheme(classScheme(t)).WithObjects(baseClass()).Build()
+	if err := c.Recheck(ctx, reverted, "standard", fp); !errors.Is(err, ErrClassChanged) {
+		t.Fatalf("check on a retired launcher = %v, want ErrClassChanged", err)
+	}
+	if _, fresh, err := c.Get(ctx, baseClass()); err != nil || c.Recheck(ctx, reverted, "standard", fresh) != nil {
+		t.Fatalf("a fresh lookup of the reverted class did not pass its check (%v)", err)
+	}
+}
+
+// A named check that already found the class gone retires the launcher on that
+// read's word: no second read, which could fail and leave a launcher for a
+// deleted class cached with no later event to remove it.
+func TestNamedCheckRetiresOnItsOwnNotFound(t *testing.T) {
+	ctx := context.Background()
+	l := &closingLauncher{}
+	c := New(func(*aeiv1.AgentProviderClass) (aei.Launcher, error) { return l, nil })
+	c.Evict(baseClass().UID) // the delete event was handled first
+	_, fp, err := c.Get(ctx, baseClass())
+	if err != nil {
+		t.Fatal(err)
+	}
+	var reads atomic.Int32
+	api := fake.NewClientBuilder().WithScheme(classScheme(t)).WithInterceptorFuncs(interceptor.Funcs{
+		Get: func(ctx context.Context, cl client.WithWatch, key client.ObjectKey, obj client.Object, opts ...client.GetOption) error {
+			if reads.Add(1) == 1 {
+				return cl.Get(ctx, key, obj, opts...) // not found
+			}
+			return apierrors.NewServiceUnavailable("overloaded")
+		},
+	}).Build()
+	if err := c.Recheck(ctx, api, "standard", fp); !errors.Is(err, ErrClassChanged) {
+		t.Fatalf("check of a deleted class = %v, want ErrClassChanged", err)
+	}
+	c.waitRetired()
+	if _, ok := c.Cached("standard"); ok || l.closed.Load() != 1 || reads.Load() != 1 {
+		t.Fatalf("cached %v, closed %d, reads %d; want retired on the one read", ok, l.closed.Load(), reads.Load())
+	}
+}
+
+// panicCloser is a launcher whose Close panics.
+type panicCloser struct{ builtLauncher }
+
+func (*panicCloser) Close() error { panic("provider bug") }
+
+// A Close that panics is contained: the manager keeps running, the launcher is no
+// longer marked as retiring, and a lookup handed it afterwards is not stuck.
+func TestPanickingCloseIsContained(t *testing.T) {
+	bad := &panicCloser{}
+	c := New(func(*aeiv1.AgentProviderClass) (aei.Launcher, error) { return bad, nil })
+	if _, _, err := c.Get(context.Background(), baseClass()); err != nil {
+		t.Fatal(err)
+	}
+	c.Evict(baseClass().UID)
+	c.waitRetired()
+	c.mu.Lock()
+	left := len(c.retiring)
+	c.mu.Unlock()
+	if left != 0 {
+		t.Fatalf("%d launchers still marked as retiring after a panicking Close", left)
+	}
+	other := baseClass()
+	other.Name, other.UID = "other", "uid-other"
+	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+	defer cancel()
+	if _, _, err := c.Get(ctx, other); err != nil {
+		t.Fatalf("lookup after a panicking Close: %v", err)
 	}
 }
