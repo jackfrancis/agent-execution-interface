@@ -374,3 +374,85 @@ func TestKindDiscoveryUsesKubectlBin(t *testing.T) {
 		t.Errorf("kind-down would not delete the cluster KUBECTL_BIN is on:\n%s", out)
 	}
 }
+
+// TestSelectedKubectlReachesTheFixes: a KUBECTL_BIN given as a relative path is made
+// absolute, handed to the preflight, and kept in the grant the checker prints,
+// which still names it once run through make.
+func TestSelectedKubectlReachesTheFixes(t *testing.T) {
+	needKubectl(t)
+	real, _ := exec.LookPath("kubectl")
+	dir := t.TempDir()
+	if err := os.Symlink(real, filepath.Join(dir, "kubectl")); err != nil {
+		t.Fatal(err)
+	}
+	abs, _ := filepath.Abs(repo)
+	rel, err := filepath.Rel(abs, filepath.Join(dir, "kubectl"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	kc := kubeconfig(t, "admin")
+	out, err := makeDryRun(t, nil, "preflight", "KUBECONFIG="+kc, "KUBECTL_BIN="+rel)
+	want := filepath.Join(dir, "kubectl")
+	if err != nil || !strings.Contains(out, `PREFLIGHT_KUBECTL_BIN="`+want+`"`) || !strings.Contains(out, `KUBECTL="`+want+` --kubeconfig`) {
+		t.Fatalf("relative KUBECTL_BIN not made absolute for the preflight: err=%v\n%s", err, out)
+	}
+	// The checker's grant carries it, and make runs the helper with it.
+	check := isolated(exec.Command("go", "-C", "controller", "run", "./cmd/aei-preflight", "-kubeconfig", kc, "-context", "admin", "-kubectl-bin", want))
+	check.Stdin = strings.NewReader(`{"kind":"List","items":[` +
+		`{"kind":"AgentProviderClass","metadata":{"name":"isolated"},"spec":{"provider":"agent-sandbox","parameters":{"namespace":"{app}-runtime"}}},` +
+		`{"kind":"AgentApp","metadata":{"namespace":"gofer","name":"gofer"},"spec":{"providerClassName":"isolated"}}]}`)
+	report, _ := check.CombinedOutput()
+	emitted := regexp.MustCompile(`make allow-tenant .*?TENANT_APP=gofer`).FindString(string(report))
+	if !strings.Contains(emitted, "KUBECTL_BIN="+want) {
+		t.Fatalf("the grant does not name the selected kubectl: %q\n%s", emitted, report)
+	}
+	ran, err := isolated(exec.Command("sh", "-c", emitted+" -n --no-print-directory")).CombinedOutput()
+	if err != nil || !strings.Contains(string(ran), `KUBECTL="`+want+` --kubeconfig `+kc+` --context admin" hack/allowtenant/allow.sh`) {
+		t.Errorf("%s does not run the helper with the selected kubectl: err=%v\n%s", emitted, err, ran)
+	}
+}
+
+// TestDryRunTestRunsNoTests: make -n test prints the test commands without running
+// them (recording go and bash stubs first on PATH see no call), while still
+// recursing into the generated-code check to show it.
+func TestDryRunTestRunsNoTests(t *testing.T) {
+	dir := t.TempDir()
+	log := filepath.Join(dir, "calls")
+	for _, tool := range []string{"go", "bash"} {
+		stub := "#!/bin/sh\necho \"" + tool + " $*\" >> " + log + "\n"
+		if err := os.WriteFile(filepath.Join(dir, tool), []byte(stub), 0o755); err != nil {
+			t.Fatal(err)
+		}
+	}
+	needKubectl(t)
+	out, err := isolated(exec.Command("make", "-n", "--no-print-directory", "test", "KIND_CLUSTER=dev"), "PATH="+dir+":"+os.Getenv("PATH")).CombinedOutput()
+	if err != nil {
+		t.Fatalf("make -n test: %v\n%s", err, out)
+	}
+	if calls, _ := os.ReadFile(log); len(calls) > 0 {
+		t.Errorf("make -n test ran:\n%s", calls)
+	}
+	for _, want := range []string{"go test ./...", "cluster_test.sh", "zz_generated.deepcopy.go"} {
+		if !strings.Contains(string(out), want) {
+			t.Errorf("make -n test does not show %q:\n%s", want, out)
+		}
+	}
+}
+
+// TestProvidersListIsParsedOnce: a spaced PROVIDERS list installs and hints alike.
+func TestProvidersListIsParsedOnce(t *testing.T) {
+	dir := t.TempDir()
+	fake := filepath.Join(dir, "kubectl")
+	if err := os.WriteFile(fake, []byte("#!/bin/sh\ncase \"$*\" in *current-context*) echo kind-dev;; esac\n"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	for _, list := range []string{"k8s-job,agent-substrate", "k8s-job, agent-substrate", "k8s-job agent-substrate"} {
+		out, err := makeDryRun(t, nil, "providers", "PROVIDERS="+list, "KIND_CLUSTER=dev", "KUBECTL_BIN="+fake)
+		if err != nil {
+			t.Fatalf("%q: %v\n%s", list, err, out)
+		}
+		if !strings.Contains(out, "for p in k8s-job agent-substrate; do") || !strings.Contains(out, "snapshotLocation") {
+			t.Errorf("%q: the install loop and the durable hints do not both see agent-substrate:\n%s", list, out)
+		}
+	}
+}

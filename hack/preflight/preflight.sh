@@ -15,7 +15,8 @@
 # the cluster the fixes it prints must target: PREFLIGHT_KUBECONFIG and
 # PREFLIGHT_CONTEXT (its current context, resolved here, when empty),
 # PREFLIGHT_CONTEXT alone (a context of the default kubeconfig), or
-# PREFLIGHT_KIND_CLUSTER.
+# PREFLIGHT_KIND_CLUSTER; and PREFLIGHT_KUBECTL_BIN, the kubectl executable those
+# fixes must run when it is not the default.
 set -euo pipefail
 # kubectl and its flags, split once into an array, so a context added below stays
 # one argument whatever it holds.
@@ -61,4 +62,4 @@ fi
 # shellcheck disable=SC2086
 $CHECK -manager-namespace "${PREFLIGHT_MANAGER_NAMESPACE:-aei-system}" \
 	-kubeconfig "${PREFLIGHT_KUBECONFIG:-}" -context "$context" \
-	-kind-cluster "${PREFLIGHT_KIND_CLUSTER:-}" <"$inventory"
+	-kind-cluster "${PREFLIGHT_KIND_CLUSTER:-}" -kubectl-bin "${PREFLIGHT_KUBECTL_BIN:-}" <"$inventory"

@@ -19,6 +19,9 @@ REF="${AGENT_SUBSTRATE_REF:-main}"
 KIND_CLUSTER="${KIND_CLUSTER:-aei}"
 KIND="${KIND:-kind}"
 KUBECTL_BIN="${KUBECTL_BIN:-kubectl}"  # the kubectl executable the Makefile selected
+# A path (it holds a /) is made absolute, so it names the same executable from any
+# directory this script, or a tool it runs, works in. A bare name stays a PATH lookup.
+case "${KUBECTL_BIN}" in */*) case "${KUBECTL_BIN}" in /*) ;; *) KUBECTL_BIN="${PWD}/${KUBECTL_BIN#./}" ;; esac ;; esac
 ENGINE="${ENGINE:-$(command -v docker >/dev/null 2>&1 && echo docker || echo podman)}"
 CACHE_DIR="${CACHE_DIR:-hack/.cache/substrate}"
 REG_NAME="${REG_NAME:-kind-registry}"
@@ -132,7 +135,9 @@ KCFG="$(mktemp)"
 SHIM=""
 if [ "${KUBECTL_BIN}" != kubectl ]; then
 	SHIM="$(mktemp -d)"
-	ln -s "$(command -v "${KUBECTL_BIN}")" "${SHIM}/kubectl"
+	kb="$(command -v "${KUBECTL_BIN}")"
+	case "${kb}" in /*) ;; *) kb="${PWD}/${kb#./}" ;; esac  # a link resolves from its own directory
+	ln -s "${kb}" "${SHIM}/kubectl"
 fi
 trap 'rm -f "${KCFG}"; if [ -n "${SHIM}" ]; then rm -f "${SHIM}/kubectl"; rmdir "${SHIM}"; fi' EXIT
 ${KIND} get kubeconfig --name "${KIND_CLUSTER}" >"${KCFG}"

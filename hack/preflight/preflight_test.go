@@ -188,3 +188,13 @@ func TestGivenContextIsNotResolved(t *testing.T) {
 		t.Fatalf("code=%d calls=%q args=%q", r.code, r.calls, r.checkArgs)
 	}
 }
+
+// TestSelectedKubectlIsPassedOn: the kubectl executable the read used, when not the
+// default, goes to the checker for the fixes it prints.
+func TestSelectedKubectlIsPassedOn(t *testing.T) {
+	inv := `{"apiVersion":"v1","kind":"List","items":[]}`
+	r := preflight(t, cluster{crdOut: crdFound, invOut: inv, env: []string{"PREFLIGHT_KIND_CLUSTER=dev", "PREFLIGHT_KUBECTL_BIN=/opt/k8s/kubectl"}})
+	if r.code != 0 || !strings.Contains(r.checkArgs, "-kubectl-bin\n/opt/k8s/kubectl\n") {
+		t.Fatalf("code=%d args=%q", r.code, r.checkArgs)
+	}
+}

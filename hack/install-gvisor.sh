@@ -27,6 +27,9 @@ set -o errexit -o nounset -o pipefail
 KIND_CLUSTER="${KIND_CLUSTER:-aei}"
 KIND="${KIND:-kind}"
 KUBECTL_BIN="${KUBECTL_BIN:-kubectl}"  # the kubectl executable the Makefile selected
+# A path (it holds a /) is made absolute, so it names the same executable from any
+# directory this script, or a tool it runs, works in. A bare name stays a PATH lookup.
+case "${KUBECTL_BIN}" in */*) case "${KUBECTL_BIN}" in /*) ;; *) KUBECTL_BIN="${PWD}/${KUBECTL_BIN#./}" ;; esac ;; esac
 ENGINE="${ENGINE:-$(command -v docker >/dev/null 2>&1 && echo docker || echo podman)}"
 # A gVisor release point, as it appears under storage.googleapis.com/gvisor/releases/:
 # "release/latest", or a dated pin like "release/20261109". It must be 20260721 or

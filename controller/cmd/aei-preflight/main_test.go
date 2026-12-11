@@ -255,3 +255,29 @@ func TestUnsafeSelectorPrintsNoMakeCommand(t *testing.T) {
 		}
 	}
 }
+
+// TestFixesRunTheSelectedKubectl: a check read with a non-default kubectl prints
+// fixes that run it too (the grant through make's KUBECTL_BIN, the edit directly),
+// so both work as printed where no kubectl is on PATH.
+func TestFixesRunTheSelectedKubectl(t *testing.T) {
+	sa := `{"kind":"AgentProviderClass","metadata":{"name":"isolated"},"spec":{"provider":"agent-sandbox","parameters":{"namespace":"{app}-runtime","serviceAccount":"runner"},"tenants":[{"namespace":"gofer","app":"gofer"}]}}`
+	o := options{managerNS: "aei-system", kubeconfig: "/k/prod", context: "admin", kubectlBin: "/opt/k8s/kubectl"}
+	out, _ := preflightOn(t, o, list(isolatedNoTenants, goferApp))
+	if want := "make allow-tenant KUBECONFIG=/k/prod KUBE_CONTEXT=admin KUBECTL_BIN=/opt/k8s/kubectl CLASS=isolated"; !strings.Contains(out, want) {
+		t.Errorf("missing %q:\n%s", want, out)
+	}
+	out, _ = preflightOn(t, o, list(sa, goferApp))
+	if want := "/opt/k8s/kubectl --kubeconfig /k/prod --context admin edit agentproviderclasses.agents.x-k8s.io isolated"; !strings.Contains(out, want) {
+		t.Errorf("missing %q:\n%s", want, out)
+	}
+	// The default kubectl adds nothing.
+	o.kubectlBin = "kubectl"
+	if out, _ := preflightOn(t, o, list(isolatedNoTenants, goferApp)); strings.Contains(out, "KUBECTL_BIN") {
+		t.Errorf("default kubectl named in the fix:\n%s", out)
+	}
+	// One make refuses gets no make command.
+	o.kubectlBin = "/opt/my tools/kubectl"
+	if out, _ := preflightOn(t, o, list(isolatedNoTenants, goferApp)); strings.Contains(out, "make allow-tenant") || !strings.Contains(out, "move the kubectl executable to a plain path") {
+		t.Errorf("unsafe kubectl path:\n%s", out)
+	}
+}

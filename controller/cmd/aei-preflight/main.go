@@ -46,12 +46,29 @@ func main() {
 	flag.StringVar(&o.kubeconfig, "kubeconfig", "", "the kubeconfig file of the checked cluster, for the fixes this prints")
 	flag.StringVar(&o.context, "context", "", "the context within -kubeconfig (or, alone, of the default kubeconfig), for the fixes this prints")
 	flag.StringVar(&o.kindCluster, "kind-cluster", "", "the kind cluster checked, for the fixes this prints (instead of -kubeconfig)")
+	flag.StringVar(&o.kubectlBin, "kubectl-bin", "", "the kubectl executable the check read with, when not the default, for the fixes this prints")
 	flag.Parse()
 	os.Exit(run(os.Stdin, os.Stdout, o))
 }
 
 type options struct {
-	managerNS, kubeconfig, context, kindCluster string
+	managerNS, kubeconfig, context, kindCluster, kubectlBin string
+}
+
+// bin is the kubectl executable the fixes run.
+func (o options) bin() string {
+	if o.kubectlBin == "" {
+		return "kubectl"
+	}
+	return o.kubectlBin
+}
+
+// binArg is the make argument that selects the same kubectl, when not the default.
+func (o options) binArg() string {
+	if o.bin() == "kubectl" {
+		return ""
+	}
+	return " KUBECTL_BIN=" + shellQuote(o.kubectlBin)
 }
 
 // makeArgs selects the checked cluster on a make command line; unknown, it is a
@@ -63,13 +80,13 @@ func (o options) makeArgs() string {
 		if o.context != "" {
 			s += " KUBE_CONTEXT=" + shellQuote(o.context)
 		}
-		return s
+		return s + o.binArg()
 	case o.context != "":
-		return "KUBE_CONTEXT=" + shellQuote(o.context)
+		return "KUBE_CONTEXT=" + shellQuote(o.context) + o.binArg()
 	case o.kindCluster != "":
-		return "KIND_CLUSTER=" + shellQuote(o.kindCluster)
+		return "KIND_CLUSTER=" + shellQuote(o.kindCluster) + o.binArg()
 	}
-	return "KUBECONFIG=<the checked cluster's kubeconfig>"
+	return "KUBECONFIG=<the checked cluster's kubeconfig>" + o.binArg()
 }
 
 // makeSelector is what the Makefile accepts as a kubeconfig path, context or kind
@@ -79,7 +96,7 @@ var makeSelector = regexp.MustCompile(`^[A-Za-z0-9._:@/+=,-]*$`)
 
 // makeSafe reports whether the cluster selection can ride a make command line.
 func (o options) makeSafe() bool {
-	for _, s := range []string{o.kubeconfig, o.context, o.kindCluster} {
+	for _, s := range []string{o.kubeconfig, o.context, o.kindCluster, o.kubectlBin} {
 		if !makeSelector.MatchString(s) {
 			return false
 		}
@@ -94,7 +111,7 @@ func (o options) renameHint() string {
 		steps = append(steps, "move the kubeconfig file to a plain path")
 	}
 	if !makeSelector.MatchString(o.context) {
-		kubectl := "kubectl"
+		kubectl := shellQuote(o.bin())
 		if o.kubeconfig != "" {
 			kubectl += " --kubeconfig " + shellQuote(o.kubeconfig)
 		}
@@ -103,24 +120,28 @@ func (o options) renameHint() string {
 	if !makeSelector.MatchString(o.kindCluster) {
 		steps = append(steps, "use a kind cluster with a plain name")
 	}
+	if !makeSelector.MatchString(o.kubectlBin) {
+		steps = append(steps, "move the kubectl executable to a plain path")
+	}
 	return strings.Join(steps, " and ")
 }
 
 // kubectl is kubectl aimed at the checked cluster.
 func (o options) kubectl() string {
+	k := shellQuote(o.bin())
 	switch {
 	case o.kubeconfig != "":
-		s := "kubectl --kubeconfig " + shellQuote(o.kubeconfig)
+		s := k + " --kubeconfig " + shellQuote(o.kubeconfig)
 		if o.context != "" {
 			s += " --context " + shellQuote(o.context)
 		}
 		return s
 	case o.context != "":
-		return "kubectl --context " + shellQuote(o.context)
+		return k + " --context " + shellQuote(o.context)
 	case o.kindCluster != "":
-		return "kubectl --context " + shellQuote("kind-"+o.kindCluster)
+		return k + " --context " + shellQuote("kind-"+o.kindCluster)
 	}
-	return "kubectl --kubeconfig <the checked cluster's kubeconfig>"
+	return k + " --kubeconfig <the checked cluster's kubeconfig>"
 }
 
 var shellSafe = regexp.MustCompile(`^[A-Za-z0-9_./:@%+=,-]+$`)

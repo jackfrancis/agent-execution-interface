@@ -105,6 +105,16 @@ endif
 ifneq ($(call SELECTOR_BAD,$(KUBECTL_BIN)),)
 $(error KUBECTL_BIN $(SELECTOR_ERROR))
 endif
+# A KUBECTL_BIN given as a path (it holds a /) is made absolute here, once, so every
+# user gets the same executable: recipes, the scripts (some of which change
+# directory, or link it from a temporary one) and the fixes the preflight prints. A
+# bare name stays a PATH lookup.
+ifneq ($(findstring /,$(KUBECTL_BIN)),)
+override KUBECTL_BIN := $(abspath $(KUBECTL_BIN))
+ifneq ($(call SELECTOR_BAD,$(KUBECTL_BIN)),)
+$(error KUBECTL_BIN (as an absolute path) $(SELECTOR_ERROR))
+endif
+endif
 # Target cluster. Defaults to the kind cluster of your CURRENT kube context (so
 # `make dev-up` installs into the cluster you are already on — e.g. kind-gofer),
 # falling back to "aei". Override explicitly with KIND_CLUSTER=<name>.
@@ -182,8 +192,10 @@ ALLOW_TENANT  = KUBECTL="$(KUBECTL)" hack/allowtenant/allow.sh
 # (hack/preflight). The fixes it prints target the cluster it checked. deploy and
 # dev-up run it before changing anything; PREFLIGHT=skip skips it there.
 # The fixes name the cluster kubectl actually read: the kubeconfig file and context,
-# the kind cluster when the context is its own, or else the context alone.
-PREFLIGHT_RUN = KUBECTL="$(KUBECTL)" $(if $(KUBECONFIG_GIVEN),PREFLIGHT_KUBECONFIG="$(KUBECONFIG_PATH)" \
+# the kind cluster when the context is its own, or else the context alone; and the
+# kubectl executable when it is not the default one.
+PREFLIGHT_RUN = KUBECTL="$(KUBECTL)" $(if $(filter-out kubectl,$(KUBECTL_BIN)),PREFLIGHT_KUBECTL_BIN="$(KUBECTL_BIN)") \
+	$(if $(KUBECONFIG_GIVEN),PREFLIGHT_KUBECONFIG="$(KUBECONFIG_PATH)" \
 	PREFLIGHT_CONTEXT="$(KUBE_CONTEXT)",$(if $(filter kind-$(KIND_CLUSTER),$(KUBE_CONTEXT)),PREFLIGHT_KIND_CLUSTER="$(KIND_CLUSTER)",\
 	PREFLIGHT_CONTEXT="$(KUBE_CONTEXT)")) hack/preflight/preflight.sh
 PREFLIGHT_GATE = [ "$(PREFLIGHT)" = skip ] || { echo "preflight: checking what the provider-class policy would refuse..."; \
@@ -221,6 +233,10 @@ SAMPLES       := controller/config/samples
 # capability, not a platform. `make dev-up` applies these when PROVIDERS is set; it
 # does NOT install the upstream substrates themselves.
 PROVIDERS     ?=
+# PROVIDER_LIST is PROVIDERS parsed once, commas and spaces alike as separators
+# ("k8s-job,agent-substrate" or "k8s-job, agent-substrate"), for every decision on it.
+comma         := ,
+PROVIDER_LIST  = $(strip $(subst $(comma), ,$(PROVIDERS)))
 # The agent-sandbox release that `make install-agent-sandbox` applies (upstream's
 # Standard Install: core + extensions). Bump it as new releases land, or override
 # per run: make install-agent-sandbox AGENT_SANDBOX_VERSION=v1.0.10
@@ -607,7 +623,7 @@ allow-tenant: check-cluster ## let a namespace/app use a provider class: CLASS=<
 # admin's edit) says which namespaces and apps may use it.
 .PHONY: providers
 providers: check-cluster ## wire default AgentProviderClasses for PROVIDERS=<name,…> (literal provider names)
-	@for p in $$(echo "$(PROVIDERS)" | tr ',' ' '); do \
+	@for p in $(PROVIDER_LIST); do \
 		echo "wiring provider class for '$$p'"; \
 		case "$$p" in \
 			k8s-job) $(INSTALL_K8S_JOB) || exit 1;; \
@@ -621,7 +637,7 @@ providers: check-cluster ## wire default AgentProviderClasses for PROVIDERS=<nam
 	done
 	@# On a line of its own: make -n runs any line that recurses, so the sub-make
 	@# must not share one with the writes above. durable-class-hints only reads.
-	@case ",$(PROVIDERS)," in *,agent-substrate,*) $(MAKE) $(SUBMAKE_ARGS) durable-class-hints;; esac
+	@case " $(PROVIDER_LIST) " in *" agent-substrate "*) $(MAKE) $(SUBMAKE_ARGS) durable-class-hints;; esac
 
 # provider is the singular convenience over `providers`: install ONE provider's
 # default (trait-named) class on the target cluster. Provider classes are
@@ -822,8 +838,15 @@ GO_MODULES ?= . controller providers aeiruntime conformance sdks/go
 # and says how to fetch them.
 ENVTEST_K8S_VERSION ?= 1.37.0
 
+# test is three steps, so make -n test only prints what they would run: make -n
+# runs a line that recurses, so the generated-code sub-make has a line of its own,
+# apart from the Go and AKS test commands.
 .PHONY: test
-test: ## run every Go module's tests (controller envtest included) and the generated-code check
+test: test-go test-generate test-aks ## run every Go module's tests (controller envtest included), the generated-code check and the AKS script tests
+	@echo "all tests passed."
+
+.PHONY: test-go
+test-go: ## run every Go module's tests, the controller's envtest suite included
 	@assets="$${KUBEBUILDER_ASSETS:-}"; \
 	if [ -z "$$assets" ] && command -v setup-envtest >/dev/null 2>&1; then \
 		assets=$$(setup-envtest use -i -p path "$(ENVTEST_K8S_VERSION)" 2>/dev/null || true); \
@@ -845,12 +868,12 @@ test: ## run every Go module's tests (controller envtest included) and the gener
 		echo "── go test $$m"; \
 		( cd "$$m" && KUBEBUILDER_ASSETS="$$assets" go test ./... ) || failed="$$failed $$m"; \
 	done; \
-	echo "── controller generated code"; \
-	$(MAKE) --no-print-directory -C controller verify-generate || failed="$$failed verify-generate"; \
-	echo "── hack/aks/cluster_test.sh"; \
-	bash hack/aks/cluster_test.sh >/dev/null || failed="$$failed test-aks"; \
-	if [ -n "$$failed" ]; then echo "FAILED:$$failed"; exit 1; fi; \
-	echo "all tests passed."
+	if [ -n "$$failed" ]; then echo "FAILED go test in:$$failed"; exit 1; fi
+
+.PHONY: test-generate
+test-generate: ## fail if the controller's committed generated code differs from what its Go types generate
+	@echo "── controller generated code"
+	@$(MAKE) --no-print-directory -C controller verify-generate
 
 ## ── diagnostics ───────────────────────────────────────────────────────────────
 
