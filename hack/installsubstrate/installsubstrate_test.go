@@ -13,6 +13,26 @@ import (
 
 const script = "../install-agent-substrate.sh"
 
+// isolatedEnv is a subprocess environment built from nothing: none of the caller's
+// variables (no KUBECTL_BIN, KUBECONFIG, PROVIDER, SUBSTRATE_REGISTRY, ...) reach
+// the script. It gets the given PATH, a HOME and TMPDIR of its own, an empty
+// kubeconfig of its own, and then only the variables a test sets.
+func isolatedEnv(t *testing.T, root, path string, vars ...string) []string {
+	t.Helper()
+	home := filepath.Join(root, "home")
+	tmp := filepath.Join(root, "tmp")
+	for _, d := range []string{home, tmp} {
+		if err := os.MkdirAll(d, 0o755); err != nil {
+			t.Fatal(err)
+		}
+	}
+	kubeconfig := filepath.Join(home, "kubeconfig")
+	if err := os.WriteFile(kubeconfig, []byte("apiVersion: v1\nkind: Config\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	return append([]string{"PATH=" + path, "HOME=" + home, "TMPDIR=" + tmp, "KUBECONFIG=" + kubeconfig}, vars...)
+}
+
 func write(t *testing.T, path, content string) {
 	t.Helper()
 	if err := os.MkdirAll(filepath.Dir(path), 0o755); err != nil {
@@ -53,8 +73,7 @@ func TestRelativeKubectlBinReachesUpstream(t *testing.T) {
 
 	cmd := exec.Command("bash", abs)
 	cmd.Dir = work
-	cmd.Env = append(os.Environ(),
-		"PATH="+path+":"+stubs+":/usr/bin:/bin",
+	cmd.Env = isolatedEnv(t, root, path+":"+stubs+":/usr/bin:/bin",
 		"KUBECTL_BIN=./tools/kubectl", "KIND="+filepath.Join(stubs, "kind"), "ENGINE="+filepath.Join(stubs, "engine"),
 		"CACHE_DIR="+cache, "KIND_CLUSTER=dev")
 	out, err := cmd.CombinedOutput()
@@ -101,9 +120,9 @@ func TestUpstreamGetsNoMakeState(t *testing.T) {
 		"#!/bin/sh\necho \"MAKEFLAGS=${MAKEFLAGS-unset} MFLAGS=${MFLAGS-unset} MAKELEVEL=${MAKELEVEL-unset}\" > "+log+"\n")
 	cmd := exec.Command("bash", abs)
 	cmd.Dir = root
-	cmd.Env = append(append(os.Environ(), makeState...),
-		"PATH="+stubs+":/usr/bin:/bin", "KIND="+filepath.Join(stubs, "kind"), "ENGINE="+filepath.Join(stubs, "engine"),
-		"CACHE_DIR="+cache, "KIND_CLUSTER=dev")
+	cmd.Env = append(isolatedEnv(t, root, stubs+":/usr/bin:/bin",
+		"KUBECTL_BIN="+filepath.Join(stubs, "kubectl"), "KIND="+filepath.Join(stubs, "kind"), "ENGINE="+filepath.Join(stubs, "engine"),
+		"CACHE_DIR="+cache, "KIND_CLUSTER=dev"), makeState...)
 	if out, err := cmd.CombinedOutput(); err != nil {
 		t.Fatalf("install-agent-substrate.sh: %v\n%s", err, out)
 	}
@@ -130,7 +149,10 @@ func TestUpstreamMakeGetsNoProviderOverride(t *testing.T) {
 	write(t, filepath.Join(cache, "hack", "run-tool.sh"), "#!/bin/sh\necho localhost:5001/ateom-gvisor-x@sha256:0\n")
 	cmd := exec.Command("bash", abs)
 	cmd.Dir = root
-	cmd.Env = append(append(os.Environ(), makeState...), "PATH="+stubs+":"+os.Getenv("PATH"), "CACHE_DIR="+cache)
+	// PATH keeps the caller's directories after the stubs, for the real make (and
+	// bash, mktemp, ...) under test; no variable of the caller's comes along.
+	cmd.Env = append(isolatedEnv(t, root, stubs+":"+os.Getenv("PATH"),
+		"CACHE_DIR="+cache, "SUBSTRATE_REGISTRY=localhost:5001"), makeState...)
 	out, err := cmd.Output()
 	if err != nil {
 		t.Fatalf("build-ateom-image.sh: %v\n%s", err, out)
