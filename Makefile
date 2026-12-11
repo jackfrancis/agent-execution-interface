@@ -84,32 +84,19 @@ KIND          ?= kind
 ifeq ($(ENGINE),podman)
 export KIND_EXPERIMENTAL_PROVIDER := podman
 endif
-# Target cluster. Defaults to the kind cluster of your CURRENT kube context (so
-# `make dev-up` installs into the cluster you are already on — e.g. kind-gofer),
-# falling back to "aei". Override explicitly with KIND_CLUSTER=<name>.
-CURRENT_KIND_CLUSTER := $(shell kubectl config current-context 2>/dev/null | sed -n 's/^kind-//p')
-KIND_CLUSTER  ?= $(if $(CURRENT_KIND_CLUSTER),$(CURRENT_KIND_CLUSTER),aei)
-# A kubeconfig FILE passed on the make command line (KUBECONFIG=<file>) retargets every
-# kubectl command at that cluster instead of kind. Only the command line counts: a
-# KUBECONFIG merely exported in your shell leaves the kind default alone, so the dev
-# loop cannot wander onto another cluster. KUBE_CONTEXT picks a context within the
-# file; not given, it is the file's current context, read ONCE here and exported, so
-# every command of this run and of its sub-makes (a preflight's reads and the
-# deploy's writes alike) uses that one context even if the file's current context
-# changes meanwhile.
-KUBECONFIG_GIVEN := $(filter command line,$(origin KUBECONFIG))
 # The kubeconfig path, the context, the kind cluster and the kubectl binary are
 # written into shell recipes and into KUBECTL, a string the recipes and the hack/
-# scripts split on whitespace. A context can come from a kubeconfig file's own
-# content. So each must be a plain value, checked here BEFORE any shell sees it:
-# letters, digits and . _ - : @ / + = , only (an EKS context ARN and a GKE context
-# name fit). SELECTOR_BAD,<value> is nonempty for anything else.
+# scripts split on whitespace. A context or kind cluster can come from a kubeconfig
+# file's own content. So each must be a plain value, checked here BEFORE any shell
+# sees it: letters, digits and . _ - : @ / + = , only (an EKS context ARN and a GKE
+# context name fit). SELECTOR_BAD,<value> is nonempty for anything else.
 SELECTOR_CHARS := a b c d e f g h i j k l m n o p q r s t u v w x y z A B C D E F G H I J K L M N O P Q R S T U V W X Y Z 0 1 2 3 4 5 6 7 8 9 . _ - : @ / + = ,
 SELECTOR_STRIP = $(if $(2),$(call SELECTOR_STRIP,$(subst $(firstword $(2)),,$(1)),$(wordlist 2,$(words $(2)),$(2))),$(1))
 SELECTOR_BAD   = $(or $(filter-out 0 1,$(words $(1))),$(call SELECTOR_STRIP,$(1),$(SELECTOR_CHARS)))
 SELECTOR_ERROR = must be a plain value (letters, digits and . _ - : @ / + = , only), because these targets write it into shell commands
-# KUBECTL is assembled here from KUBECTL_BIN (the kubectl executable, which may be
-# overridden) and the selected cluster's flags, which must not be: a KUBECTL given
+# KUBECTL is assembled below from KUBECTL_BIN (the kubectl executable, which may be
+# overridden, and which every kubectl use here runs, the kind-cluster discovery
+# included) and the selected cluster's flags, which must not be: a KUBECTL given
 # from outside would replace the flags and act on a cluster no check verified.
 KUBECTL_BIN ?= kubectl
 ifneq ($(origin KUBECTL),undefined)
@@ -118,22 +105,39 @@ endif
 ifneq ($(call SELECTOR_BAD,$(KUBECTL_BIN)),)
 $(error KUBECTL_BIN $(SELECTOR_ERROR))
 endif
+# Target cluster. Defaults to the kind cluster of your CURRENT kube context (so
+# `make dev-up` installs into the cluster you are already on — e.g. kind-gofer),
+# falling back to "aei". Override explicitly with KIND_CLUSTER=<name>.
+CURRENT_KIND_CLUSTER := $(shell $(KUBECTL_BIN) config current-context 2>/dev/null | sed -n 's/^kind-//p')
+KIND_CLUSTER  ?= $(if $(CURRENT_KIND_CLUSTER),$(CURRENT_KIND_CLUSTER),aei)
 ifneq ($(call SELECTOR_BAD,$(KIND_CLUSTER)),)
 $(error KIND_CLUSTER $(SELECTOR_ERROR))
 endif
+# A kubeconfig FILE passed on the make command line (KUBECONFIG=<file>) retargets every
+# kubectl command at that cluster instead of kind. Only the command line counts: a
+# KUBECONFIG merely exported in your shell leaves the kind default alone, so the dev
+# loop cannot wander onto another cluster. KUBECONFIG_PATH is its absolute path, the
+# only form used below; both it and the path as given must be plain values (the
+# check on the absolute path alone could miss a part of the given path it drops).
+# KUBE_CONTEXT picks a context within the file; not given, it is the file's current
+# context, read ONCE here and exported (and SUBMAKE passes it on), so every command
+# of this run and of its sub-makes (a preflight's reads and the deploy's writes
+# alike) uses that one context even if the file's current context changes meanwhile.
+KUBECONFIG_GIVEN := $(filter command line,$(origin KUBECONFIG))
 ifneq ($(KUBECONFIG_GIVEN),)
-ifneq ($(call SELECTOR_BAD,$(abspath $(KUBECONFIG))),)
-$(error KUBECONFIG (as an absolute path) $(SELECTOR_ERROR). Move the file to a plain path)
+ifneq ($(call SELECTOR_BAD,$(KUBECONFIG))$(call SELECTOR_BAD,$(abspath $(KUBECONFIG))),)
+$(error KUBECONFIG $(SELECTOR_ERROR), as given and as an absolute path. Move the file to a plain path)
 endif
+KUBECONFIG_PATH := $(abspath $(KUBECONFIG))
 endif
 # An empty KUBE_CONTEXT (given as KUBE_CONTEXT=, or exported empty) counts as not
 # given: it would otherwise drop --context, and kubectl would follow whatever
 # context is current when each command runs.
 ifeq ($(strip $(KUBE_CONTEXT)),)
 ifneq ($(KUBECONFIG_GIVEN),)
-override KUBE_CONTEXT := $(shell $(KUBECTL_BIN) --kubeconfig '$(abspath $(KUBECONFIG))' config current-context 2>/dev/null)
+override KUBE_CONTEXT := $(shell $(KUBECTL_BIN) --kubeconfig '$(KUBECONFIG_PATH)' config current-context 2>/dev/null)
 ifeq ($(KUBE_CONTEXT),)
-$(error could not read the current context of KUBECONFIG=$(KUBECONFIG) (is it a kubeconfig file with a current context?). Name the context with KUBE_CONTEXT=<context>)
+$(error could not read the current context of KUBECONFIG=$(KUBECONFIG_PATH) (is it a kubeconfig file with a current context?). Name the context with KUBE_CONTEXT=<context>)
 endif
 else
 override KUBE_CONTEXT := kind-$(KIND_CLUSTER)
@@ -145,10 +149,16 @@ $(error KUBE_CONTEXT $(SELECTOR_ERROR). Rename the context (kubectl config renam
 endif
 # Every kubectl command is pinned to that one cluster; check-cluster (a dep
 # of the install targets) validates it exists and echoes the resolved target.
-KUBECTL       := $(KUBECTL_BIN) $(if $(KUBECONFIG_GIVEN),--kubeconfig $(abspath $(KUBECONFIG))) --context $(KUBE_CONTEXT)
+KUBECTL       := $(KUBECTL_BIN) $(if $(KUBECONFIG_GIVEN),--kubeconfig $(KUBECONFIG_PATH)) --context $(KUBE_CONTEXT)
+# SUBMAKE runs this Makefile again for another target, pinned to the same cluster.
+# The context must be passed on its command line: one given empty to the outer make
+# (KUBE_CONTEXT=) stays in make's recursive flags and would beat the exported value,
+# so a sub-make would read the file's current context again. Every sub-make of this
+# Makefile goes through it.
+SUBMAKE       = $(MAKE) KUBE_CONTEXT=$(KUBE_CONTEXT) KIND_CLUSTER=$(KIND_CLUSTER)
 # How messages name the target, and the argument that selects it again.
-TARGET        = $(if $(KUBECONFIG_GIVEN),the cluster in $(KUBECONFIG),kind cluster '$(KIND_CLUSTER)')
-TARGET_ARG    = $(if $(KUBECONFIG_GIVEN),KUBECONFIG=$(KUBECONFIG),KIND_CLUSTER=$(KIND_CLUSTER))
+TARGET        = $(if $(KUBECONFIG_GIVEN),the cluster in $(KUBECONFIG_PATH),kind cluster '$(KIND_CLUSTER)')
+TARGET_ARG    = $(if $(KUBECONFIG_GIVEN),KUBECONFIG=$(KUBECONFIG_PATH) KUBE_CONTEXT=$(KUBE_CONTEXT),KIND_CLUSTER=$(KIND_CLUSTER))
 # The platform `make image` builds for (e.g. linux/amd64 for a cloud cluster built from
 # an arm64 laptop). Empty builds for the engine's own platform, which is what kind runs.
 PLATFORM      ?=
@@ -171,7 +181,7 @@ ALLOW_TENANT  = KUBECTL="$(KUBECTL)" hack/allowtenant/allow.sh
 # dev-up run it before changing anything; PREFLIGHT=skip skips it there.
 # The fixes name the cluster kubectl actually read: the kubeconfig file and context,
 # the kind cluster when the context is its own, or else the context alone.
-PREFLIGHT_RUN = KUBECTL="$(KUBECTL)" $(if $(KUBECONFIG_GIVEN),PREFLIGHT_KUBECONFIG="$(abspath $(KUBECONFIG))" \
+PREFLIGHT_RUN = KUBECTL="$(KUBECTL)" $(if $(KUBECONFIG_GIVEN),PREFLIGHT_KUBECONFIG="$(KUBECONFIG_PATH)" \
 	PREFLIGHT_CONTEXT="$(KUBE_CONTEXT)",$(if $(filter kind-$(KIND_CLUSTER),$(KUBE_CONTEXT)),PREFLIGHT_KIND_CLUSTER="$(KIND_CLUSTER)",\
 	PREFLIGHT_CONTEXT="$(KUBE_CONTEXT)")) hack/preflight/preflight.sh
 PREFLIGHT_GATE = [ "$(PREFLIGHT)" = skip ] || { echo "preflight: checking what the provider-class policy would refuse..."; \
@@ -296,7 +306,7 @@ help: ## list targets
 .PHONY: require-kind
 require-kind:
 	@[ -z "$(KUBECONFIG_GIVEN)" ] || { \
-		echo "ERROR: '$(MAKECMDGOALS)' includes a kind-only step, but KUBECONFIG=$(KUBECONFIG) targets another cluster."; \
+		echo "ERROR: '$(MAKECMDGOALS)' includes a kind-only step, but KUBECONFIG=$(KUBECONFIG_PATH) targets another cluster."; \
 		echo "       On a non-kind cluster: push the image (make push IMG=...), then make deploy KUBECONFIG=... IMG=..."; \
 		exit 1; }
 	@# A kind-only step acts on the nodes of KIND_CLUSTER (create, tune, load) and on
@@ -371,12 +381,12 @@ kind-down: require-kind ## delete the kind cluster
 .PHONY: check-cluster
 check-cluster: ## verify the target cluster is reachable (echoes the resolved target)
 ifneq ($(KUBECONFIG_GIVEN),)
-	@[ -f "$(abspath $(KUBECONFIG))" ] || { echo "ERROR: kubeconfig not found: $(abspath $(KUBECONFIG))"; exit 1; }
+	@[ -f "$(KUBECONFIG_PATH)" ] || { echo "ERROR: kubeconfig not found: $(KUBECONFIG_PATH)"; exit 1; }
 	@$(KUBECTL) get --raw /version >/dev/null 2>&1 || { \
-		echo "ERROR: cannot reach the cluster in $(KUBECONFIG)$(if $(KUBE_CONTEXT), (context $(KUBE_CONTEXT)))."; \
+		echo "ERROR: cannot reach the cluster in $(KUBECONFIG_PATH)$(if $(KUBE_CONTEXT), (context $(KUBE_CONTEXT)))."; \
 		echo "contexts in that file:"; $(KUBECTL) config get-contexts -o name 2>/dev/null | sed 's/^/  - /'; \
 		exit 1; }
-	@echo "→ targeting context '$$($(KUBECTL) config view --minify -o jsonpath='{.current-context}')' at $$($(KUBECTL) config view --minify -o jsonpath='{.clusters[0].cluster.server}') ($(KUBECONFIG))"
+	@echo "→ targeting context '$$($(KUBECTL) config view --minify -o jsonpath='{.current-context}')' at $$($(KUBECTL) config view --minify -o jsonpath='{.clusters[0].cluster.server}') ($(KUBECONFIG_PATH))"
 else
 	@kubectl config get-contexts -o name 2>/dev/null | grep -qx kind-$(KIND_CLUSTER) || { \
 		echo "ERROR: kube context 'kind-$(KIND_CLUSTER)' not found — AEI would install nowhere."; \
@@ -407,7 +417,7 @@ image: ## build the manager image (context = repo root); PLATFORM=linux/amd64 cr
 push: ## build + push the manager image: IMG=<registry>/aei-manager:<tag> [PLATFORM=linux/amd64]
 	@case "$(IMG)" in localhost/*) \
 		echo "ERROR: IMG=$(IMG) is the kind dev tag. Set IMG=<registry>/aei-manager:<tag>."; exit 1;; esac
-	$(MAKE) image IMG=$(IMG) PLATFORM=$(PLATFORM)
+	$(SUBMAKE) image IMG=$(IMG) PLATFORM=$(PLATFORM)
 	$(ENGINE) push $(IMG)
 
 .PHONY: load
@@ -440,7 +450,7 @@ deploy: check-cluster ## preflight, provision/reuse the signing key, install CRD
 		echo "If its pod is ImagePullBackOff, the image '$(IMG)' is not available to $(TARGET):"; \
 		echo "  kind: make load $(TARGET_ARG)      other clusters: make push IMG=<registry>/aei-manager:<tag>"; \
 		exit 1; }
-	@[ -z "$(PROVIDERS)" ] || $(MAKE) providers PROVIDERS="$(PROVIDERS)"
+	@[ -z "$(PROVIDERS)" ] || $(SUBMAKE) providers PROVIDERS="$(PROVIDERS)"
 	@echo "AEI is up on $(TARGET). App devs: 'make public-key $(TARGET_ARG)', then register + smoke."
 
 # preflight is the check deploy and dev-up run first, on its own: run it against a
@@ -473,7 +483,7 @@ undeploy: ## remove the operator (leaves the cluster running)
 dev-up: require-kind ## create the cluster if needed, preflight, provision/reuse the signing key, build+load+deploy AEI
 	@$(call KIND_ENDPOINT_CHECK,create); \
 	if [ -n "$$exists" ]; then $(PREFLIGHT_GATE); fi
-	@$(MAKE) --no-print-directory kind-up image load KIND_CLUSTER="$(KIND_CLUSTER)"
+	@$(SUBMAKE) --no-print-directory kind-up image load KIND_CLUSTER="$(KIND_CLUSTER)"
 	@$(AUTHORITY_NS)
 	@$(AUTHORITY) provision
 	$(APPLY_INSTALL)
@@ -481,7 +491,7 @@ dev-up: require-kind ## create the cluster if needed, preflight, provision/reuse
 	@$(KUBECTL) -n aei-system rollout restart deploy/aei-controller
 	@$(AUTHORITY) activate || { \
 		echo; echo "controller not ready — check: $(KUBECTL) -n aei-system get pods"; exit 1; }
-	@[ -z "$(PROVIDERS)" ] || $(MAKE) providers KIND_CLUSTER="$(KIND_CLUSTER)" PROVIDERS="$(PROVIDERS)"
+	@[ -z "$(PROVIDERS)" ] || $(SUBMAKE) providers KIND_CLUSTER="$(KIND_CLUSTER)" PROVIDERS="$(PROVIDERS)"
 	@echo "AEI is up on kind cluster '$(KIND_CLUSTER)'. App devs: 'make public-key', then register + smoke."
 
 .PHONY: dev-down
@@ -603,7 +613,7 @@ providers: check-cluster ## wire default AgentProviderClasses for PROVIDERS=<nam
 				$(APPLY_ISOLATED_CLASS) || exit 1;; \
 			agent-substrate) $(KUBECTL) apply -f controller/config/rbac/agent-substrate.yaml || exit 1; \
 				$(CLASS_APPLY) durable $(SAMPLES)/agentproviderclass-agent-substrate.yaml || exit 1; \
-				$(MAKE) durable-class-hints KIND_CLUSTER=$(KIND_CLUSTER);; \
+				$(SUBMAKE) durable-class-hints KIND_CLUSTER=$(KIND_CLUSTER);; \
 			"") ;; \
 			*) echo "  unknown provider '$$p' (known: k8s-job, agent-sandbox, agent-substrate)"; exit 1;; \
 		esac; \
@@ -619,7 +629,7 @@ providers: check-cluster ## wire default AgentProviderClasses for PROVIDERS=<nam
 .PHONY: provider
 provider: ## install ONE provider's default class: PROVIDER=<k8s-job|agent-sandbox|agent-substrate>
 	@test -n "$(PROVIDER)" || { echo "usage: make provider PROVIDER=<k8s-job|agent-sandbox|agent-substrate>"; exit 1; }
-	@$(MAKE) providers PROVIDERS="$(PROVIDER)" KIND_CLUSTER="$(KIND_CLUSTER)"
+	@$(SUBMAKE) providers PROVIDERS="$(PROVIDER)" KIND_CLUSTER="$(KIND_CLUSTER)"
 
 .PHONY: install-agent-sandbox
 install-agent-sandbox: check-cluster ## install upstream agent-sandbox (core + extensions) at AGENT_SANDBOX_VERSION
@@ -718,7 +728,7 @@ agent-substrate-enable: require-kind-cluster ## make durable ready: RBAC, namesp
 		|| echo "  (aei-controller not deployed; it will read the configured class on next start)"
 	@$(KUBECTL) -n aei-system rollout status deploy/aei-controller --timeout=120s 2>/dev/null || true
 	@echo "agent-substrate enabled (durable class configured)."
-	@$(MAKE) durable-class-hints KIND_CLUSTER="$(KIND_CLUSTER)"
+	@$(SUBMAKE) durable-class-hints KIND_CLUSTER="$(KIND_CLUSTER)"
 
 # durable-class-hints warns when the 'durable' class lacks the ate infra params AEI
 # needs to auto-provision an app's actor (the sample ships them empty). Shared by

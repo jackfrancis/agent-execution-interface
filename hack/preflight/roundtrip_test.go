@@ -90,7 +90,7 @@ func TestEmittedGrantRunsOnTheCheckedCluster(t *testing.T) {
 		`{"kind":"AgentProviderClass","metadata":{"name":"isolated"},"spec":{"provider":"agent-sandbox","parameters":{"namespace":"{app}-runtime"}}},` +
 		`{"kind":"AgentApp","metadata":{"namespace":"gofer","name":"gofer"},"spec":{"providerClassName":"isolated"}}]}`)
 	report, _ := check.CombinedOutput()
-	emitted := regexp.MustCompile(`make allow-tenant [^.]*TENANT_APP=gofer`).FindString(string(report))
+	emitted := regexp.MustCompile(`make allow-tenant .*?TENANT_APP=gofer`).FindString(string(report))
 	if emitted == "" {
 		t.Fatalf("no allow-tenant command in:\n%s", report)
 	}
@@ -162,7 +162,9 @@ func TestUnsafeSelectorsAreRefused(t *testing.T) {
 	}{
 		{[]string{"allow-tenant", "KUBECONFIG=" + kc, "KUBE_CONTEXT=prod admin"}, nil, "KUBE_CONTEXT must be a plain value"},
 		{[]string{"allow-tenant", "KUBECONFIG=" + kc, "KUBE_CONTEXT=it's"}, nil, "KUBE_CONTEXT must be a plain value"},
-		{[]string{"deploy", "KUBECONFIG=x';touch " + marker("from-path") + ";'"}, nil, "KUBECONFIG (as an absolute path) must be a plain value"},
+		{[]string{"deploy", "KUBECONFIG=x';touch " + marker("from-path") + ";'"}, nil, "KUBECONFIG must be a plain value"},
+		// abspath drops the unsafe component here; the path as given is checked too.
+		{[]string{"deploy", "KUBECONFIG=" + filepath.Dir(kc) + "/x;touch " + marker("from-dropped") + "/../kubeconfig"}, nil, "KUBECONFIG must be a plain value"},
 		{[]string{"deploy", "KUBECONFIG=" + evil}, nil, "KUBE_CONTEXT must be a plain value"},
 		{[]string{"smoke", "KIND_CLUSTER=dev;touch " + marker("from-kind")}, nil, "KIND_CLUSTER must be a plain value"},
 		{[]string{"smoke", "KIND_CLUSTER=dev", "KUBECTL_BIN=kubectl;touch " + marker("from-bin")}, nil, "KUBECTL_BIN must be a plain value"},
@@ -201,29 +203,82 @@ func TestKubectlBinIsUsed(t *testing.T) {
 
 // TestSubMakeKeepsThePinnedContext: a recipe that switches the kubeconfig's current
 // context between make's start and a sub-make (as another terminal could) does not
-// move the sub-make: it inherits the context the outer make pinned.
+// move the sub-make: SUBMAKE passes it the context the outer make pinned. That
+// holds also when the outer make was given KUBE_CONTEXT= (empty), which stays in
+// make's recursive flags and would otherwise beat the exported value.
 func TestSubMakeKeepsThePinnedContext(t *testing.T) {
 	needKubectl(t)
-	kc := kubeconfig(t, "admin")
-	extra := filepath.Join(t.TempDir(), "extra.mk")
-	mk := "pin-outer:\n" +
-		"\t@kubectl --kubeconfig $(KUBECONFIG) config use-context other >/dev/null\n" +
-		"\t@$(MAKE) --no-print-directory -f Makefile -f $(EXTRA) pin-inner\n" +
-		"pin-inner:\n" +
-		"\t@echo 'inner-context=$(KUBE_CONTEXT)'\n" +
-		"\t@echo 'inner-kubectl=$(KUBECTL)'\n"
-	if err := os.WriteFile(extra, []byte(mk), 0o644); err != nil {
+	for _, outer := range [][]string{nil, {"KUBE_CONTEXT="}} {
+		kc := kubeconfig(t, "admin")
+		extra := filepath.Join(t.TempDir(), "extra.mk")
+		mk := "pin-outer:\n" +
+			"\t@kubectl --kubeconfig $(KUBECONFIG) config use-context other >/dev/null\n" +
+			"\t@$(SUBMAKE) --no-print-directory -f Makefile -f $(EXTRA) pin-inner\n" +
+			"pin-inner:\n" +
+			"\t@echo 'inner-context=$(KUBE_CONTEXT)'\n" +
+			"\t@echo 'inner-kubectl=$(KUBECTL)'\n"
+		if err := os.WriteFile(extra, []byte(mk), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		args := append([]string{"--no-print-directory", "-f", "Makefile", "-f", extra, "pin-outer", "KUBECONFIG=" + kc, "EXTRA=" + extra}, outer...)
+		out, err := isolated(exec.Command("make", args...)).CombinedOutput()
+		if err != nil {
+			t.Fatalf("%q: make: %v\n%s", outer, err, out)
+		}
+		if !strings.Contains(string(out), "inner-context=admin\n") || !strings.Contains(string(out), "--context admin\n") {
+			t.Errorf("%q: the sub-make followed the switched context:\n%s", outer, out)
+		}
+		now, _ := exec.Command("kubectl", "--kubeconfig", kc, "config", "current-context").Output()
+		if strings.TrimSpace(string(now)) != "other" {
+			t.Fatalf("%q: the test did not switch the file's context (now %q)", outer, now)
+		}
+	}
+}
+
+// TestEverySubMakeIsPinned: every recursive make of this Makefile goes through
+// SUBMAKE, which carries the pinned cluster; only calls into controller/'s own
+// Makefile, which selects no cluster, use $(MAKE) directly.
+func TestEverySubMakeIsPinned(t *testing.T) {
+	for _, file := range []string{"Makefile", "hack/aks/aks.mk"} {
+		b, err := os.ReadFile(filepath.Join(repo, file))
+		if err != nil {
+			t.Fatal(err)
+		}
+		for i, line := range strings.Split(string(b), "\n") {
+			if !strings.Contains(line, "$(MAKE)") || strings.HasPrefix(line, "SUBMAKE") || strings.HasPrefix(strings.TrimSpace(line), "#") {
+				continue
+			}
+			if !regexp.MustCompile(`\$\(MAKE\)( --no-print-directory)? -C controller `).MatchString(line) {
+				t.Errorf("%s:%d: a sub-make of this Makefile not through $(SUBMAKE): %s", file, i+1, strings.TrimSpace(line))
+			}
+		}
+	}
+}
+
+// TestKindDiscoveryUsesKubectlBin: the default KIND_CLUSTER comes from the current
+// context as KUBECTL_BIN reports it, not whatever kubectl is first on PATH, so a
+// teardown deletes the kind cluster the selected kubectl is on.
+func TestKindDiscoveryUsesKubectlBin(t *testing.T) {
+	dir := t.TempDir()
+	fake := filepath.Join(dir, "kubectl")
+	script := "#!/bin/sh\ncase \"$*\" in *current-context*) echo kind-blue;; esac\n"
+	if err := os.WriteFile(fake, []byte(script), 0o755); err != nil {
 		t.Fatal(err)
 	}
-	out, err := isolated(exec.Command("make", "--no-print-directory", "-f", "Makefile", "-f", extra, "pin-outer", "KUBECONFIG="+kc, "EXTRA="+extra)).CombinedOutput()
+	// A kubectl on PATH that reports another cluster.
+	other := filepath.Join(dir, "path")
+	if err := os.MkdirAll(other, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(other, "kubectl"), []byte(strings.Replace(script, "kind-blue", "kind-red", 1)), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	cmd := isolated(exec.Command("make", "-n", "--no-print-directory", "kind-down", "KUBECTL_BIN="+fake), "PATH="+other+":"+os.Getenv("PATH"))
+	out, err := cmd.CombinedOutput()
 	if err != nil {
-		t.Fatalf("make: %v\n%s", err, out)
+		t.Fatalf("make -n kind-down: %v\n%s", err, out)
 	}
-	if !strings.Contains(string(out), "inner-context=admin\n") || !strings.Contains(string(out), "--context admin\n") {
-		t.Errorf("the sub-make followed the switched context:\n%s", out)
-	}
-	now, _ := exec.Command("kubectl", "--kubeconfig", kc, "config", "current-context").Output()
-	if strings.TrimSpace(string(now)) != "other" {
-		t.Fatalf("the test did not switch the file's context (now %q)", now)
+	if !strings.Contains(string(out), "delete cluster --name blue") {
+		t.Errorf("kind-down would not delete the cluster KUBECTL_BIN is on:\n%s", out)
 	}
 }
