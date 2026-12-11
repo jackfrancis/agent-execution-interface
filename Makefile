@@ -193,11 +193,16 @@ ALLOW_TENANT  = KUBECTL="$(KUBECTL)" hack/allowtenant/allow.sh
 # dev-up run it before changing anything; PREFLIGHT=skip skips it there.
 # The fixes name the cluster kubectl actually read: the kubeconfig file and context,
 # the kind cluster when the context is its own, or else the context alone; and the
-# kubectl executable when it is not the default one.
-PREFLIGHT_RUN = KUBECTL="$(KUBECTL)" $(if $(filter-out kubectl,$(KUBECTL_BIN)),PREFLIGHT_KUBECTL_BIN="$(KUBECTL_BIN)") \
-	$(if $(KUBECONFIG_GIVEN),PREFLIGHT_KUBECONFIG="$(KUBECONFIG_PATH)" \
-	PREFLIGHT_CONTEXT="$(KUBE_CONTEXT)",$(if $(filter kind-$(KIND_CLUSTER),$(KUBE_CONTEXT)),PREFLIGHT_KIND_CLUSTER="$(KIND_CLUSTER)",\
-	PREFLIGHT_CONTEXT="$(KUBE_CONTEXT)")) hack/preflight/preflight.sh
+# kubectl executable that read it. Every field the script takes is set here, the
+# inactive ones empty, so none is inherited from the caller's environment: a stale
+# PREFLIGHT_KUBECTL_BIN or selector would aim the printed fixes elsewhere, and a
+# PREFLIGHT_CMD would replace the checker itself.
+PREFLIGHT_SEL_KIND = $(if $(KUBECONFIG_GIVEN),,$(if $(filter kind-$(KIND_CLUSTER),$(KUBE_CONTEXT)),$(KIND_CLUSTER)))
+PREFLIGHT_RUN = KUBECTL="$(KUBECTL)" PREFLIGHT_KUBECTL_BIN="$(KUBECTL_BIN)" PREFLIGHT_CMD= \
+	PREFLIGHT_MANAGER_NAMESPACE=aei-system \
+	PREFLIGHT_KUBECONFIG="$(if $(KUBECONFIG_GIVEN),$(KUBECONFIG_PATH))" \
+	PREFLIGHT_CONTEXT="$(if $(PREFLIGHT_SEL_KIND),,$(KUBE_CONTEXT))" \
+	PREFLIGHT_KIND_CLUSTER="$(PREFLIGHT_SEL_KIND)" hack/preflight/preflight.sh
 PREFLIGHT_GATE = [ "$(PREFLIGHT)" = skip ] || { echo "preflight: checking what the provider-class policy would refuse..."; \
 	( $(PREFLIGHT_RUN) ) || { echo; \
 		echo "Stopped before changing $(TARGET). Fix the BLOCK lines above, then re-run;"; \
@@ -236,7 +241,16 @@ PROVIDERS     ?=
 # PROVIDER_LIST is PROVIDERS parsed once, commas and spaces alike as separators
 # ("k8s-job,agent-substrate" or "k8s-job, agent-substrate"), for every decision on it.
 comma         := ,
-PROVIDER_LIST  = $(strip $(subst $(comma), ,$(PROVIDERS)))
+PROVIDER_LIST := $(strip $(subst $(comma), ,$(PROVIDERS)))
+# Every name in PROVIDERS (and in PROVIDER, for `make provider`) must be a known
+# provider, checked here before any recipe writes the list into a shell command or
+# installs anything: an unknown word could be shell syntax, and a typo late in the
+# list would otherwise leave the providers before it installed and the rest not.
+KNOWN_PROVIDERS := k8s-job agent-sandbox agent-substrate
+UNKNOWN_PROVIDERS := $(filter-out $(KNOWN_PROVIDERS),$(PROVIDER_LIST) $(subst $(comma), ,$(PROVIDER)))
+ifneq ($(UNKNOWN_PROVIDERS),)
+$(error PROVIDERS/PROVIDER may name only $(KNOWN_PROVIDERS) (separated by commas or spaces); nothing was installed)
+endif
 # The agent-sandbox release that `make install-agent-sandbox` applies (upstream's
 # Standard Install: core + extensions). Bump it as new releases land, or override
 # per run: make install-agent-sandbox AGENT_SANDBOX_VERSION=v1.0.10

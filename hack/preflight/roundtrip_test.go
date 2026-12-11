@@ -456,3 +456,89 @@ func TestProvidersListIsParsedOnce(t *testing.T) {
 		}
 	}
 }
+
+// fakeCluster writes a kubectl stub named kubectl in dir that answers for kind
+// cluster dev: its contexts, an AEI CRD, and inventory (a JSON list), recording
+// every call in dir/calls.
+func fakeCluster(t *testing.T, dir, inventory string) {
+	t.Helper()
+	if err := os.WriteFile(filepath.Join(dir, "inventory.json"), []byte(inventory), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	stub := "#!/bin/sh\necho \"$*\" >> " + filepath.Join(dir, "calls") + "\n" +
+		"case \"$*\" in\n" +
+		"*current-context*|*get-contexts*) echo kind-dev ;;\n" +
+		"*'get crd'*) echo customresourcedefinition.apiextensions.k8s.io/agentproviderclasses.agents.x-k8s.io ;;\n" +
+		"*' get agentproviderclasses.agents.x-k8s.io,'*) cat " + filepath.Join(dir, "inventory.json") + " ;;\n" +
+		"esac\n"
+	if err := os.WriteFile(filepath.Join(dir, "kubectl"), []byte(stub), 0o755); err != nil {
+		t.Fatal(err)
+	}
+}
+
+// TestPreflightInheritsNothing: a real make preflight, with the default kubectl (a
+// stub first on PATH) and a caller environment full of stale PREFLIGHT_* values,
+// prints fixes for the cluster and client it read with, judged by the real checker.
+func TestPreflightInheritsNothing(t *testing.T) {
+	dir := t.TempDir()
+	fakeCluster(t, dir, `{"kind":"List","items":[`+
+		`{"kind":"AgentProviderClass","metadata":{"name":"isolated"},"spec":{"provider":"agent-sandbox","parameters":{"namespace":"{app}-runtime"}}},`+
+		`{"kind":"AgentApp","metadata":{"namespace":"gofer","name":"gofer"},"spec":{"providerClassName":"isolated"}}]}`)
+	impostor := filepath.Join(dir, "impostor")
+	if err := os.WriteFile(impostor, []byte("#!/bin/sh\necho 'OK    impostor'\nexit 0\n"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	cmd := isolated(exec.Command("make", "--no-print-directory", "preflight", "KIND_CLUSTER=dev"),
+		"PATH="+dir+":"+os.Getenv("PATH"),
+		"PREFLIGHT_KUBECTL_BIN=/opt/previous/kubectl", "PREFLIGHT_KUBECONFIG=/old/kubeconfig",
+		"PREFLIGHT_CONTEXT=old", "PREFLIGHT_KIND_CLUSTER=old", "PREFLIGHT_MANAGER_NAMESPACE=elsewhere",
+		"PREFLIGHT_CMD="+impostor)
+	out, err := cmd.CombinedOutput()
+	if err == nil {
+		t.Fatalf("an ungranted app passed:\n%s", out)
+	}
+	s := string(out)
+	if strings.Contains(s, "impostor") {
+		t.Fatalf("an inherited PREFLIGHT_CMD replaced the checker:\n%s", s)
+	}
+	if !strings.Contains(s, "make allow-tenant KIND_CLUSTER=dev CLASS=isolated TENANT_NS=gofer TENANT_APP=gofer") {
+		t.Errorf("the grant is not aimed at kind cluster dev with the default kubectl:\n%s", s)
+	}
+	for _, stale := range []string{"/opt/previous", "/old/kubeconfig", "KUBE_CONTEXT=old", "KIND_CLUSTER=old"} {
+		if strings.Contains(s, stale) {
+			t.Errorf("the fixes inherited %q:\n%s", stale, s)
+		}
+	}
+}
+
+// TestUnknownProvidersAreRefused: PROVIDERS and PROVIDER may name only the known
+// providers. Anything else, shell syntax or a typo late in the list, stops make
+// before any recipe runs, so nothing is installed and nothing it holds runs.
+func TestUnknownProvidersAreRefused(t *testing.T) {
+	dir := t.TempDir()
+	fakeCluster(t, dir, `{"kind":"List","items":[]}`)
+	marker := filepath.Join(dir, "ran")
+	for _, args := range [][]string{
+		{"providers", "PROVIDERS=k8s-job;touch " + marker},
+		{"providers", "PROVIDERS=agent-substrate,$$(touch " + marker + ")"},
+		{"providers", "PROVIDERS=k8s-job,agent-sandobx"},
+		{"provider", "PROVIDER=k8s-job;touch " + marker},
+		{"deploy", "PROVIDERS=k8s-job agent-sandbox x"},
+	} {
+		// Run for real (not -n): the refusal must come before any recipe.
+		out, err := isolated(exec.Command("make", append([]string{"--no-print-directory", "KIND_CLUSTER=dev"}, args...)...),
+			"PATH="+dir+":"+os.Getenv("PATH")).CombinedOutput()
+		if err == nil || !strings.Contains(string(out), "may name only k8s-job agent-sandbox agent-substrate") {
+			t.Errorf("%q: want a refusal, got err=%v\n%s", args, err, out)
+		}
+	}
+	if _, err := os.Stat(marker); err == nil {
+		t.Error("a refused PROVIDERS value ran a command")
+	}
+	calls, _ := os.ReadFile(filepath.Join(dir, "calls"))
+	for _, c := range strings.Split(strings.TrimSpace(string(calls)), "\n") {
+		if c != "" && !strings.HasPrefix(c, "config ") {
+			t.Errorf("kubectl was run for a refused provider list: %q", c)
+		}
+	}
+}
