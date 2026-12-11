@@ -44,7 +44,7 @@ current-context: ` + current + "\n"
 // or run: cluster selectors, a kubectl override, the preflight switch, the
 // providers to wire, and an outer make's flags.
 var inherited = []string{"KUBECONFIG", "KUBE_CONTEXT", "KIND_CLUSTER", "KUBECTL", "KUBECTL_BIN",
-	"PREFLIGHT", "PROVIDERS", "MAKEFLAGS", "MFLAGS", "MAKELEVEL", "GNUMAKEFLAGS", "MAKEFILES"}
+	"PREFLIGHT", "PROVIDERS", "PROVIDER", "MAKEFLAGS", "MFLAGS", "MAKELEVEL", "GNUMAKEFLAGS", "MAKEFILES"}
 
 // isolated runs cmd in the repository with the caller's environment minus
 // inherited, plus extra, so a test sees only the selection it sets itself.
@@ -528,7 +528,7 @@ func TestUnknownProvidersAreRefused(t *testing.T) {
 		// Run for real (not -n): the refusal must come before any recipe.
 		out, err := isolated(exec.Command("make", append([]string{"--no-print-directory", "KIND_CLUSTER=dev"}, args...)...),
 			"PATH="+dir+":"+os.Getenv("PATH")).CombinedOutput()
-		if err == nil || !strings.Contains(string(out), "may name only k8s-job agent-sandbox agent-substrate") {
+		if err == nil || !strings.Contains(string(out), "may name only") {
 			t.Errorf("%q: want a refusal, got err=%v\n%s", args, err, out)
 		}
 	}
@@ -540,5 +540,69 @@ func TestUnknownProvidersAreRefused(t *testing.T) {
 		if c != "" && !strings.HasPrefix(c, "config ") {
 			t.Errorf("kubectl was run for a refused provider list: %q", c)
 		}
+	}
+}
+
+// TestProviderInputIsReadLiterally: a PROVIDERS or PROVIDER value that would run a
+// make function if expanded, given on the command line or in the environment, is
+// refused without being expanded (the marker it would create never appears).
+func TestProviderInputIsReadLiterally(t *testing.T) {
+	needKubectl(t)
+	dir := t.TempDir()
+	marker := filepath.Join(dir, "expanded")
+	fn := "$(shell touch " + marker + ")"
+	for _, tc := range []struct {
+		args []string
+		env  []string
+	}{
+		{[]string{"-n", "deploy", "KIND_CLUSTER=dev", "PROVIDERS=k8s-job" + fn}, nil},
+		{[]string{"-n", "deploy", "KIND_CLUSTER=dev"}, []string{"PROVIDERS=k8s-job" + fn}},
+		{[]string{"-n", "providers", "KIND_CLUSTER=dev"}, []string{"PROVIDERS=" + fn}},
+		{[]string{"-n", "provider", "KIND_CLUSTER=dev", "PROVIDER=" + fn}, nil},
+		{[]string{"-n", "provider", "KIND_CLUSTER=dev"}, []string{"PROVIDER=" + fn}},
+	} {
+		out, err := isolated(exec.Command("make", tc.args...), tc.env...).CombinedOutput()
+		if err == nil || !strings.Contains(string(out), "may name only") {
+			t.Errorf("%q %q: want a refusal, got err=%v\n%s", tc.args, tc.env, err, out)
+		}
+	}
+	if _, err := os.Stat(marker); err == nil {
+		t.Error("a provider value was expanded before it was checked")
+	}
+	// PROVIDER names one provider.
+	if out, err := makeDryRun(t, nil, "provider", "KIND_CLUSTER=dev", "PROVIDER=k8s-job agent-sandbox"); err == nil || !strings.Contains(out, "only one of") {
+		t.Errorf("two providers in PROVIDER: want a refusal, got err=%v\n%s", err, out)
+	}
+}
+
+// TestUnrelatedGoalsIgnoreProviderInput: stale exported PROVIDERS or PROVIDER values
+// do not break goals that do not consume them.
+func TestUnrelatedGoalsIgnoreProviderInput(t *testing.T) {
+	needKubectl(t)
+	for _, goal := range []string{"help", "test-aks", "check-cluster"} {
+		args := []string{"-n", goal, "KIND_CLUSTER=dev"}
+		if goal == "help" {
+			args = []string{goal, "KIND_CLUSTER=dev"}
+		}
+		out, err := isolated(exec.Command("make", args...), "PROVIDER=azure", "PROVIDERS=azure,gcp").CombinedOutput()
+		if err != nil || strings.Contains(string(out), "may name only") {
+			t.Errorf("make %s with stale provider variables: err=%v\n%s", goal, err, out)
+		}
+	}
+}
+
+// TestDeployPassesTheValidatedList: deploy hands its providers sub-make the
+// normalized, validated list, never the raw PROVIDERS text.
+func TestDeployPassesTheValidatedList(t *testing.T) {
+	dir := t.TempDir()
+	fakeCluster(t, dir, `{"kind":"List","items":[]}`)
+	out, err := isolated(exec.Command("make", "-n", "--no-print-directory", "deploy", "KIND_CLUSTER=dev", "PROVIDERS=k8s-job, agent-substrate"),
+		"PATH="+dir+":"+os.Getenv("PATH")).CombinedOutput()
+	if err != nil {
+		t.Fatalf("make -n deploy: %v\n%s", err, out)
+	}
+	s := string(out)
+	if !strings.Contains(s, `providers PROVIDERS="k8s-job agent-substrate"`) || !strings.Contains(s, "for p in k8s-job agent-substrate; do") {
+		t.Errorf("deploy does not pass the validated list to providers:\n%s", s)
 	}
 }

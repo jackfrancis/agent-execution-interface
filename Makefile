@@ -238,18 +238,33 @@ SAMPLES       := controller/config/samples
 # capability, not a platform. `make dev-up` applies these when PROVIDERS is set; it
 # does NOT install the upstream substrates themselves.
 PROVIDERS     ?=
-# PROVIDER_LIST is PROVIDERS parsed once, commas and spaces alike as separators
-# ("k8s-job,agent-substrate" or "k8s-job, agent-substrate"), for every decision on it.
-comma         := ,
-PROVIDER_LIST := $(strip $(subst $(comma), ,$(PROVIDERS)))
-# Every name in PROVIDERS (and in PROVIDER, for `make provider`) must be a known
-# provider, checked here before any recipe writes the list into a shell command or
-# installs anything: an unknown word could be shell syntax, and a typo late in the
-# list would otherwise leave the providers before it installed and the rest not.
+# PROVIDER_LIST is PROVIDERS, and PROVIDER_ONE is PROVIDER (for `make provider`),
+# each parsed once (commas and spaces alike as separators: "k8s-job,agent-substrate"
+# or "k8s-job, agent-substrate") and checked against the known providers. They are
+# the only forms the recipes and sub-makes use. The check reads the LITERAL value
+# ($(value ...)), so make never expands a value given from the command line or the
+# environment (which could run make functions) before it is checked; anything with
+# a $ in it is simply not a known name. It runs only for the goals that consume each
+# variable, before any recipe writes the list into a shell command or installs
+# anything: an unknown word could be shell syntax, and a typo late in the list would
+# otherwise leave the providers before it installed and the rest not. An unrelated
+# goal (make help, say) ignores both.
+comma           := ,
 KNOWN_PROVIDERS := k8s-job agent-sandbox agent-substrate
-UNKNOWN_PROVIDERS := $(filter-out $(KNOWN_PROVIDERS),$(PROVIDER_LIST) $(subst $(comma), ,$(PROVIDER)))
-ifneq ($(UNKNOWN_PROVIDERS),)
-$(error PROVIDERS/PROVIDER may name only $(KNOWN_PROVIDERS) (separated by commas or spaces); nothing was installed)
+PROVIDER_NAMES   = $(strip $(subst $(comma), ,$(1)))
+PROVIDER_LIST   :=
+PROVIDER_ONE    :=
+ifneq ($(filter deploy dev-up up e2e providers,$(or $(MAKECMDGOALS),help)),)
+ifneq ($(filter-out $(KNOWN_PROVIDERS),$(call PROVIDER_NAMES,$(value PROVIDERS))),)
+$(error PROVIDERS may name only $(KNOWN_PROVIDERS) (separated by commas or spaces); nothing was checked or installed)
+endif
+PROVIDER_LIST   := $(call PROVIDER_NAMES,$(value PROVIDERS))
+endif
+ifneq ($(filter provider,$(MAKECMDGOALS)),)
+ifneq ($(filter-out $(KNOWN_PROVIDERS),$(call PROVIDER_NAMES,$(value PROVIDER)))$(filter-out 0 1,$(words $(call PROVIDER_NAMES,$(value PROVIDER)))),)
+$(error PROVIDER may name only one of $(KNOWN_PROVIDERS); nothing was checked or installed)
+endif
+PROVIDER_ONE    := $(call PROVIDER_NAMES,$(value PROVIDER))
 endif
 # The agent-sandbox release that `make install-agent-sandbox` applies (upstream's
 # Standard Install: core + extensions). Bump it as new releases land, or override
@@ -482,7 +497,7 @@ deploy: check-cluster ## preflight, provision/reuse the signing key, install CRD
 		echo "If its pod is ImagePullBackOff, the image '$(IMG)' is not available to $(TARGET):"; \
 		echo "  kind: make load $(TARGET_ARG)      other clusters: make push IMG=<registry>/aei-manager:<tag>"; \
 		exit 1; }
-	@[ -z "$(PROVIDERS)" ] || $(MAKE) $(SUBMAKE_ARGS) providers PROVIDERS="$(PROVIDERS)"
+	@[ -z "$(PROVIDER_LIST)" ] || $(MAKE) $(SUBMAKE_ARGS) providers PROVIDERS="$(PROVIDER_LIST)"
 	@echo "AEI is up on $(TARGET). App devs: 'make public-key $(TARGET_ARG)', then register + smoke."
 
 # preflight is the check deploy and dev-up run first, on its own: run it against a
@@ -523,7 +538,7 @@ dev-up: require-kind ## create the cluster if needed, preflight, provision/reuse
 	@$(KUBECTL) -n aei-system rollout restart deploy/aei-controller
 	@$(AUTHORITY) activate || { \
 		echo; echo "controller not ready — check: $(KUBECTL) -n aei-system get pods"; exit 1; }
-	@[ -z "$(PROVIDERS)" ] || $(MAKE) $(SUBMAKE_ARGS) providers KIND_CLUSTER="$(KIND_CLUSTER)" PROVIDERS="$(PROVIDERS)"
+	@[ -z "$(PROVIDER_LIST)" ] || $(MAKE) $(SUBMAKE_ARGS) providers KIND_CLUSTER="$(KIND_CLUSTER)" PROVIDERS="$(PROVIDER_LIST)"
 	@echo "AEI is up on kind cluster '$(KIND_CLUSTER)'. App devs: 'make public-key', then register + smoke."
 
 .PHONY: dev-down
@@ -662,8 +677,8 @@ providers: check-cluster ## wire default AgentProviderClasses for PROVIDERS=<nam
 #     make provider PROVIDER=agent-sandbox   # then: make install-agent-sandbox for the substrate
 .PHONY: provider
 provider: ## install ONE provider's default class: PROVIDER=<k8s-job|agent-sandbox|agent-substrate>
-	@test -n "$(PROVIDER)" || { echo "usage: make provider PROVIDER=<k8s-job|agent-sandbox|agent-substrate>"; exit 1; }
-	@$(MAKE) $(SUBMAKE_ARGS) providers PROVIDERS="$(PROVIDER)" KIND_CLUSTER="$(KIND_CLUSTER)"
+	@test -n "$(PROVIDER_ONE)" || { echo "usage: make provider PROVIDER=<k8s-job|agent-sandbox|agent-substrate>"; exit 1; }
+	@$(MAKE) $(SUBMAKE_ARGS) providers PROVIDERS="$(PROVIDER_ONE)" KIND_CLUSTER="$(KIND_CLUSTER)"
 
 .PHONY: install-agent-sandbox
 install-agent-sandbox: check-cluster ## install upstream agent-sandbox (core + extensions) at AGENT_SANDBOX_VERSION
