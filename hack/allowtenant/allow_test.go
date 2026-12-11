@@ -11,11 +11,12 @@ import (
 )
 
 // fakeKubectl records each call's arguments, one per line, and answers a get with
-// the file "get" (the jsonpath read: resourceVersion, then namespace/app lines).
+// the file "get" (the jsonpath read: resourceVersion, then namespace/app lines), or
+// with "after" once a patch was made (the class as the server then holds it).
 const fakeKubectl = `#!/usr/bin/env bash
 printf '%s\n' "$*" >> "$FAKE_DIR/calls"
 case "$1" in
-get) cat "$FAKE_DIR/get" ;;
+get) if [ -f "$FAKE_DIR/patches" ]; then cat "$FAKE_DIR/after"; else cat "$FAKE_DIR/get"; fi ;;
 patch) printf '%s\n' "$*" >> "$FAKE_DIR/patches" ;;
 esac
 `
@@ -25,7 +26,23 @@ type run struct {
 	err                 error
 }
 
+// allow runs allow.sh against a server that keeps the patched entry.
 func allow(t *testing.T, get string, args ...string) run {
+	t.Helper()
+	after := get
+	if len(args) >= 2 {
+		app := ""
+		if len(args) >= 3 {
+			app = args[2]
+		}
+		after += args[1] + "/" + app + "\n"
+	}
+	return allowAgainst(t, get, after, args...)
+}
+
+// allowAgainst runs allow.sh with get as the class before the patch and after as
+// what the server returns once it is patched.
+func allowAgainst(t *testing.T, get, after string, args ...string) run {
 	t.Helper()
 	dir := t.TempDir()
 	kubectl := filepath.Join(dir, "kubectl")
@@ -33,6 +50,9 @@ func allow(t *testing.T, get string, args ...string) run {
 		t.Fatal(err)
 	}
 	if err := os.WriteFile(filepath.Join(dir, "get"), []byte(get), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(dir, "after"), []byte(after), 0o644); err != nil {
 		t.Fatal(err)
 	}
 	cmd := exec.Command("./allow.sh", args...)
@@ -108,5 +128,32 @@ func TestAllowRejectsOddResourceVersion(t *testing.T) {
 	r := allow(t, "1\"}]\n", "k8s-job", "default")
 	if r.err == nil || r.patches != "" {
 		t.Fatalf("err=%v patches=%q", r.err, r.patches)
+	}
+}
+
+// TestAllowFailsWhenTheCRDPrunesTenants: a cluster still on a CRD from before
+// spec.tenants accepts the patch and drops the field, so the grant would not exist.
+// allow.sh must say so instead of reporting success.
+func TestAllowFailsWhenTheCRDPrunesTenants(t *testing.T) {
+	r := allowAgainst(t, "42\n", "42\n", "isolated", "gofer", "gofer")
+	if r.err == nil {
+		t.Fatalf("allow succeeded against a CRD that pruned the entry:\n%s", r.out)
+	}
+	if !strings.Contains(r.out, "make install") || strings.Contains(r.out, "now allows") {
+		t.Fatalf("output should point at make install and claim no grant:\n%s", r.out)
+	}
+}
+
+// TestAllowUsesAEIsGroup: every read and patch names AEI's API group, so another
+// group's agentproviderclass resource can never be the one granted or read back.
+func TestAllowUsesAEIsGroup(t *testing.T) {
+	r := allow(t, "42\n", "isolated", "gofer", "gofer")
+	if r.err != nil {
+		t.Fatalf("allow: %v\n%s", r.err, r.out)
+	}
+	for _, call := range strings.Split(strings.TrimSpace(r.calls), "\n") {
+		if !strings.HasPrefix(call, "get agentproviderclasses.agents.x-k8s.io ") && !strings.HasPrefix(call, "patch agentproviderclasses.agents.x-k8s.io ") {
+			t.Errorf("call %q does not name agentproviderclasses.agents.x-k8s.io", call)
+		}
 	}
 }

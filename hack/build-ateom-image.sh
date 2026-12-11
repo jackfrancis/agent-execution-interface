@@ -16,6 +16,11 @@
 # instead set `ateomImage` on the durable class to your platform's own ateom image.
 set -o errexit -o nounset -o pipefail
 
+# This script runs upstream substrate code, which may run make. It gets none of the
+# calling make's state, so no make it runs reads that make's command-line
+# assignments (or flags) from MAKEFLAGS.
+unset MAKEFLAGS MFLAGS MAKELEVEL
+
 SUBSTRATE_REGISTRY="${SUBSTRATE_REGISTRY:-localhost:5001}"
 CACHE_DIR="${CACHE_DIR:-hack/.cache/substrate}"
 

@@ -14,10 +14,19 @@
 # git, go, an engine (docker/podman), kind, kubectl.
 set -o errexit -o nounset -o pipefail
 
+# This script runs upstream substrate code, which may run make. It gets none of the
+# calling make's state, so no make it runs reads that make's command-line
+# assignments (or flags) from MAKEFLAGS.
+unset MAKEFLAGS MFLAGS MAKELEVEL
+
 REPO="${AGENT_SUBSTRATE_REPO:-https://github.com/agent-substrate/substrate}"
 REF="${AGENT_SUBSTRATE_REF:-main}"
 KIND_CLUSTER="${KIND_CLUSTER:-aei}"
 KIND="${KIND:-kind}"
+KUBECTL_BIN="${KUBECTL_BIN:-kubectl}"  # the kubectl executable the Makefile selected
+# A path (it holds a /) is made absolute, so it names the same executable from any
+# directory this script, or a tool it runs, works in. A bare name stays a PATH lookup.
+case "${KUBECTL_BIN}" in */*) case "${KUBECTL_BIN}" in /*) ;; *) KUBECTL_BIN="${PWD}/${KUBECTL_BIN#./}" ;; esac ;; esac
 ENGINE="${ENGINE:-$(command -v docker >/dev/null 2>&1 && echo docker || echo podman)}"
 CACHE_DIR="${CACHE_DIR:-hack/.cache/substrate}"
 REG_NAME="${REG_NAME:-kind-registry}"
@@ -27,7 +36,7 @@ CTX="kind-${KIND_CLUSTER}"
 echo "==> agent-substrate: ref=${REF} cluster=${KIND_CLUSTER} engine=${ENGINE}"
 
 # 0. tool preflight
-for t in git go "${ENGINE}" "${KIND}" kubectl; do
+for t in git go "${ENGINE}" "${KIND}" "${KUBECTL_BIN}"; do
 	command -v "${t}" >/dev/null 2>&1 || { echo "ERROR: required tool not found: ${t}"; exit 1; }
 done
 
@@ -69,7 +78,7 @@ for node in $(${KIND} get nodes --name "${KIND_CLUSTER}"); do
 done
 
 echo "==> documenting the registry (local-registry-hosting ConfigMap)"
-kubectl --context "${CTX}" apply -f - <<EOF
+"${KUBECTL_BIN}" --context "${CTX}" apply -f - <<EOF
 apiVersion: v1
 kind: ConfigMap
 metadata:
@@ -91,7 +100,7 @@ EOF
 echo "==> exposing '${REG_NAME}' in-cluster (Service/Endpoints for the aei-controller)"
 REG_IP="$(${ENGINE} inspect -f '{{(index .NetworkSettings.Networks "kind").IPAddress}}' "${REG_NAME}" 2>/dev/null || true)"
 if [ -n "${REG_IP}" ]; then
-	kubectl --context "${CTX}" apply -f - <<EOF
+	"${KUBECTL_BIN}" --context "${CTX}" apply -f - <<EOF
 apiVersion: v1
 kind: Service
 metadata:
@@ -125,10 +134,19 @@ fi
 #    so hand them an isolated kubeconfig pinned to our cluster (never mutate the user's
 #    current-context).
 echo "==> building + deploying ate-system (substrate hack/install-ate-kind.sh --deploy-ate-system)"
+#    They run bare `kubectl` from PATH too, so when the Makefile selected another
+#    executable (KUBECTL_BIN), put a directory holding a `kubectl` link to it first.
 KCFG="$(mktemp)"
-trap 'rm -f "${KCFG}"' EXIT
+SHIM=""
+if [ "${KUBECTL_BIN}" != kubectl ]; then
+	SHIM="$(mktemp -d)"
+	kb="$(command -v "${KUBECTL_BIN}")"
+	case "${kb}" in /*) ;; *) kb="${PWD}/${kb#./}" ;; esac  # a link resolves from its own directory
+	ln -s "${kb}" "${SHIM}/kubectl"
+fi
+trap 'rm -f "${KCFG}"; if [ -n "${SHIM}" ]; then rm -f "${SHIM}/kubectl"; rmdir "${SHIM}"; fi' EXIT
 ${KIND} get kubeconfig --name "${KIND_CLUSTER}" >"${KCFG}"
-( cd "${CACHE_DIR}" && KUBECONFIG="${KCFG}" hack/install-ate-kind.sh --deploy-ate-system )
+( cd "${CACHE_DIR}" && PATH="${SHIM:+${SHIM}:}${PATH}" KUBECONFIG="${KCFG}" hack/install-ate-kind.sh --deploy-ate-system )
 
 # 4. The kubectl-ate CLI (a kubectl plugin).
 echo "==> installing kubectl-ate CLI (go install ./cmd/kubectl-ate)"
@@ -137,7 +155,7 @@ echo "==> installing kubectl-ate CLI (go install ./cmd/kubectl-ate)"
 # Tailor the "next steps": only recommend applying the 'durable' class if it isn't
 # already installed (the class can be applied before or after the substrate).
 CTX="kind-${KIND_CLUSTER}"
-if kubectl --context "${CTX}" get agentproviderclass durable >/dev/null 2>&1; then
+if "${KUBECTL_BIN}" --context "${CTX}" get agentproviderclasses.agents.x-k8s.io durable >/dev/null 2>&1; then
 	class_line="  # 'durable' provider class already installed — verify its params:  make durable-class-hints"
 else
 	class_line="  make agent-substrate-enable            # apply the AEI-side 'durable' provider class"

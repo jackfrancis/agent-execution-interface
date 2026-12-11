@@ -32,10 +32,10 @@ spec:
     # Written the way `kubectl taint` writes taints, comma-separated:
     # "key=value:NoSchedule", "key:NoSchedule" (any value) or "key" (any effect).
     # Empty means none. `make` sets it from RUNTIME_TOLERATIONS. A change reaches
-    # runs once the controller restarts: it reads a class when it first uses it.
+    # runs that start after it, with no controller restart.
     tolerations: ""
-    # The run pods' security and sizing (all optional; a change reaches runs once
-    # the controller restarts). Every run pod meets the Pod Security "restricted"
+    # The run pods' security and sizing (all optional; a change reaches runs that
+    # start after it). Every run pod meets the Pod Security "restricted"
     # profile whatever is set here: non-root, RuntimeDefault seccomp, no privilege
     # escalation, no capabilities, and no ServiceAccount token.
     #   runAsUser: UID and GID the runtime runs as, 1 to 2147483647 ("" = 65532).

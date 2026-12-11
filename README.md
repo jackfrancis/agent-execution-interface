@@ -65,7 +65,21 @@ make public-key KUBECONFIG=/path/to/kubeconfig
 
 - `KUBECONFIG` must be passed on the make command line. One that is only exported
   in your shell is ignored, so the dev loop keeps targeting kind. The file's
-  current context is used unless `KUBE_CONTEXT=<name>` picks another.
+  current context is used unless `KUBE_CONTEXT=<name>` picks another. It is read
+  once, when make starts, and used by every command of that run (a deploy's
+  preflight and writes alike), so switching the file's context mid-run moves
+  nothing. An empty `KUBE_CONTEXT=` counts as not given. The kubeconfig path, the
+  context, `KIND_CLUSTER` and `KUBECTL_BIN` must be plain values (letters, digits
+  and `. _ - : @ / + = ,`), checked before any shell sees them: rename or move
+  anything else.
+- `KUBECTL` cannot be set from outside the Makefile, since it would replace the
+  selected cluster's flags. To use another kubectl executable, set
+  `KUBECTL_BIN=<path>`.
+- The kind-only targets refuse a `KUBE_CONTEXT` other than `kind-<KIND_CLUSTER>`.
+  Those that change an existing kind
+  cluster through kubectl (`load`, `install-gvisor`, `agent-substrate-enable`, …)
+  also check that the context talks to the API server kind reports for it, and stop
+  if the kind clusters cannot be listed.
 - Use a new image tag per build: the controller pod re-pulls only when the image
   reference changes.
 - The controller refuses to start without a signing key, and the install ships
@@ -88,6 +102,15 @@ make public-key KUBECONFIG=/path/to/kubeconfig
   class's placement, tenants or identity grants (a sample's placement is a default
   for a new class only), so the administrator's policy is kept. See
   [docs/dispatch-plane.md](docs/dispatch-plane.md#class-use-and-placement).
+- Upgrading a running install: follow [docs/upgrading.md](docs/upgrading.md).
+  `make preflight KUBECONFIG=<file>` lists every app and unfinished run the new
+  controller's class policy would refuse, with the fix for each. `make deploy` and
+  `make dev-up` run it first and stop before changing the cluster while anything
+  would be refused, or while it cannot read the cluster in full (`PREFLIGHT=skip`
+  overrides that).
+- `make test` runs every Go module's tests, the controller's envtest suite, the
+  generated-code check and the AKS script tests. It finds the envtest binaries for
+  `ENVTEST_K8S_VERSION` (default 1.37.0) itself, or takes `KUBEBUILDER_ASSETS`.
 - `k8s-job` needs no extra substrate. The `isolated` class (`PROVIDERS=agent-sandbox`,
   after `make install-agent-sandbox`) puts an isolation RuntimeClass on every run's
   pod. It defaults to `gvisor`, which `install-gvisor` provides on kind only. On a
@@ -406,6 +429,7 @@ set no limits today, so that is what each isolated run gets on this cluster.
 - [docs/runtime-abi.md](docs/runtime-abi.md) — the runtime→platform wire (`AEI_*` + `/complete` · `/redeem` · `/vend`)
 - [docs/provider-extension.md](docs/provider-extension.md) — how a substrate plugs in, in any language
 - [docs/roadmap.md](docs/roadmap.md) — the phased plan and the open decisions
+- [docs/upgrading.md](docs/upgrading.md) — moving a running install onto the current controller, in order (`make preflight` first)
 
 ## Scope
 

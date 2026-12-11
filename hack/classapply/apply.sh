@@ -28,7 +28,7 @@ fi
 manifest=$(cat -- "$src")
 
 # KUBECTL is deliberately unquoted: it carries flags.
-if [ -z "$($KUBECTL get agentproviderclass --ignore-not-found -o name -- "$name")" ]; then
+if [ -z "$($KUBECTL get agentproviderclasses.agents.x-k8s.io --ignore-not-found -o name -- "$name")" ]; then
 	if out=$(printf '%s\n' "$manifest" | $KUBECTL create -f - 2>&1); then
 		printf '%s\n' "$out"
 		exit 0
@@ -42,4 +42,4 @@ fi
 # null removes a field, and is a no-op for one the manifest does not set.
 patch=$(printf '%s\n' "$manifest" |
 	$KUBECTL patch --local -f - --type=merge -o json -p '{"spec":{"placement":null,"tenants":null,"identityGrants":null}}')
-printf '%s\n' "$patch" | $KUBECTL patch agentproviderclass --type=merge --patch-file=/dev/stdin -- "$name"
+printf '%s\n' "$patch" | $KUBECTL patch agentproviderclasses.agents.x-k8s.io --type=merge --patch-file=/dev/stdin -- "$name"

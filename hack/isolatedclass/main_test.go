@@ -167,14 +167,14 @@ d=$FAKE_DIR
 args="$*"
 echo "$args" >> "$d/calls"
 case "$args" in
-  *"get agentproviderclass isolated"*"--ignore-not-found -o json")
+  *"get agentproviderclasses.agents.x-k8s.io isolated"*"--ignore-not-found -o json")
     [ -f "$d/live" ] && cat "$d/live"
     exit "$(cat "$d/live.code" 2>/dev/null || echo 0)";;
-  *"get agentproviderclass --ignore-not-found -o name -- isolated") [ -f "$d/live" ] && echo agentproviderclass.agents.x-k8s.io/isolated; exit 0;;
+  *"get agentproviderclasses.agents.x-k8s.io --ignore-not-found -o name -- isolated") [ -f "$d/live" ] && echo agentproviderclass.agents.x-k8s.io/isolated; exit 0;;
   *"create -f -"*) cat > "$d/applied";;
   *"patch --local -f - --type=merge -o json -p "*) cat;; # drops policy fields; the isolated sample sets none
-  *"patch agentproviderclass --type=merge --patch-file=/dev/stdin -- isolated") cat > "$d/applied"; touch "$d/patched";;
-  *"get agentproviderclass isolated"*jsonpath*) if [ -f "$d/iso" ]; then cat "$d/iso"; else printf gvisor; fi;;
+  *"patch agentproviderclasses.agents.x-k8s.io --type=merge --patch-file=/dev/stdin -- isolated") cat > "$d/applied"; touch "$d/patched";;
+  *"get agentproviderclasses.agents.x-k8s.io isolated"*jsonpath*) if [ -f "$d/iso" ]; then cat "$d/iso"; else printf gvisor; fi;;
   *"get runtimeclass"*) exit 0;;
   *) echo "fake kubectl: unexpected call: $args" >&2; exit 99;;
 esac
