@@ -150,12 +150,14 @@ endif
 # Every kubectl command is pinned to that one cluster; check-cluster (a dep
 # of the install targets) validates it exists and echoes the resolved target.
 KUBECTL       := $(KUBECTL_BIN) $(if $(KUBECONFIG_GIVEN),--kubeconfig $(KUBECONFIG_PATH)) --context $(KUBE_CONTEXT)
-# SUBMAKE runs this Makefile again for another target, pinned to the same cluster.
-# The context must be passed on its command line: one given empty to the outer make
-# (KUBE_CONTEXT=) stays in make's recursive flags and would beat the exported value,
-# so a sub-make would read the file's current context again. Every sub-make of this
-# Makefile goes through it.
-SUBMAKE       = $(MAKE) KUBE_CONTEXT=$(KUBE_CONTEXT) KIND_CLUSTER=$(KIND_CLUSTER)
+# SUBMAKE_ARGS pins a sub-make of this Makefile to the same cluster: every one is
+# written `$(MAKE) $(SUBMAKE_ARGS) <target>`. The context must be passed on its
+# command line: one given empty to the outer make (KUBE_CONTEXT=) stays in make's
+# recursive flags and would beat the exported value, so a sub-make would read the
+# file's current context again. `$(MAKE)` stays literal on the line, so make -n
+# still recurses and shows what the sub-make would run; a line holding it must not
+# also write to the cluster, since make -n runs such lines.
+SUBMAKE_ARGS  = KUBE_CONTEXT=$(KUBE_CONTEXT) KIND_CLUSTER=$(KIND_CLUSTER)
 # How messages name the target, and the argument that selects it again.
 TARGET        = $(if $(KUBECONFIG_GIVEN),the cluster in $(KUBECONFIG_PATH),kind cluster '$(KIND_CLUSTER)')
 TARGET_ARG    = $(if $(KUBECONFIG_GIVEN),KUBECONFIG=$(KUBECONFIG_PATH) KUBE_CONTEXT=$(KUBE_CONTEXT),KIND_CLUSTER=$(KIND_CLUSTER))
@@ -388,12 +390,12 @@ ifneq ($(KUBECONFIG_GIVEN),)
 		exit 1; }
 	@echo "→ targeting context '$$($(KUBECTL) config view --minify -o jsonpath='{.current-context}')' at $$($(KUBECTL) config view --minify -o jsonpath='{.clusters[0].cluster.server}') ($(KUBECONFIG_PATH))"
 else
-	@kubectl config get-contexts -o name 2>/dev/null | grep -qx kind-$(KIND_CLUSTER) || { \
+	@$(KUBECTL_BIN) config get-contexts -o name 2>/dev/null | grep -qx kind-$(KIND_CLUSTER) || { \
 		echo "ERROR: kube context 'kind-$(KIND_CLUSTER)' not found — AEI would install nowhere."; \
-		kubectl config current-context >/dev/null 2>&1 || \
+		$(KUBECTL_BIN) config current-context >/dev/null 2>&1 || \
 			echo "(your kube current-context is not set, so KIND_CLUSTER fell back to '$(KIND_CLUSTER)'.)"; \
 		echo "kind contexts in your kubeconfig:"; \
-		kubectl config get-contexts -o name 2>/dev/null | sed -n 's/^kind-/  - /p' | grep . || \
+		$(KUBECTL_BIN) config get-contexts -o name 2>/dev/null | sed -n 's/^kind-/  - /p' | grep . || \
 			echo "  (none — create one with: make up KIND_CLUSTER=<name>)"; \
 		echo "Then: make <target> KIND_CLUSTER=<name>  (or first: kubectl config use-context kind-<name>)"; \
 		echo "For a non-kind cluster: make <target> KUBECONFIG=<file>"; \
@@ -417,7 +419,7 @@ image: ## build the manager image (context = repo root); PLATFORM=linux/amd64 cr
 push: ## build + push the manager image: IMG=<registry>/aei-manager:<tag> [PLATFORM=linux/amd64]
 	@case "$(IMG)" in localhost/*) \
 		echo "ERROR: IMG=$(IMG) is the kind dev tag. Set IMG=<registry>/aei-manager:<tag>."; exit 1;; esac
-	$(SUBMAKE) image IMG=$(IMG) PLATFORM=$(PLATFORM)
+	$(MAKE) $(SUBMAKE_ARGS) image IMG=$(IMG) PLATFORM=$(PLATFORM)
 	$(ENGINE) push $(IMG)
 
 .PHONY: load
@@ -450,7 +452,7 @@ deploy: check-cluster ## preflight, provision/reuse the signing key, install CRD
 		echo "If its pod is ImagePullBackOff, the image '$(IMG)' is not available to $(TARGET):"; \
 		echo "  kind: make load $(TARGET_ARG)      other clusters: make push IMG=<registry>/aei-manager:<tag>"; \
 		exit 1; }
-	@[ -z "$(PROVIDERS)" ] || $(SUBMAKE) providers PROVIDERS="$(PROVIDERS)"
+	@[ -z "$(PROVIDERS)" ] || $(MAKE) $(SUBMAKE_ARGS) providers PROVIDERS="$(PROVIDERS)"
 	@echo "AEI is up on $(TARGET). App devs: 'make public-key $(TARGET_ARG)', then register + smoke."
 
 # preflight is the check deploy and dev-up run first, on its own: run it against a
@@ -483,7 +485,7 @@ undeploy: ## remove the operator (leaves the cluster running)
 dev-up: require-kind ## create the cluster if needed, preflight, provision/reuse the signing key, build+load+deploy AEI
 	@$(call KIND_ENDPOINT_CHECK,create); \
 	if [ -n "$$exists" ]; then $(PREFLIGHT_GATE); fi
-	@$(SUBMAKE) --no-print-directory kind-up image load KIND_CLUSTER="$(KIND_CLUSTER)"
+	@$(MAKE) $(SUBMAKE_ARGS) --no-print-directory kind-up image load KIND_CLUSTER="$(KIND_CLUSTER)"
 	@$(AUTHORITY_NS)
 	@$(AUTHORITY) provision
 	$(APPLY_INSTALL)
@@ -491,7 +493,7 @@ dev-up: require-kind ## create the cluster if needed, preflight, provision/reuse
 	@$(KUBECTL) -n aei-system rollout restart deploy/aei-controller
 	@$(AUTHORITY) activate || { \
 		echo; echo "controller not ready — check: $(KUBECTL) -n aei-system get pods"; exit 1; }
-	@[ -z "$(PROVIDERS)" ] || $(SUBMAKE) providers KIND_CLUSTER="$(KIND_CLUSTER)" PROVIDERS="$(PROVIDERS)"
+	@[ -z "$(PROVIDERS)" ] || $(MAKE) $(SUBMAKE_ARGS) providers KIND_CLUSTER="$(KIND_CLUSTER)" PROVIDERS="$(PROVIDERS)"
 	@echo "AEI is up on kind cluster '$(KIND_CLUSTER)'. App devs: 'make public-key', then register + smoke."
 
 .PHONY: dev-down
@@ -612,12 +614,14 @@ providers: check-cluster ## wire default AgentProviderClasses for PROVIDERS=<nam
 			agent-sandbox) $(KUBECTL) apply -f controller/config/rbac/agent-sandbox.yaml || exit 1; \
 				$(APPLY_ISOLATED_CLASS) || exit 1;; \
 			agent-substrate) $(KUBECTL) apply -f controller/config/rbac/agent-substrate.yaml || exit 1; \
-				$(CLASS_APPLY) durable $(SAMPLES)/agentproviderclass-agent-substrate.yaml || exit 1; \
-				$(SUBMAKE) durable-class-hints KIND_CLUSTER=$(KIND_CLUSTER);; \
+				$(CLASS_APPLY) durable $(SAMPLES)/agentproviderclass-agent-substrate.yaml || exit 1;; \
 			"") ;; \
 			*) echo "  unknown provider '$$p' (known: k8s-job, agent-sandbox, agent-substrate)"; exit 1;; \
 		esac; \
 	done
+	@# On a line of its own: make -n runs any line that recurses, so the sub-make
+	@# must not share one with the writes above. durable-class-hints only reads.
+	@case ",$(PROVIDERS)," in *,agent-substrate,*) $(MAKE) $(SUBMAKE_ARGS) durable-class-hints;; esac
 
 # provider is the singular convenience over `providers`: install ONE provider's
 # default (trait-named) class on the target cluster. Provider classes are
@@ -629,7 +633,7 @@ providers: check-cluster ## wire default AgentProviderClasses for PROVIDERS=<nam
 .PHONY: provider
 provider: ## install ONE provider's default class: PROVIDER=<k8s-job|agent-sandbox|agent-substrate>
 	@test -n "$(PROVIDER)" || { echo "usage: make provider PROVIDER=<k8s-job|agent-sandbox|agent-substrate>"; exit 1; }
-	@$(SUBMAKE) providers PROVIDERS="$(PROVIDER)" KIND_CLUSTER="$(KIND_CLUSTER)"
+	@$(MAKE) $(SUBMAKE_ARGS) providers PROVIDERS="$(PROVIDER)" KIND_CLUSTER="$(KIND_CLUSTER)"
 
 .PHONY: install-agent-sandbox
 install-agent-sandbox: check-cluster ## install upstream agent-sandbox (core + extensions) at AGENT_SANDBOX_VERSION
@@ -659,7 +663,7 @@ install-agent-sandbox: check-cluster ## install upstream agent-sandbox (core + e
 # AEI-side 'durable' class.
 .PHONY: install-agent-substrate
 install-agent-substrate: require-kind-cluster check-cluster ## clone+build+install upstream agent-substrate (ate) from source (git+go+engine; AGENT_SUBSTRATE_REF=main)
-	AGENT_SUBSTRATE_REF="$(AGENT_SUBSTRATE_REF)" KIND_CLUSTER="$(KIND_CLUSTER)" KIND="$(KIND)" ENGINE="$(ENGINE)" hack/install-agent-substrate.sh
+	AGENT_SUBSTRATE_REF="$(AGENT_SUBSTRATE_REF)" KIND_CLUSTER="$(KIND_CLUSTER)" KIND="$(KIND)" ENGINE="$(ENGINE)" KUBECTL_BIN="$(KUBECTL_BIN)" hack/install-agent-substrate.sh
 
 # install-gvisor makes `defaultIsolationClass: gvisor` real on kind. AEI resolves a
 # run's isolation class to a pod runtimeClassName, so the cluster needs runsc on each
@@ -669,7 +673,7 @@ install-agent-substrate: require-kind-cluster check-cluster ## clone+build+insta
 # NOT satisfy this: it is not registered as a containerd runtime handler.
 .PHONY: install-gvisor
 install-gvisor: require-kind-cluster check-cluster ## install runsc on every node + the gvisor RuntimeClass (needed by defaultIsolationClass: gvisor)
-	KIND_CLUSTER="$(KIND_CLUSTER)" KIND="$(KIND)" ENGINE="$(ENGINE)" GVISOR_RELEASE="$(GVISOR_RELEASE)" hack/install-gvisor.sh
+	KIND_CLUSTER="$(KIND_CLUSTER)" KIND="$(KIND)" ENGINE="$(ENGINE)" GVISOR_RELEASE="$(GVISOR_RELEASE)" KUBECTL_BIN="$(KUBECTL_BIN)" hack/install-gvisor.sh
 
 .PHONY: agent-sandbox-enable
 agent-sandbox-enable: ## grant the controller Sandbox RBAC + a sample class (needs upstream agent-sandbox)
@@ -728,7 +732,7 @@ agent-substrate-enable: require-kind-cluster ## make durable ready: RBAC, namesp
 		|| echo "  (aei-controller not deployed; it will read the configured class on next start)"
 	@$(KUBECTL) -n aei-system rollout status deploy/aei-controller --timeout=120s 2>/dev/null || true
 	@echo "agent-substrate enabled (durable class configured)."
-	@$(SUBMAKE) durable-class-hints KIND_CLUSTER="$(KIND_CLUSTER)"
+	@$(MAKE) $(SUBMAKE_ARGS) durable-class-hints KIND_CLUSTER="$(KIND_CLUSTER)"
 
 # durable-class-hints warns when the 'durable' class lacks the ate infra params AEI
 # needs to auto-provision an app's actor (the sample ships them empty). Shared by

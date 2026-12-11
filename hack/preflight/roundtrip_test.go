@@ -203,7 +203,7 @@ func TestKubectlBinIsUsed(t *testing.T) {
 
 // TestSubMakeKeepsThePinnedContext: a recipe that switches the kubeconfig's current
 // context between make's start and a sub-make (as another terminal could) does not
-// move the sub-make: SUBMAKE passes it the context the outer make pinned. That
+// move the sub-make: SUBMAKE_ARGS passes it the context the outer make pinned. That
 // holds also when the outer make was given KUBE_CONTEXT= (empty), which stays in
 // make's recursive flags and would otherwise beat the exported value.
 func TestSubMakeKeepsThePinnedContext(t *testing.T) {
@@ -213,7 +213,7 @@ func TestSubMakeKeepsThePinnedContext(t *testing.T) {
 		extra := filepath.Join(t.TempDir(), "extra.mk")
 		mk := "pin-outer:\n" +
 			"\t@kubectl --kubeconfig $(KUBECONFIG) config use-context other >/dev/null\n" +
-			"\t@$(SUBMAKE) --no-print-directory -f Makefile -f $(EXTRA) pin-inner\n" +
+			"\t@$(MAKE) $(SUBMAKE_ARGS) --no-print-directory -f Makefile -f $(EXTRA) pin-inner\n" +
 			"pin-inner:\n" +
 			"\t@echo 'inner-context=$(KUBE_CONTEXT)'\n" +
 			"\t@echo 'inner-kubectl=$(KUBECTL)'\n"
@@ -235,23 +235,115 @@ func TestSubMakeKeepsThePinnedContext(t *testing.T) {
 	}
 }
 
-// TestEverySubMakeIsPinned: every recursive make of this Makefile goes through
-// SUBMAKE, which carries the pinned cluster; only calls into controller/'s own
-// Makefile, which selects no cluster, use $(MAKE) directly.
-func TestEverySubMakeIsPinned(t *testing.T) {
-	for _, file := range []string{"Makefile", "hack/aks/aks.mk"} {
-		b, err := os.ReadFile(filepath.Join(repo, file))
-		if err != nil {
-			t.Fatal(err)
+// recipeLines returns a Makefile's recipe lines, each with its backslash
+// continuations joined, as the shell would get them.
+func recipeLines(t *testing.T, file string) []string {
+	t.Helper()
+	b, err := os.ReadFile(filepath.Join(repo, file))
+	if err != nil {
+		t.Fatal(err)
+	}
+	var lines []string
+	cur := ""
+	for _, line := range strings.Split(string(b), "\n") {
+		if cur == "" && !strings.HasPrefix(line, "\t") {
+			continue
 		}
-		for i, line := range strings.Split(string(b), "\n") {
-			if !strings.Contains(line, "$(MAKE)") || strings.HasPrefix(line, "SUBMAKE") || strings.HasPrefix(strings.TrimSpace(line), "#") {
+		cur += strings.TrimSuffix(line, "\\") + " "
+		if !strings.HasSuffix(line, "\\") {
+			lines = append(lines, cur)
+			cur = ""
+		}
+	}
+	return lines
+}
+
+// TestEverySubMakeIsPinned: every recursive make of this Makefile is written
+// `$(MAKE) $(SUBMAKE_ARGS) ...`, so it carries the pinned cluster and make -n still
+// recurses into it; only calls into controller/'s own Makefile, which selects no
+// cluster, omit SUBMAKE_ARGS. And no line that recurses also writes to the
+// cluster, since make -n runs such a line.
+func TestEverySubMakeIsPinned(t *testing.T) {
+	recursive := regexp.MustCompile(`\$\(MAKE\)`)
+	pinned := regexp.MustCompile(`\$\(MAKE\) \$\(SUBMAKE_ARGS\)|\$\(MAKE\)( --no-print-directory)? -C controller `)
+	writers := []string{"$(KUBECTL)", "$(CLASS_APPLY)", "$(INSTALL_K8S_JOB)", "$(APPLY_ISOLATED_CLASS)",
+		"$(ALLOW_TENANT)", "$(AUTHORITY)", "$(APPLY_INSTALL)", "$(SAMPLE_NS_SCRIPT)", "$(PREFLIGHT_GATE)"}
+	for _, file := range []string{"Makefile", "hack/aks/aks.mk"} {
+		for _, line := range recipeLines(t, file) {
+			n := len(recursive.FindAllString(line, -1))
+			if n == 0 {
 				continue
 			}
-			if !regexp.MustCompile(`\$\(MAKE\)( --no-print-directory)? -C controller `).MatchString(line) {
-				t.Errorf("%s:%d: a sub-make of this Makefile not through $(SUBMAKE): %s", file, i+1, strings.TrimSpace(line))
+			if len(pinned.FindAllString(line, -1)) != n {
+				t.Errorf("%s: a sub-make not written $(MAKE) $(SUBMAKE_ARGS): %s", file, strings.TrimSpace(line))
+			}
+			// Handing KUBECTL to a sub-make as a value runs nothing here.
+			bare := strings.ReplaceAll(line, `KUBECTL="$(KUBECTL)"`, "")
+			for _, w := range writers {
+				if strings.Contains(bare, w) {
+					t.Errorf("%s: a line that recurses also runs %s, which make -n would run: %s", file, w, strings.TrimSpace(line))
+				}
 			}
 		}
+	}
+}
+
+// TestDryRunShowsRecursion: make -n recurses into sub-makes, so it shows what they
+// would run (here, push's image build), and runs no command that writes to the
+// cluster (here, providers with a kubectl that records every call).
+func TestDryRunShowsRecursion(t *testing.T) {
+	out, err := makeDryRun(t, nil, "push", "IMG=registry.example/aei-manager:t", "KIND_CLUSTER=dev")
+	if err != nil || !strings.Contains(out, "-f controller/Dockerfile -t registry.example/aei-manager:t") {
+		t.Errorf("make -n push does not show the build it would run: err=%v\n%s", err, out)
+	}
+	dir := t.TempDir()
+	fake := filepath.Join(dir, "kubectl")
+	log := filepath.Join(dir, "calls")
+	if err := os.WriteFile(fake, []byte("#!/bin/sh\necho \"$*\" >> "+log+"\ncase \"$*\" in *current-context*) echo kind-dev;; esac\n"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	out, err = makeDryRun(t, nil, "providers", "PROVIDERS=k8s-job,agent-sandbox,agent-substrate", "KIND_CLUSTER=dev", "KUBECTL_BIN="+fake)
+	if err != nil {
+		t.Fatalf("make -n providers: %v\n%s", err, out)
+	}
+	calls, _ := os.ReadFile(log)
+	for _, c := range strings.Split(strings.TrimSpace(string(calls)), "\n") {
+		if c != "" && !strings.HasPrefix(c, "config ") {
+			t.Errorf("make -n providers ran kubectl %q", c)
+		}
+	}
+	if !strings.Contains(out, "durable-class-hints") && !strings.Contains(out, "snapshotLocation") {
+		t.Errorf("make -n providers does not show the durable hints sub-make:\n%s", out)
+	}
+}
+
+// TestCheckClusterUsesKubectlBin: with the selected kubectl the only one there is
+// (not on PATH), check-cluster finds the kind cluster's context through it.
+func TestCheckClusterUsesKubectlBin(t *testing.T) {
+	const path = "/usr/bin:/bin"
+	for _, d := range strings.Split(path, ":") {
+		if _, err := os.Stat(filepath.Join(d, "kubectl")); err == nil {
+			t.Skip("a kubectl is on the minimal PATH")
+		}
+		if _, err := os.Stat(filepath.Join(d, "make")); err == nil {
+			goto found
+		}
+	}
+	t.Skip("make is not on the minimal PATH")
+found:
+	dir := t.TempDir()
+	fake := filepath.Join(dir, "kubectl")
+	script := "#!/bin/sh\ncase \"$*\" in *current-context*) echo kind-blue;; *get-contexts*) echo kind-blue;; esac\n"
+	if err := os.WriteFile(fake, []byte(script), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	cmd := isolated(exec.Command("/usr/bin/make", "--no-print-directory", "check-cluster", "KUBECTL_BIN="+fake), "PATH="+path)
+	if _, err := os.Stat("/usr/bin/make"); err != nil {
+		cmd = isolated(exec.Command("/bin/make", "--no-print-directory", "check-cluster", "KUBECTL_BIN="+fake), "PATH="+path)
+	}
+	out, err := cmd.CombinedOutput()
+	if err != nil || !strings.Contains(string(out), "targeting kind cluster 'blue'") {
+		t.Errorf("check-cluster with only KUBECTL_BIN: err=%v\n%s", err, out)
 	}
 }
 

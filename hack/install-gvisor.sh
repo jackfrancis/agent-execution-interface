@@ -26,6 +26,7 @@ set -o errexit -o nounset -o pipefail
 
 KIND_CLUSTER="${KIND_CLUSTER:-aei}"
 KIND="${KIND:-kind}"
+KUBECTL_BIN="${KUBECTL_BIN:-kubectl}"  # the kubectl executable the Makefile selected
 ENGINE="${ENGINE:-$(command -v docker >/dev/null 2>&1 && echo docker || echo podman)}"
 # A gVisor release point, as it appears under storage.googleapis.com/gvisor/releases/:
 # "release/latest", or a dated pin like "release/20261109". It must be 20260721 or
@@ -36,7 +37,7 @@ CTX="kind-${KIND_CLUSTER}"
 
 echo "==> gvisor: release=${GVISOR_RELEASE} cluster=${KIND_CLUSTER} engine=${ENGINE}"
 
-for t in curl tar "${ENGINE}" "${KIND}" kubectl; do
+for t in curl tar "${ENGINE}" "${KIND}" "${KUBECTL_BIN}"; do
 	command -v "${t}" >/dev/null 2>&1 || { echo "ERROR: required tool not found: ${t}"; exit 1; }
 done
 
@@ -147,8 +148,8 @@ done
 echo "==> registering RuntimeClass '${RUNTIME_CLASS}'"
 # Restarting containerd blips each kubelet's CRI connection, so let the nodes settle
 # before driving the API server.
-kubectl --context "${CTX}" wait --for=condition=Ready nodes --all --timeout=180s
-kubectl --context "${CTX}" apply -f - <<EOF
+"${KUBECTL_BIN}" --context "${CTX}" wait --for=condition=Ready nodes --all --timeout=180s
+"${KUBECTL_BIN}" --context "${CTX}" apply -f - <<EOF
 apiVersion: node.k8s.io/v1
 kind: RuntimeClass
 metadata:
@@ -157,8 +158,8 @@ handler: runsc
 EOF
 
 echo "==> verifying with a smoke pod"
-kubectl --context "${CTX}" delete pod gvisor-smoke --ignore-not-found >/dev/null 2>&1 || true
-kubectl --context "${CTX}" apply -f - <<EOF
+"${KUBECTL_BIN}" --context "${CTX}" delete pod gvisor-smoke --ignore-not-found >/dev/null 2>&1 || true
+"${KUBECTL_BIN}" --context "${CTX}" apply -f - <<EOF
 apiVersion: v1
 kind: Pod
 metadata:
@@ -171,11 +172,11 @@ spec:
       image: busybox:1.37
       command: ["dmesg"]
 EOF
-if kubectl --context "${CTX}" wait --for=jsonpath='{.status.phase}'=Succeeded pod/gvisor-smoke --timeout=120s >/dev/null 2>&1; then
+if "${KUBECTL_BIN}" --context "${CTX}" wait --for=jsonpath='{.status.phase}'=Succeeded pod/gvisor-smoke --timeout=120s >/dev/null 2>&1; then
 	# gVisor announces itself in the guest kernel banner ("Starting gVisor..."); the
 	# default runtime shows the host's real dmesg. Capture the log and match it as a
 	# string — piping into `grep -q` under `pipefail` would report failure on a match.
-	SMOKE_LOG="$(kubectl --context "${CTX}" logs gvisor-smoke 2>/dev/null || true)"
+	SMOKE_LOG="$("${KUBECTL_BIN}" --context "${CTX}" logs gvisor-smoke 2>/dev/null || true)"
 	case "${SMOKE_LOG}" in
 		*gVisor*|*gvisor*)
 			echo "==> gVisor is serving pods (RuntimeClass ${RUNTIME_CLASS} -> runsc)"
@@ -189,4 +190,4 @@ else
 	echo "ERROR: smoke pod did not run under ${RUNTIME_CLASS}; inspect: kubectl --context ${CTX} describe pod gvisor-smoke"
 	exit 1
 fi
-kubectl --context "${CTX}" delete pod gvisor-smoke --ignore-not-found >/dev/null 2>&1 || true
+"${KUBECTL_BIN}" --context "${CTX}" delete pod gvisor-smoke --ignore-not-found >/dev/null 2>&1 || true
