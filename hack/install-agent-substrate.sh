@@ -14,6 +14,11 @@
 # git, go, an engine (docker/podman), kind, kubectl.
 set -o errexit -o nounset -o pipefail
 
+# This script runs upstream substrate code, which may run make. It gets none of the
+# calling make's state, so no make it runs reads that make's command-line
+# assignments (or flags) from MAKEFLAGS.
+unset MAKEFLAGS MFLAGS MAKELEVEL
+
 REPO="${AGENT_SUBSTRATE_REPO:-https://github.com/agent-substrate/substrate}"
 REF="${AGENT_SUBSTRATE_REF:-main}"
 KIND_CLUSTER="${KIND_CLUSTER:-aei}"

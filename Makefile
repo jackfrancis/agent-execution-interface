@@ -84,6 +84,14 @@ unexport PROVIDERS PROVIDER
 # command line, which beats the forwarded value without expanding it; one that
 # consumes the list sets the validated names after it, and the last one wins.
 CLEAR_PROVIDERS := PROVIDERS= PROVIDER=
+# That covers make's own sub-makes, not a helper script that runs make (or one an
+# upstream script runs): they inherit MAKEFLAGS too. So a command-line PROVIDERS or
+# PROVIDER may not hold a `$` at all, for any goal, checked here on the literal
+# value, before any $(shell): with no `$`, no make anywhere can expand anything
+# from it. (An environment value is never forwarded in MAKEFLAGS, and unexport
+# keeps it out of every child's environment.)
+PROVIDER_DOLLAR = $(and $(filter command line,$(origin $(1))),$(findstring $$,$(value $(1))))
+$(foreach v,PROVIDERS PROVIDER,$(if $(call PROVIDER_DOLLAR,$(v)),$(error $(v) given on the command line may not contain '$$': name providers from k8s-job agent-sandbox agent-substrate)))
 
 IMG           ?= localhost/aei-manager:dev
 # Container engine for building the image: prefer docker, fall back to podman when

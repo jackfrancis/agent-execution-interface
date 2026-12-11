@@ -525,6 +525,13 @@ func TestPreflightInheritsNothing(t *testing.T) {
 	}
 }
 
+// providersRefused reports whether make refused a provider value: one that is not
+// a known provider name, or a command-line value holding a `$`, refused for every
+// goal since make forwards command-line values to every child.
+func providersRefused(out string) bool {
+	return strings.Contains(out, "may name only") || strings.Contains(out, "given on the command line may not contain '$'")
+}
+
 // TestUnknownProvidersAreRefused: PROVIDERS and PROVIDER may name only the known
 // providers. Anything else, shell syntax or a typo late in the list, stops make
 // before any recipe runs, so nothing is installed and nothing it holds runs.
@@ -542,7 +549,7 @@ func TestUnknownProvidersAreRefused(t *testing.T) {
 		// Run for real (not -n): the refusal must come before any recipe.
 		out, err := isolated(exec.Command("make", append([]string{"--no-print-directory", "KIND_CLUSTER=dev"}, args...)...),
 			"PATH="+dir+":"+os.Getenv("PATH")).CombinedOutput()
-		if err == nil || !strings.Contains(string(out), "may name only") {
+		if err == nil || !providersRefused(string(out)) {
 			t.Errorf("%q: want a refusal, got err=%v\n%s", args, err, out)
 		}
 	}
@@ -576,7 +583,7 @@ func TestProviderInputIsReadLiterally(t *testing.T) {
 		{[]string{"-n", "provider", "KIND_CLUSTER=dev"}, []string{"PROVIDER=" + fn}},
 	} {
 		out, err := isolated(exec.Command("make", tc.args...), tc.env...).CombinedOutput()
-		if err == nil || !strings.Contains(string(out), "may name only") {
+		if err == nil || !providersRefused(string(out)) {
 			t.Errorf("%q %q: want a refusal, got err=%v\n%s", tc.args, tc.env, err, out)
 		}
 	}
@@ -621,16 +628,19 @@ func TestDeployPassesTheValidatedList(t *testing.T) {
 	}
 }
 
-// TestProviderInputIsNeverExported: PROVIDERS and PROVIDER are not exported, so a
-// raw value is never expanded into a recipe's environment (any make version) or a
-// parse-time shell call's (GNU Make 4.4 exports command-line variables to those).
-// Nor is it expanded in a sub-make, which make hands command-line assignments to:
-// every sub-make clears them on its own command line. Goals that ignore the
-// variables run their recipes, including image (controller/'s sub-make runs the
-// build engine) and push (a sub-make of this Makefile, then controller/'s), and
-// the make functions in the value never run. It runs with make, and also with
-// gmake when that is on PATH, each in its own subtest so a failure under one never
-// hides the other.
+// TestProviderInputIsNeverExported: a raw PROVIDERS or PROVIDER is never expanded
+// by any make: not this one, not a sub-make, not a helper's or upstream's.
+//   - From the environment it is never forwarded: unexport keeps it out of every
+//     child's environment (recipes, and GNU Make 4.4's parse-time shell calls), and
+//     make does not put environment values in MAKEFLAGS. Goals that ignore it run
+//     their recipes, including image (controller/'s sub-make runs the build engine)
+//     and push (a sub-make of this Makefile, then controller/'s).
+//   - From the command line, make forwards it in MAKEFLAGS to every child, so one
+//     holding a `$` is refused for every goal (here also agent-substrate-enable,
+//     whose helper runs upstream's make), before any recipe or shell call runs.
+//
+// It runs with make, and also with gmake when that is on PATH, each in its own
+// subtest so a failure under one never hides the other.
 func TestProviderInputIsNeverExported(t *testing.T) {
 	makes := []string{"make"}
 	if g, err := exec.LookPath("gmake"); err == nil {
@@ -642,42 +652,37 @@ func TestProviderInputIsNeverExported(t *testing.T) {
 			marker := filepath.Join(dir, "touched")
 			// Expanded, this value runs touch and leaves "expanded" behind.
 			fn := "$(shell touch " + marker + ")expanded"
-			// A kubectl for the parse-time discovery and a build engine, each
-			// recording what it was handed.
+			// A kubectl (for the parse-time discovery and any recipe), a kind and a
+			// build engine, each recording what it was handed.
 			discovery := filepath.Join(dir, "discovery")
 			engine := filepath.Join(dir, "engine")
 			record := func(log, extra string) string {
 				return "#!/bin/sh\nprintf '%s\\n' \"PROVIDERS=${PROVIDERS-unset}\" \"PROVIDER=${PROVIDER-unset}\" >> " + log + "\n" + extra
 			}
-			if err := os.WriteFile(filepath.Join(dir, "kubectl"), []byte(record(discovery, "echo kind-dev\n")), 0o755); err != nil {
-				t.Fatal(err)
-			}
-			if err := os.WriteFile(filepath.Join(dir, "engine.sh"), []byte(record(engine, "")), 0o755); err != nil {
-				t.Fatal(err)
-			}
-			for _, tc := range []struct {
-				args []string
-				env  []string
-			}{
-				{[]string{"help", "PROVIDERS=" + fn}, nil},
-				{[]string{"help", "PROVIDER=" + fn}, nil},
-				{[]string{"help"}, []string{"PROVIDERS=" + fn, "PROVIDER=" + fn}},
-				{[]string{"test-aks", "PROVIDER=" + fn}, nil},
-				{[]string{"image", "PROVIDERS=" + fn}, nil},
-				{[]string{"image", "PROVIDER=" + fn}, nil},
-				{[]string{"image"}, []string{"PROVIDERS=" + fn, "PROVIDER=" + fn}},
-				{[]string{"push", "IMG=registry.example/aei-manager:t", "PROVIDER=" + fn, "PROVIDERS=" + fn}, nil},
+			for name, content := range map[string]string{
+				"kubectl":   record(discovery, "echo kind-dev\n"),
+				"kind":      record(discovery, ""),
+				"engine.sh": record(engine, ""),
 			} {
-				args := append(tc.args, "KUBECTL_BIN="+filepath.Join(dir, "kubectl"), "ENGINE="+filepath.Join(dir, "engine.sh"))
-				out, err := isolated(exec.Command(mk, args...), tc.env...).CombinedOutput()
+				if err := os.WriteFile(filepath.Join(dir, name), []byte(content), 0o755); err != nil {
+					t.Fatal(err)
+				}
+			}
+			run := func(args, env []string) ([]byte, error) {
+				args = append(args, "KUBECTL_BIN="+filepath.Join(dir, "kubectl"), "KIND="+filepath.Join(dir, "kind"), "ENGINE="+filepath.Join(dir, "engine.sh"))
+				return isolated(exec.Command(mk, args...), env...).CombinedOutput()
+			}
+			// From the environment: the goal runs, and nothing is expanded.
+			for _, goal := range [][]string{{"help"}, {"test-aks"}, {"image"}, {"push", "IMG=registry.example/aei-manager:t"}} {
+				out, err := run(goal, []string{"PROVIDERS=" + fn, "PROVIDER=" + fn})
 				if err != nil {
-					t.Errorf("%s %q %q: %v\n%s", mk, tc.args, tc.env, err, out)
+					t.Errorf("%s %q with raw provider variables in the environment: %v\n%s", mk, goal, err, out)
 				}
 				if _, err := os.Stat(marker); err == nil {
-					t.Fatalf("%s %q %q: a provider value was expanded", mk, tc.args, tc.env)
+					t.Fatalf("%s %q: a provider value from the environment was expanded", mk, goal)
 				}
 			}
-			// What a process may see: unset, or the caller's own environment unchanged;
+			// What a process saw: unset, or the caller's own environment unchanged;
 			// a sub-make's recipe may also see the cleared, empty value. Never a value
 			// make expanded, which would read "expanded".
 			check := func(log string, allowed ...string) {
@@ -698,6 +703,28 @@ func TestProviderInputIsNeverExported(t *testing.T) {
 			}
 			check(discovery, "unset", fn)
 			check(engine, "unset", fn, "")
+			// From the command line: refused before anything runs, for every goal.
+			for _, f := range []string{discovery, engine} {
+				if err := os.Remove(f); err != nil {
+					t.Fatal(err)
+				}
+			}
+			for _, goal := range [][]string{{"help"}, {"test-aks"}, {"image"}, {"push", "IMG=registry.example/aei-manager:t"}, {"agent-substrate-enable", "KIND_CLUSTER=dev"}} {
+				for _, v := range []string{"PROVIDERS", "PROVIDER"} {
+					out, err := run(append(goal, v+"="+fn), nil)
+					if err == nil || !strings.Contains(string(out), v+" given on the command line may not contain '$'") {
+						t.Errorf("%s %q %s=<$-value>: want a refusal, got err=%v\n%s", mk, goal, v, err, out)
+					}
+				}
+			}
+			if _, err := os.Stat(marker); err == nil {
+				t.Errorf("%s: a provider value from the command line was expanded", mk)
+			}
+			for _, f := range []string{discovery, engine} {
+				if got, err := os.ReadFile(f); err == nil {
+					t.Errorf("%s: a refused command line still ran %s:\n%s", mk, filepath.Base(f), got)
+				}
+			}
 		})
 	}
 }
