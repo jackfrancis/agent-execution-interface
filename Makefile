@@ -78,6 +78,12 @@
 # make functions it holds. They are read only as validated names (PROVIDER_LIST,
 # PROVIDER_ONE, below), and sub-makes get those on their command lines.
 unexport PROVIDERS PROVIDER
+# Make still forwards a command-line assignment to every sub-make (in MAKEFLAGS),
+# where it is a command-line variable again, exported and expanded. So every
+# sub-make, of this Makefile or controller/'s, starts with CLEAR_PROVIDERS on its
+# command line, which beats the forwarded value without expanding it; one that
+# consumes the list sets the validated names after it, and the last one wins.
+CLEAR_PROVIDERS := PROVIDERS= PROVIDER=
 
 IMG           ?= localhost/aei-manager:dev
 # Container engine for building the image: prefer docker, fall back to podman when
@@ -168,13 +174,14 @@ endif
 # of the install targets) validates it exists and echoes the resolved target.
 KUBECTL       := $(KUBECTL_BIN) $(if $(KUBECONFIG_GIVEN),--kubeconfig $(KUBECONFIG_PATH)) --context $(KUBE_CONTEXT)
 # SUBMAKE_ARGS pins a sub-make of this Makefile to the same cluster: every one is
-# written `$(MAKE) $(SUBMAKE_ARGS) <target>`. The context must be passed on its
+# written `$(MAKE) $(SUBMAKE_ARGS) <target>` (which also clears the raw provider
+# variables, see CLEAR_PROVIDERS). The context must be passed on its
 # command line: one given empty to the outer make (KUBE_CONTEXT=) stays in make's
 # recursive flags and would beat the exported value, so a sub-make would read the
 # file's current context again. `$(MAKE)` stays literal on the line, so make -n
 # still recurses and shows what the sub-make would run; a line holding it must not
 # also write to the cluster, since make -n runs such lines.
-SUBMAKE_ARGS  = KUBE_CONTEXT=$(KUBE_CONTEXT) KIND_CLUSTER=$(KIND_CLUSTER)
+SUBMAKE_ARGS  = $(CLEAR_PROVIDERS) KUBE_CONTEXT=$(KUBE_CONTEXT) KIND_CLUSTER=$(KIND_CLUSTER)
 # How messages name the target, and the argument that selects it again.
 TARGET        = $(if $(KUBECONFIG_GIVEN),the cluster in $(KUBECONFIG_PATH),kind cluster '$(KIND_CLUSTER)')
 TARGET_ARG    = $(if $(KUBECONFIG_GIVEN),KUBECONFIG=$(KUBECONFIG_PATH) KUBE_CONTEXT=$(KUBE_CONTEXT),KIND_CLUSTER=$(KIND_CLUSTER))
@@ -463,7 +470,7 @@ include hack/aks/aks.mk
 
 .PHONY: image
 image: ## build the manager image (context = repo root); PLATFORM=linux/amd64 cross-builds
-	$(MAKE) -C controller docker-build IMG=$(IMG) ENGINE=$(ENGINE) PLATFORM=$(PLATFORM)
+	$(MAKE) $(CLEAR_PROVIDERS) -C controller docker-build IMG=$(IMG) ENGINE=$(ENGINE) PLATFORM=$(PLATFORM)
 
 # A non-kind cluster pulls the manager from a registry, so the image needs a registry
 # name and the nodes' platform. The dev default (localhost/...) is not pushable.
@@ -476,7 +483,7 @@ push: ## build + push the manager image: IMG=<registry>/aei-manager:<tag> [PLATF
 
 .PHONY: load
 load: require-kind-cluster check-cluster ## load the manager image into the kind cluster
-	$(MAKE) -C controller kind-load IMG=$(IMG) ENGINE=$(ENGINE) KIND=$(KIND) KIND_CLUSTER=$(KIND_CLUSTER)
+	$(MAKE) $(CLEAR_PROVIDERS) -C controller kind-load IMG=$(IMG) ENGINE=$(ENGINE) KIND=$(KIND) KIND_CLUSTER=$(KIND_CLUSTER)
 
 .PHONY: install
 install: check-cluster ## install just the CRDs
@@ -517,7 +524,7 @@ preflight: check-cluster ## read-only: list every AgentApp/unfinished AgentRun i
 
 .PHONY: undeploy
 undeploy: ## remove the operator (leaves the cluster running)
-	$(MAKE) -C controller undeploy KUBECTL="$(KUBECTL)"
+	$(MAKE) $(CLEAR_PROVIDERS) -C controller undeploy KUBECTL="$(KUBECTL)"
 
 ## ── one-shot orchestration ────────────────────────────────────────────────────
 
@@ -909,7 +916,7 @@ test-go: ## run every Go module's tests, the controller's envtest suite included
 .PHONY: test-generate
 test-generate: ## fail if the controller's committed generated code differs from what its Go types generate
 	@echo "── controller generated code"
-	@$(MAKE) --no-print-directory -C controller verify-generate
+	@$(MAKE) $(CLEAR_PROVIDERS) --no-print-directory -C controller verify-generate
 
 ## ── diagnostics ───────────────────────────────────────────────────────────────
 

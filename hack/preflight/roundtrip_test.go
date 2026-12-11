@@ -265,9 +265,23 @@ func recipeLines(t *testing.T, file string) []string {
 // cluster, since make -n runs such a line.
 func TestEverySubMakeIsPinned(t *testing.T) {
 	recursive := regexp.MustCompile(`\$\(MAKE\)`)
-	pinned := regexp.MustCompile(`\$\(MAKE\) \$\(SUBMAKE_ARGS\)|\$\(MAKE\)( --no-print-directory)? -C controller `)
+	// A sub-make of this Makefile is pinned (SUBMAKE_ARGS, which also clears the raw
+	// provider variables); one of controller/'s needs only the clearing.
+	pinned := regexp.MustCompile(`\$\(MAKE\) \$\(SUBMAKE_ARGS\)|\$\(MAKE\) \$\(CLEAR_PROVIDERS\)( --no-print-directory)? -C controller `)
 	writers := []string{"$(KUBECTL)", "$(CLASS_APPLY)", "$(INSTALL_K8S_JOB)", "$(APPLY_ISOLATED_CLASS)",
 		"$(ALLOW_TENANT)", "$(AUTHORITY)", "$(APPLY_INSTALL)", "$(SAMPLE_NS_SCRIPT)", "$(PREFLIGHT_GATE)"}
+	// SUBMAKE_ARGS starts by clearing the raw provider variables, so a sub-make of
+	// this Makefile never holds the value make forwarded, even one that consumes
+	// the validated list (set after it on the line).
+	mf, err := os.ReadFile(filepath.Join(repo, "Makefile"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, want := range []string{"\nCLEAR_PROVIDERS := PROVIDERS= PROVIDER=\n", "\nSUBMAKE_ARGS  = $(CLEAR_PROVIDERS) "} {
+		if !strings.Contains(string(mf), want) {
+			t.Errorf("Makefile does not define %q", strings.TrimSpace(want))
+		}
+	}
 	for _, file := range []string{"Makefile", "hack/aks/aks.mk"} {
 		for _, line := range recipeLines(t, file) {
 			n := len(recursive.FindAllString(line, -1))
@@ -275,7 +289,7 @@ func TestEverySubMakeIsPinned(t *testing.T) {
 				continue
 			}
 			if len(pinned.FindAllString(line, -1)) != n {
-				t.Errorf("%s: a sub-make not written $(MAKE) $(SUBMAKE_ARGS): %s", file, strings.TrimSpace(line))
+				t.Errorf("%s: a sub-make not written $(MAKE) $(SUBMAKE_ARGS) (or $(MAKE) $(CLEAR_PROVIDERS) -C controller): %s", file, strings.TrimSpace(line))
 			}
 			// Handing KUBECTL to a sub-make as a value runs nothing here.
 			bare := strings.ReplaceAll(line, `KUBECTL="$(KUBECTL)"`, "")
@@ -609,10 +623,14 @@ func TestDeployPassesTheValidatedList(t *testing.T) {
 
 // TestProviderInputIsNeverExported: PROVIDERS and PROVIDER are not exported, so a
 // raw value is never expanded into a recipe's environment (any make version) or a
-// parse-time shell call's (GNU Make 4.4 exports command-line variables to those):
-// a goal that ignores them runs its recipes, and the make functions in the value
-// never run. It runs with make, and also with gmake when that is on PATH, each in
-// its own subtest so a failure under one never hides the other.
+// parse-time shell call's (GNU Make 4.4 exports command-line variables to those).
+// Nor is it expanded in a sub-make, which make hands command-line assignments to:
+// every sub-make clears them on its own command line. Goals that ignore the
+// variables run their recipes, including image (controller/'s sub-make runs the
+// build engine) and push (a sub-make of this Makefile, then controller/'s), and
+// the make functions in the value never run. It runs with make, and also with
+// gmake when that is on PATH, each in its own subtest so a failure under one never
+// hides the other.
 func TestProviderInputIsNeverExported(t *testing.T) {
 	makes := []string{"make"}
 	if g, err := exec.LookPath("gmake"); err == nil {
@@ -621,12 +639,20 @@ func TestProviderInputIsNeverExported(t *testing.T) {
 	for _, mk := range makes {
 		t.Run(filepath.Base(mk), func(t *testing.T) {
 			dir := t.TempDir()
-			marker := filepath.Join(dir, "expanded")
-			fn := "$(shell touch " + marker + ")"
-			// A kubectl for the parse-time discovery that records what it was handed.
-			log := filepath.Join(dir, "env")
-			stub := "#!/bin/sh\necho \"PROVIDERS=${PROVIDERS-unset} PROVIDER=${PROVIDER-unset}\" >> " + log + "\necho kind-dev\n"
-			if err := os.WriteFile(filepath.Join(dir, "kubectl"), []byte(stub), 0o755); err != nil {
+			marker := filepath.Join(dir, "touched")
+			// Expanded, this value runs touch and leaves "expanded" behind.
+			fn := "$(shell touch " + marker + ")expanded"
+			// A kubectl for the parse-time discovery and a build engine, each
+			// recording what it was handed.
+			discovery := filepath.Join(dir, "discovery")
+			engine := filepath.Join(dir, "engine")
+			record := func(log, extra string) string {
+				return "#!/bin/sh\nprintf '%s\\n' \"PROVIDERS=${PROVIDERS-unset}\" \"PROVIDER=${PROVIDER-unset}\" >> " + log + "\n" + extra
+			}
+			if err := os.WriteFile(filepath.Join(dir, "kubectl"), []byte(record(discovery, "echo kind-dev\n")), 0o755); err != nil {
+				t.Fatal(err)
+			}
+			if err := os.WriteFile(filepath.Join(dir, "engine.sh"), []byte(record(engine, "")), 0o755); err != nil {
 				t.Fatal(err)
 			}
 			for _, tc := range []struct {
@@ -637,8 +663,13 @@ func TestProviderInputIsNeverExported(t *testing.T) {
 				{[]string{"help", "PROVIDER=" + fn}, nil},
 				{[]string{"help"}, []string{"PROVIDERS=" + fn, "PROVIDER=" + fn}},
 				{[]string{"test-aks", "PROVIDER=" + fn}, nil},
+				{[]string{"image", "PROVIDERS=" + fn}, nil},
+				{[]string{"image", "PROVIDER=" + fn}, nil},
+				{[]string{"image"}, []string{"PROVIDERS=" + fn, "PROVIDER=" + fn}},
+				{[]string{"push", "IMG=registry.example/aei-manager:t", "PROVIDER=" + fn, "PROVIDERS=" + fn}, nil},
 			} {
-				out, err := isolated(exec.Command(mk, append(tc.args, "KUBECTL_BIN="+filepath.Join(dir, "kubectl"))...), tc.env...).CombinedOutput()
+				args := append(tc.args, "KUBECTL_BIN="+filepath.Join(dir, "kubectl"), "ENGINE="+filepath.Join(dir, "engine.sh"))
+				out, err := isolated(exec.Command(mk, args...), tc.env...).CombinedOutput()
 				if err != nil {
 					t.Errorf("%s %q %q: %v\n%s", mk, tc.args, tc.env, err, out)
 				}
@@ -646,21 +677,27 @@ func TestProviderInputIsNeverExported(t *testing.T) {
 					t.Fatalf("%s %q %q: a provider value was expanded", mk, tc.args, tc.env)
 				}
 			}
-			// A parse-time shell call may see the variables only as make got them: unset,
-			// or the caller's own environment, unchanged. Never a value make expanded
-			// (here that would be empty: $(shell touch ...) prints nothing).
-			got, _ := os.ReadFile(log)
-			for _, line := range strings.Split(strings.TrimSpace(string(got)), "\n") {
-				for _, field := range []string{"PROVIDERS=", "PROVIDER="} {
-					v := line[strings.Index(line, field)+len(field):]
-					if i := strings.Index(v, " PROVIDER="); i >= 0 {
-						v = v[:i]
+			// What a process may see: unset, or the caller's own environment unchanged;
+			// a sub-make's recipe may also see the cleared, empty value. Never a value
+			// make expanded, which would read "expanded".
+			check := func(log string, allowed ...string) {
+				got, err := os.ReadFile(log)
+				if err != nil {
+					t.Fatalf("%s: nothing recorded in %s: %v", mk, filepath.Base(log), err)
+				}
+				for _, line := range strings.Split(strings.TrimSpace(string(got)), "\n") {
+					_, v, _ := strings.Cut(line, "=")
+					ok := false
+					for _, a := range allowed {
+						ok = ok || v == a
 					}
-					if v != "unset" && v != fn {
-						t.Errorf("%s: a parse-time shell call was handed %s%q", mk, field, v)
+					if !ok {
+						t.Errorf("%s: %s was handed %q", mk, filepath.Base(log), line)
 					}
 				}
 			}
+			check(discovery, "unset", fn)
+			check(engine, "unset", fn, "")
 		})
 	}
 }
