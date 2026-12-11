@@ -606,3 +606,58 @@ func TestDeployPassesTheValidatedList(t *testing.T) {
 		t.Errorf("deploy does not pass the validated list to providers:\n%s", s)
 	}
 }
+
+// TestProviderInputIsNeverExported: PROVIDERS and PROVIDER are not exported, so a
+// raw value is never expanded into a recipe's environment (any make version) or a
+// parse-time shell call's (GNU Make 4.4 exports command-line variables to those):
+// a goal that ignores them runs its recipes, and the make functions in the value
+// never run. It runs with make, and also with gmake when that is on PATH.
+func TestProviderInputIsNeverExported(t *testing.T) {
+	makes := []string{"make"}
+	if g, err := exec.LookPath("gmake"); err == nil {
+		makes = append(makes, g)
+	}
+	for _, mk := range makes {
+		dir := t.TempDir()
+		marker := filepath.Join(dir, "expanded")
+		fn := "$(shell touch " + marker + ")"
+		// A kubectl for the parse-time discovery that records what it was handed.
+		log := filepath.Join(dir, "env")
+		stub := "#!/bin/sh\necho \"PROVIDERS=${PROVIDERS-unset} PROVIDER=${PROVIDER-unset}\" >> " + log + "\necho kind-dev\n"
+		if err := os.WriteFile(filepath.Join(dir, "kubectl"), []byte(stub), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		for _, tc := range []struct {
+			args []string
+			env  []string
+		}{
+			{[]string{"help", "PROVIDERS=" + fn}, nil},
+			{[]string{"help", "PROVIDER=" + fn}, nil},
+			{[]string{"help"}, []string{"PROVIDERS=" + fn, "PROVIDER=" + fn}},
+			{[]string{"test-aks", "PROVIDER=" + fn}, nil},
+		} {
+			out, err := isolated(exec.Command(mk, append(tc.args, "KUBECTL_BIN="+filepath.Join(dir, "kubectl"))...), tc.env...).CombinedOutput()
+			if err != nil {
+				t.Errorf("%s %q %q: %v\n%s", mk, tc.args, tc.env, err, out)
+			}
+			if _, err := os.Stat(marker); err == nil {
+				t.Fatalf("%s %q %q: a provider value was expanded", mk, tc.args, tc.env)
+			}
+		}
+		// A parse-time shell call may see the variables only as make got them: unset,
+		// or the caller's own environment, unchanged. Never a value make expanded
+		// (here that would be empty: $(shell touch ...) prints nothing).
+		got, _ := os.ReadFile(log)
+		for _, line := range strings.Split(strings.TrimSpace(string(got)), "\n") {
+			for _, field := range []string{"PROVIDERS=", "PROVIDER="} {
+				v := line[strings.Index(line, field)+len(field):]
+				if i := strings.Index(v, " PROVIDER="); i >= 0 {
+					v = v[:i]
+				}
+				if v != "unset" && v != fn {
+					t.Errorf("%s: a parse-time shell call was handed %s%q", mk, field, v)
+				}
+			}
+		}
+	}
+}

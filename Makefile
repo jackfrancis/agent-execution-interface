@@ -72,6 +72,13 @@
 # AKS_* variables size and name everything, and AKS_DRY_RUN=1 prints the Azure
 # commands without running them; see hack/aks/aks.mk.
 
+# PROVIDERS and PROVIDER are never exported, from this line on, before any $(shell):
+# make passes command-line variables, expanded, into the environment of recipes
+# (and GNU Make 4.4 also into parse-time shell calls), and expanding one runs the
+# make functions it holds. They are read only as validated names (PROVIDER_LIST,
+# PROVIDER_ONE, below), and sub-makes get those on their command lines.
+unexport PROVIDERS PROVIDER
+
 IMG           ?= localhost/aei-manager:dev
 # Container engine for building the image: prefer docker, fall back to podman when
 # docker is not installed (kind then uses its podman provider for load too).
