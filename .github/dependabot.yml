@@ -1,0 +1,77 @@
+# Dependabot version updates for AEI.
+#
+# Not covered here (Dependabot can't see them):
+#   - AGENT_SANDBOX_VERSION in the root Makefile (the upstream
+#     kubernetes-sigs/agent-sandbox release): bump it by hand.
+#   - gcr.io/distroless/static:nonroot in controller/Dockerfile is an
+#     unversioned tag, so there is nothing to bump until it is pinned by digest.
+#
+# There are no GitHub Actions workflows yet. Add a "github-actions" entry
+# (directory "/") when .github/workflows appears.
+version: 2
+updates:
+  # Every Go module in the repo. They point at each other through local
+  # `replace` directives, so the in-repo modules are ignored: their
+  # v0.0.0-00010101000000-000000000000 placeholders must stay as they are.
+  # Groups apply per directory: each module gets its own PR per group.
+  - package-ecosystem: gomod
+    directories:
+      - /
+      - /aeiruntime
+      - /conformance
+      - /controller
+      - /providers
+      - /sdks/go
+    schedule:
+      interval: weekly
+      day: monday
+    cooldown:
+      default-days: 7
+    ignore:
+      - dependency-name: github.com/jackfrancis/agent-execution-interface*
+    groups:
+      # k8s.io/* and controller-runtime release in lockstep
+      # (controller-runtime v0.25 goes with k8s.io v0.37), so they move together.
+      kubernetes:
+        patterns:
+          - k8s.io/*
+          - sigs.k8s.io/*
+      go-deps:
+        patterns:
+          - "*"
+        update-types:
+          - minor
+          - patch
+
+  # Python app SDK (PEP 621 pyproject.toml).
+  - package-ecosystem: pip
+    directory: /sdks/python
+    schedule:
+      interval: weekly
+      day: monday
+    cooldown:
+      default-days: 7
+    groups:
+      # Pinned exactly in the `gen` extra: aei/_agentrun.py depends on all
+      # three. A PR from this group needs `sdks/generate.sh python` re-run.
+      python-codegen:
+        patterns:
+          - datamodel-code-generator
+          - black
+          - isort
+      python-deps:
+        patterns:
+          - "*"
+
+  # Base images of the controller image.
+  - package-ecosystem: docker
+    directory: /controller
+    schedule:
+      interval: weekly
+      day: monday
+    cooldown:
+      default-days: 7
+    groups:
+      docker-images:
+        patterns:
+          - "*"
