@@ -227,6 +227,25 @@ func TestAwaitDeadlineBackstop(t *testing.T) {
 	}
 }
 
+// TestAwaitNotFinishedIsNotTerminal: since agent-sandbox v1.0.13 a Sandbox whose
+// replacement pod is still running reports Finished=False with reason
+// NotFinished. The condition being present must not end the run; only True does.
+func TestAwaitNotFinishedIsNotTerminal(t *testing.T) {
+	l := testLauncher()
+	h := dispatchOne(t, l)
+	seedCondition(t, l, h.Namespace, h.Ref, "Finished", "False", "NotFinished", "Pod has not reached a terminal phase")
+
+	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Millisecond)
+	defer cancel()
+	res, err := l.Await(ctx, h)
+	if err != nil {
+		t.Fatalf("Await operational error: %v", err)
+	}
+	if !errors.Is(res.Err, context.DeadlineExceeded) {
+		t.Errorf("Result.Err = %v, want the deadline backstop for a NotFinished Sandbox", res.Err)
+	}
+}
+
 // TestAwaitSandboxGone: nothing can report the outcome of a run whose Sandbox no
 // longer exists, so fail immediately instead of waiting out the deadline.
 func TestAwaitSandboxGone(t *testing.T) {

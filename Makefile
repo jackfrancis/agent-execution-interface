@@ -290,14 +290,21 @@ PROVIDER_ONE    := $(call PROVIDER_NAMES,$(value PROVIDER))
 endif
 # The agent-sandbox release that `make install-agent-sandbox` applies (upstream's
 # Standard Install: core + extensions). Bump it as new releases land, or override
-# per run: make install-agent-sandbox AGENT_SANDBOX_VERSION=v1.0.10
+# per run: make install-agent-sandbox AGENT_SANDBOX_VERSION=v1.0.13
 #
 # v1.0.0 removed the v1alpha1 API and the conversion webhook. A cluster already on
 # v0.5.2 or later upgrades in place (install-agent-sandbox also removes the webhook
 # objects the old release left behind). One on an older release must go through
 # v0.5.x and its storage migration first, or the API server rejects the new CRDs:
 # https://github.com/kubernetes-sigs/agent-sandbox/blob/main/docs/api-migration-guide.md
-AGENT_SANDBOX_VERSION ?= v1.0.11
+#
+# Since v1.0.13 a Sandbox keeps its Finished condition once set and reports
+# Finished=False (NotFinished) for a replacement Pod, and deleting or evicting a
+# running Pod (kubectl drain) no longer marks it finished: the controller makes a
+# new Pod instead. The agent-sandbox provider ends a run only on Finished=True, so
+# a drained run no longer fails at once; it ends as any run does, by /complete,
+# by its Pod failing, or at its deadline.
+AGENT_SANDBOX_VERSION ?= v1.0.14
 # The agent-substrate checkout `make install-agent-substrate` builds from. Substrate
 # has no published install manifest — it builds from source — so this tracks a git
 # ref (default main; substrate is very early, so expect breakage). Overridable.

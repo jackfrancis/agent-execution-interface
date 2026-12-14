@@ -230,7 +230,9 @@ func (l *Launcher) Await(ctx context.Context, h aei.Handle) (aei.Result, error) 
 
 // sandboxTerminal reports whether the Sandbox reached a terminal state, and the
 // run error if it failed. It reads the upstream Finished condition, whose reason
-// distinguishes a pod that completed from one that failed.
+// distinguishes a pod that completed from one that failed. Only status True is
+// terminal: since agent-sandbox v1.0.13 the condition can also be False (reason
+// NotFinished) while a replacement pod runs.
 func sandboxTerminal(s *unstructured.Unstructured) (bool, error) {
 	conds, found, err := unstructured.NestedSlice(s.Object, "status", "conditions")
 	if err != nil || !found {
