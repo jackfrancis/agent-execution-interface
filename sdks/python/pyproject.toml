@@ -1,5 +1,5 @@
 [build-system]
-requires = ["setuptools>=68"]
+requires = ["setuptools>=84.2.1"]
 build-backend = "setuptools.build_meta"
 
 [project]
@@ -8,12 +8,12 @@ version = "0.0.1"
 description = "Agent Execution Interface — Python app-developer SDK: typed AgentRun models + a thin Kubernetes client, so an app dispatches agent runs with no CRD boilerplate."
 requires-python = ">=3.11"
 dependencies = [
-  "pydantic>=2",
-  "requests>=2.31",
+  "pydantic>=2.14.4",
+  "requests>=2.34.2",
 ]
 
 [project.optional-dependencies]
-dev = ["pytest>=8", "pyyaml>=6", "jsonschema>=4"]
+dev = ["pytest>=9.2.0", "pyyaml>=6.0.4", "jsonschema>=4.26.0"]
 # `../generate.sh python` regenerates aei/_agentrun.py from the CRD schema.
 # Pinned exactly: the generated file's content and formatting depend on all three.
 gen = ["datamodel-code-generator==0.90.0", "black==26.10.1", "isort==8.0.1"]
