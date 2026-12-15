@@ -23,8 +23,7 @@ updates:
       - /providers
       - /sdks/go
     schedule:
-      interval: weekly
-      day: monday
+      interval: daily
     cooldown:
       default-days: 7
     ignore:
@@ -47,8 +46,7 @@ updates:
   - package-ecosystem: pip
     directory: /sdks/python
     schedule:
-      interval: weekly
-      day: monday
+      interval: daily
     cooldown:
       default-days: 7
     groups:
@@ -67,8 +65,7 @@ updates:
   - package-ecosystem: docker
     directory: /controller
     schedule:
-      interval: weekly
-      day: monday
+      interval: daily
     cooldown:
       default-days: 7
     groups:
