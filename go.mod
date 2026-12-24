@@ -1,8 +1,8 @@
 module github.com/jackfrancis/agent-execution-interface
 
-go 1.26.0
+go 1.27.0
 
-require k8s.io/apimachinery v0.37.4
+require k8s.io/apimachinery v0.38.0
 
 require (
 	go.yaml.in/yaml/v2 v2.4.4 // indirect
